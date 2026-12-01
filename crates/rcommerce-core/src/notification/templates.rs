@@ -1131,6 +1131,38 @@ impl TemplateVariables {
 mod tests {
 
     #[test]
+    fn builtin_templates_escape_hostile_guest_values() {
+        // Hostile values for every variable each template declares; every
+        // built-in template must render them escaped, with only the
+        // server-built row blocks passing through raw.
+        let hostile = "<img src=x onerror=alert(1)><script>alert(2)</script>&quot";
+        let ids = [
+            "admin_new_order_html",
+            "order_confirmation_html",
+            "order_shipped_html",
+            "refund_processed_html",
+            "welcome_html",
+        ];
+        for id in ids {
+            let template = NotificationTemplate::load(id).unwrap();
+            let mut vars = TemplateVariables::new();
+            for name in &template.variables {
+                vars.insert(name.clone(), hostile);
+            }
+            // Server-built rows pass raw by design; give them benign rows.
+            for key in ["items", "discount_row", "tax_row", "discount_line"] {
+                vars.insert(key, "<table><tr><td>row</td></tr></table>");
+            }
+            let out = template.render_html(&vars).unwrap().unwrap();
+            assert!(
+                !out.contains("<img src=x") && !out.contains("<script>alert(2)"),
+                "{id} left hostile markup raw: {out}"
+            );
+        }
+    }
+
+
+    #[test]
     fn html_render_escapes_guest_values_but_keeps_server_rows() {
         let template = NotificationTemplate {
             id: "test_html".to_string(),

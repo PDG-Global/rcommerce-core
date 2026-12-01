@@ -30,5 +30,8 @@ mod tests {
         assert!(!is_valid_email("a@x.com, b@y.com"));
         assert!(!is_valid_email("<img src=x>@x"));
         assert!(!is_valid_email("evil<script>alert(1)</script>@x.com"));
+        assert!(!is_valid_email("a@x.com\r\nb@y.com"));
+        assert!(!is_valid_email("a@x.com\nb@y.com"));
+        assert!(!is_valid_email("Jake <jake@x.com>, moe@y.com"));
     }
 }
