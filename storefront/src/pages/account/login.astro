@@ -6,8 +6,22 @@ import Nav from '../../components/Nav.astro';
 import Footer from '../../components/Footer.astro';
 import LoginForm from '../../islands/LoginForm.tsx';
 const redirectParam = Astro.url.searchParams.get('redirect');
-const redirectTo =
-  redirectParam && redirectParam.startsWith('/') && !redirectParam.startsWith('//') ? redirectParam : '/account';
+// Same-origin redirects only: reject absolute URLs, protocol-relative
+// strings, backslashes and control characters that browsers resolve
+// off-site despite the startsWith('/') check above.
+function safeRedirect(value: string | null): string {
+  if (!value) return '/account';
+  if (value.length > 512) return '/account';
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x20\\]/.test(value)) return '/account';
+  try {
+    const parsed = new URL(value, Astro.url.origin);
+    return parsed.origin === Astro.url.origin && parsed.pathname.startsWith('/') ? value : '/account';
+  } catch {
+    return '/account';
+  }
+}
+const redirectTo = safeRedirect(redirectParam);
 ---
 
 <Layout title={`Sign In | ${brand.titleSuffix}`}>

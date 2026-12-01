@@ -328,6 +328,15 @@ impl EmailChannel {
     ) -> Result<()> {
         use serde_json::json;
 
+        // Recipient must be a single address; anything else would let a
+        // crafted value inject extra recipients into the provider call.
+        if !crate::email_address::is_valid_email(&notification.recipient) {
+            return Err(crate::Error::validation(format!(
+                "Invalid notification recipient: {}",
+                notification.recipient
+            )));
+        }
+
         let from = format!("{} <{}>", config.from_name, config.from_address);
 
         let mut payload = json!({
