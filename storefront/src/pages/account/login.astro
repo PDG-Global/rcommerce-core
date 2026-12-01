@@ -6,8 +6,8 @@ import Nav from '../../components/Nav.astro';
 import Footer from '../../components/Footer.astro';
 import LoginForm from '../../islands/LoginForm.tsx';
 const redirectParam = Astro.url.searchParams.get('redirect');
-const redirectTo =
-  redirectParam && redirectParam.startsWith('/') && !redirectParam.startsWith('//') ? redirectParam : '/account';
+import { safeRedirect } from '../../lib/redirect';
+const redirectTo = safeRedirect(redirectParam, Astro.url.origin);
 ---
 
 <Layout title={`Sign In | ${brand.titleSuffix}`}>

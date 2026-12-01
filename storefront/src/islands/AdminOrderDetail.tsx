@@ -127,10 +127,20 @@ function OrderDetailContent({ orderId }: { orderId: string }) {
         return res.text();
       })
       .then((html) => {
+        // Render the invoice in a fully sandboxed iframe (no scripts, no
+        // same-origin) instead of writing it into a window on this origin:
+        // even escaped server HTML stays isolated from the admin session.
         const win = window.open('', '_blank');
         if (win) {
-          win.document.write(html);
-          win.document.close();
+          const doc = win.document;
+          doc.open();
+          doc.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>Invoice</title></head><body style="margin:0;padding:0"></body></html>');
+          doc.close();
+          const frame = doc.createElement('iframe');
+          frame.setAttribute('sandbox', '');
+          frame.style.cssText = 'width:100vw;height:100vh;border:0;';
+          frame.srcdoc = html;
+          doc.body.appendChild(frame);
         }
       })
       .catch((e: any) =>

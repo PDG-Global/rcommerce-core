@@ -213,6 +213,14 @@ impl PostgresProductRepository {
     }
 
     pub async fn create_with_request(&self, request: CreateProductRequest) -> Result<Product> {
+        // Sanitise trusted-markup fields here so every write path
+        // (admin API, importers, scripts) is covered in one place.
+        let request = CreateProductRequest {
+            description: crate::html_sanitize::sanitize_opt_html(&request.description),
+            seo_description: crate::html_sanitize::sanitize_opt_html(&request.seo_description),
+            ..request
+        };
+
         validate_product_pack_size(request.pack_size, request.product_type)?;
         let product = sqlx::query_as::<_, Product>(
             r#"
@@ -258,6 +266,13 @@ impl PostgresProductRepository {
         id: Uuid,
         request: UpdateProductRequest,
     ) -> Result<Product> {
+        // Sanitise trusted-markup fields here so every write path
+        // (admin API, importers, scripts) is covered in one place.
+        let request = UpdateProductRequest {
+            description: crate::html_sanitize::sanitize_opt_opt_html(&request.description),
+            seo_description: crate::html_sanitize::sanitize_opt_opt_html(&request.seo_description),
+            ..request
+        };
         let mut sets = Vec::new();
         let mut param_count = 0;
 
@@ -265,6 +280,7 @@ impl PostgresProductRepository {
         let has_title = request.title.is_some();
         let has_slug = request.slug.is_some();
         let has_description = request.description.is_some();
+        let has_seo_description = request.seo_description.is_some();
         let has_sku = request.sku.is_some();
         let has_price = request.price.is_some();
         let has_compare_at_price = request.compare_at_price.is_some();
@@ -302,6 +318,10 @@ impl PostgresProductRepository {
         if has_description {
             param_count += 1;
             sets.push(format!("description = ${}", param_count));
+        }
+        if has_seo_description {
+            param_count += 1;
+            sets.push(format!("seo_description = ${}", param_count));
         }
         if has_sku {
             param_count += 1;
@@ -362,6 +382,9 @@ impl PostgresProductRepository {
         }
         if let Some(description) = request.description {
             query_builder = query_builder.bind(description);
+        }
+        if let Some(seo_description) = request.seo_description {
+            query_builder = query_builder.bind(seo_description);
         }
         if let Some(sku) = request.sku {
             query_builder = query_builder.bind(sku);
@@ -1503,6 +1526,112 @@ mod tests {
             .is_err());
 
         cleanup_products(&pool, &[pid]).await;
+    }
+
+    #[tokio::test]
+    async fn create_sanitises_description_html() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresProductRepository::new(crate::repository::postgres::PostgresDb::new(
+            pool.clone(),
+        ));
+        let slug = format!("sanitize-create-{}", uuid::Uuid::new_v4());
+        let mut request = pack_product_request(
+            "Hostile desc",
+            &slug,
+            crate::models::ProductType::Simple,
+            None,
+        );
+        request.description = Some(
+            "<p onclick=\"x\">ok</p><img src=x onerror=alert(1)><script>alert(1)</script>keep <strong>bold</strong>"
+                .to_string(),
+        );
+        request.seo_description = Some("<iframe src=\"https://evil\"></iframe>seo".to_string());
+        let product = repo.create_with_request(request).await.unwrap();
+        let desc = product.description.unwrap();
+        assert!(!desc.contains("onclick"), "got: {desc}");
+        assert!(
+            !desc.contains("img") && !desc.contains("script"),
+            "got: {desc}"
+        );
+        assert!(
+            desc.contains("keep") && desc.contains("<strong>bold</strong>"),
+            "got: {desc}"
+        );
+        let seo = product.seo_description.unwrap();
+        assert!(!seo.contains("iframe"), "got: {seo}");
+        assert!(seo.contains("seo"), "got: {seo}");
+        cleanup_products(&pool, &[product.id]).await;
+    }
+
+    #[tokio::test]
+    async fn update_sanitises_description_html() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresProductRepository::new(crate::repository::postgres::PostgresDb::new(
+            pool.clone(),
+        ));
+        let slug = format!("sanitize-update-{}", uuid::Uuid::new_v4());
+        let request = pack_product_request(
+            "Clean first",
+            &slug,
+            crate::models::ProductType::Simple,
+            None,
+        );
+        let product = repo.create_with_request(request).await.unwrap();
+        let update = UpdateProductRequest {
+            title: None,
+            slug: None,
+            description: Some(Some(
+                "<a href=\"javascript:alert(1)\">click</a><p>safe</p>".to_string(),
+            )),
+            sku: None,
+            price: None,
+            compare_at_price: None,
+            cost_price: None,
+            currency: None,
+            inventory_quantity: None,
+            inventory_policy: None,
+            inventory_management: None,
+            continues_selling_when_out_of_stock: None,
+            weight: None,
+            weight_unit: None,
+            requires_shipping: None,
+            is_active: None,
+            is_featured: None,
+            seo_title: None,
+            seo_description: Some(Some("<script>alert(1)</script>short".to_string())),
+            gtin: None,
+            product_type: None,
+            subscription_interval: None,
+            subscription_interval_count: None,
+            subscription_trial_days: None,
+            subscription_setup_fee: None,
+            subscription_min_cycles: None,
+            subscription_max_cycles: None,
+            file_url: None,
+            file_size: None,
+            file_hash: None,
+            download_limit: None,
+            license_key_enabled: None,
+            download_expiry_days: None,
+            bundle_pricing_strategy: None,
+            bundle_discount_percentage: None,
+            pack_size: None,
+        };
+        let product = repo.update_with_request(product.id, update).await.unwrap();
+        let desc = product.description.unwrap();
+        assert!(!desc.contains("javascript:"), "got: {desc}");
+        assert!(
+            desc.contains("click") && desc.contains("<p>safe</p>"),
+            "got: {desc}"
+        );
+        let seo = product.seo_description.unwrap();
+        assert!(!seo.contains("script"), "got: {seo}");
+        assert!(seo.contains("short"), "got: {seo}");
+        cleanup_products(&pool, &[product.id]).await;
     }
 
     fn pack_product_request(

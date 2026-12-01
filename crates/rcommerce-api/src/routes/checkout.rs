@@ -503,8 +503,8 @@ pub async fn complete_checkout(
         .await
         .map_err(cart_access_error)?;
 
-    // Validate email
-    if request.customer_email.is_empty() || !request.customer_email.contains('@') {
+    // Validate email (single RFC 5322 address; rejects header/recipient injection)
+    if !rcommerce_core::email_address::is_valid_email(&request.customer_email) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "Invalid email address"})),

@@ -26,6 +26,11 @@ impl ProductService {
 
     /// Create a new product
     pub async fn create_product(&self, request: CreateProductRequest) -> Result<Product> {
+        // Sanitise trusted-markup fields; renderers insert them as raw HTML.
+        let mut request = request;
+        request.description = crate::html_sanitize::sanitize_opt_html(&request.description);
+        request.seo_description = crate::html_sanitize::sanitize_opt_html(&request.seo_description);
+
         // Validate request
         if request.title.is_empty() {
             return Err(Error::validation("Product title cannot be empty"));

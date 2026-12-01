@@ -35,6 +35,22 @@ pub struct NotificationTemplate {
     pub variables: Vec<String>,
 }
 
+/// Variable keys whose values are server-built HTML blocks (item rows,
+/// discount rows). Only these are inserted into HTML templates unescaped.
+const RAW_HTML_KEYS: &[&str] = &["items", "discount_row", "tax_row", "discount_line"];
+
+/// Escape a template variable for insertion into an HTML email. All
+/// guest-typed values (names, emails, addresses) pass through this; only
+/// RAW_HTML_KEYS keep their markup.
+fn escape_html_value(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 impl NotificationTemplate {
     /// Load from file or database
     pub fn load(id: &str) -> Result<Self> {
@@ -83,7 +99,12 @@ impl NotificationTemplate {
 
             for (key, value) in variables.iter() {
                 let placeholder = format!("{{{{ {} }}}}", key);
-                rendered = rendered.replace(&placeholder, value);
+                let value = if RAW_HTML_KEYS.contains(&key.as_str()) {
+                    value.clone()
+                } else {
+                    escape_html_value(value)
+                };
+                rendered = rendered.replace(&placeholder, &value);
             }
 
             let rendered = clean_unset_placeholders(&rendered);
@@ -109,7 +130,12 @@ impl NotificationTemplate {
 
             for (key, value) in variables.iter() {
                 let placeholder = format!("{{{{ {} }}}}", key);
-                rendered = rendered.replace(&placeholder, value);
+                let value = if RAW_HTML_KEYS.contains(&key.as_str()) {
+                    value.clone()
+                } else {
+                    escape_html_value(value)
+                };
+                rendered = rendered.replace(&placeholder, &value);
             }
 
             let rendered = clean_unset_placeholders(&rendered);
@@ -1103,6 +1129,67 @@ impl TemplateVariables {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn builtin_templates_escape_hostile_guest_values() {
+        // Hostile values for every variable each template declares; every
+        // built-in template must render them escaped, with only the
+        // server-built row blocks passing through raw.
+        let hostile = "<img src=x onerror=alert(1)><script>alert(2)</script>&quot";
+        let ids = [
+            "admin_new_order_html",
+            "order_confirmation_html",
+            "order_shipped_html",
+            "refund_processed_html",
+            "welcome_html",
+        ];
+        for id in ids {
+            let template = NotificationTemplate::load(id).unwrap();
+            let mut vars = TemplateVariables::new();
+            for name in &template.variables {
+                vars.insert(name.clone(), hostile);
+            }
+            // Server-built rows pass raw by design; give them benign rows.
+            for key in ["items", "discount_row", "tax_row", "discount_line"] {
+                vars.insert(key, "<table><tr><td>row</td></tr></table>");
+            }
+            let out = template.render_html(&vars).unwrap().unwrap();
+            assert!(
+                !out.contains("<img src=x") && !out.contains("<script>alert(2)"),
+                "{id} left hostile markup raw: {out}"
+            );
+        }
+    }
+
+
+    #[test]
+    fn html_render_escapes_guest_values_but_keeps_server_rows() {
+        let template = NotificationTemplate {
+            id: "test_html".to_string(),
+            name: "test".to_string(),
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            html_body: Some(
+                "<p>Hello {{ name }}</p><div>{{ items }}</div><p>{{ customer_email }}</p>"
+                    .to_string(),
+            ),
+            channel: crate::notification::NotificationChannel::Email,
+            variables: vec![],
+        };
+        let mut vars = TemplateVariables::new();
+        vars.insert("name", "<img src=x onerror=alert(1)>Jake");
+        vars.insert("items", "<table><tr><td>Widget</td></tr></table>");
+        vars.insert("customer_email", "evil<script>alert(1)</script>@x.com");
+        let out = template.render_html(&vars).unwrap().unwrap();
+        assert!(!out.contains("<img src=x"), "guest name raw: {out}");
+        assert!(!out.contains("<script>"), "guest email raw: {out}");
+        assert!(out.contains("&lt;img src=x"), "escaped name");
+        assert!(
+            out.contains("<table><tr><td>Widget</td></tr></table>"),
+            "server rows raw"
+        );
+    }
+
     use super::*;
 
     #[test]
