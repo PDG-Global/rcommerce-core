@@ -1,5 +1,6 @@
 ---
 import CartDrawer from '../islands/CartDrawer.tsx';
+import { serializeJsonLd } from '../lib/html';
 import { brand, content } from '../lib/brand';
 
 interface Props {
@@ -74,7 +75,7 @@ const schemaOrg = {
     {ogImage && <meta name="twitter:image" content={ogImage} />}
     <slot name="head" />
     <title>{fullTitle}</title>
-    <script type="application/ld+json" set:html={JSON.stringify(schemaOrg)} />
+    <script type="application/ld+json" set:html={serializeJsonLd(schemaOrg)} />
   </head>
   <body class="min-h-screen flex flex-col">
     <slot />

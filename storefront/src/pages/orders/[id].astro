@@ -46,11 +46,21 @@ const { id } = Astro.params;
 
     function money(currency: string, amount: any) {
       const value = parseFloat(amount);
-      return `${currency} ${Number.isNaN(value) ? amount : value.toFixed(2)}`;
+      return `${esc(currency)} ${Number.isNaN(value) ? amount : value.toFixed(2)}`;
     }
 
     function capitalize(s: string) {
       return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+    }
+
+    // Escape API-derived strings before they are interpolated into innerHTML.
+    function esc(v: any): string {
+      return String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function addressHtml(addr: any, label: string) {
@@ -74,7 +84,7 @@ const { id } = Astro.params;
       return `
         <div class="bg-white border border-rcommerce-200 rounded-lg p-5">
           <h4 class="text-xs font-semibold text-rcommerce-500 uppercase tracking-wide mb-3">${label}</h4>
-          ${lines.map(l => `<p class="text-sm text-rcommerce-900 leading-relaxed">${l}</p>`).join('')}
+          ${lines.map(l => `<p class="text-sm text-rcommerce-900 leading-relaxed">${esc(l)}</p>`).join('')}
         </div>
       `;
     }
@@ -159,9 +169,9 @@ const { id } = Astro.params;
           const items = (order.items || []).filter((item: any) => !isBundleComponent(item)).map((item: any) => `
             <div class="flex items-start gap-4 py-4 border-b border-rcommerce-100 last:border-b-0">
               <div class="flex-1 min-w-0">
-                <p class="font-medium text-rcommerce-900 text-sm">${item.name || 'Unknown product'}</p>
-                ${item.variant_title ? `<p class="text-xs text-rcommerce-accent mt-1">${item.variant_title}</p>` : ''}
-                ${item.sku ? `<p class="text-xs text-rcommerce-500 mt-1">SKU: ${item.sku}</p>` : ''}
+                <p class="font-medium text-rcommerce-900 text-sm">${esc(item.name || 'Unknown product')}</p>
+                ${item.variant_title ? `<p class="text-xs text-rcommerce-accent mt-1">${esc(item.variant_title)}</p>` : ''}
+                ${item.sku ? `<p class="text-xs text-rcommerce-500 mt-1">SKU: ${esc(item.sku)}</p>` : ''}
               </div>
               <div class="text-right shrink-0">
                 <p class="text-sm text-rcommerce-900">${money(order.currency, item.price)} × ${item.quantity}</p>
@@ -175,7 +185,7 @@ const { id } = Astro.params;
           const discountValue = parseFloat(order.discount_total);
           const discountRow = Number.isFinite(discountValue) && discountValue > 0
             ? `<div class="flex justify-between text-sm">
-                 <span class="text-rcommerce-600">${order.coupon_code ? `Discount (${order.coupon_code})` : 'Discount'}</span>
+                 <span class="text-rcommerce-600">${order.coupon_code ? `Discount (${esc(order.coupon_code)})` : 'Discount'}</span>
                  <span class="text-rcommerce-900">${money(order.currency, -Math.abs(discountValue))}</span>
                </div>`
             : '';
@@ -183,8 +193,8 @@ const { id } = Astro.params;
           if (payments.length > 0) {
             const p = payments[0];
             const method = p.card_brand && p.card_last_four
-              ? `${capitalize(p.card_brand)} ending in ${p.card_last_four}`
-              : capitalize(p.gateway || 'Payment');
+              ? `${esc(capitalize(p.card_brand))} ending in ${esc(p.card_last_four)}`
+              : esc(capitalize(p.gateway || 'Payment'));
             paymentHtml = `
               <div class="bg-white border border-rcommerce-200 rounded-lg overflow-hidden">
                 <div class="px-5 py-4 border-b border-rcommerce-200">
@@ -192,7 +202,7 @@ const { id } = Astro.params;
                 </div>
                 <div class="px-5 py-4">
                   <p class="text-sm text-rcommerce-900">${method}</p>
-                  <span class="inline-block mt-2 capitalize px-2 py-0.5 rounded text-xs font-medium border ${statusColor(p.status)}">${p.status}</span>
+                  <span class="inline-block mt-2 capitalize px-2 py-0.5 rounded text-xs font-medium border ${statusColor(p.status)}">${esc(p.status)}</span>
                 </div>
               </div>
             `;
@@ -203,10 +213,10 @@ const { id } = Astro.params;
               <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
                 <div>
                   <p class="eyebrow text-lg">Order confirmed</p>
-                  <h1 class="font-serif text-3xl md:text-4xl font-semibold text-rcommerce-900 mt-1">${order.order_number}</h1>
+                  <h1 class="font-serif text-3xl md:text-4xl font-semibold text-rcommerce-900 mt-1">${esc(order.order_number)}</h1>
                   <p class="text-sm text-rcommerce-600 mt-2">Placed on ${new Date(order.created_at).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' })}</p>
                 </div>
-                <span class="inline-flex self-start capitalize px-4 py-2 rounded-md text-sm font-medium border ${statusColor(order.status)}">${order.status}</span>
+                <span class="inline-flex self-start capitalize px-4 py-2 rounded-md text-sm font-medium border ${statusColor(order.status)}">${esc(order.status)}</span>
               </div>
             </div>
 
@@ -256,10 +266,10 @@ const { id } = Astro.params;
                     </div>
                   </div>
                   <div class="px-5 py-4 border-t border-rcommerce-200 space-y-3">
-                    <button type="button" onclick="downloadInvoicePdf('${order.id}', '${order.order_number}', '${token}', this)" class="block w-full text-center rounded-md bg-rcommerce-900 px-4 py-3 text-sm font-semibold text-white hover:bg-rcommerce-accent transition-colors cursor-pointer disabled:opacity-50">
+                    <button type="button" onclick="downloadInvoicePdf('${esc(order.id)}', '${esc(order.order_number)}', '${esc(token)}', this)" class="block w-full text-center rounded-md bg-rcommerce-900 px-4 py-3 text-sm font-semibold text-white hover:bg-rcommerce-accent transition-colors cursor-pointer disabled:opacity-50">
                       Download Invoice (PDF)
                     </button>
-                    <button type="button" onclick="fetchInvoice('${order.id}', '${token}')" class="block w-full text-center rounded-md border border-rcommerce-300 px-4 py-2.5 text-xs font-medium text-rcommerce-600 hover:border-rcommerce-900 hover:text-rcommerce-900 transition-colors cursor-pointer">
+                    <button type="button" onclick="fetchInvoice('${esc(order.id)}', '${esc(token)}')" class="block w-full text-center rounded-md border border-rcommerce-300 px-4 py-2.5 text-xs font-medium text-rcommerce-600 hover:border-rcommerce-900 hover:text-rcommerce-900 transition-colors cursor-pointer">
                       View printable version
                     </button>
                     <p class="text-xs text-rcommerce-500 text-center">Need help? <a href="mailto:${supportEmail}" class="text-rcommerce-accent hover:underline">${supportEmail}</a></p>
@@ -272,7 +282,7 @@ const { id } = Astro.params;
         .catch((e) => {
           container.innerHTML = `
             <div class="text-center py-16">
-              <p class="text-rcommerce-danger mb-4">${e.message}</p>
+              <p class="text-rcommerce-danger mb-4">${esc(e.message)}</p>
               <a href="/account" class="btn-secondary">Back to account</a>
             </div>
           `;

@@ -225,7 +225,7 @@ pub fn generate_invoice_html(data: &InvoiceData) -> Result<String, String> {
     let payment_display = if data.payment_method.is_empty() {
         "Credit card".to_string()
     } else {
-        data.payment_method.clone()
+        escape_html(&data.payment_method)
     };
 
     // Discount row: only when a discount was applied, shown as a negative
@@ -237,7 +237,7 @@ pub fn generate_invoice_html(data: &InvoiceData) -> Result<String, String> {
         .filter(|d| *d > rust_decimal::Decimal::ZERO)
         .map(|d| {
             let label = match data.coupon_code.as_deref() {
-                Some(code) if !code.is_empty() => format!("Discount ({code})"),
+                Some(code) if !code.is_empty() => format!("Discount ({})", escape_html(code)),
                 _ => "Discount".to_string(),
             };
             format!(
@@ -382,7 +382,7 @@ pub fn generate_invoice_html(data: &InvoiceData) -> Result<String, String> {
         status = capitalize(&data.status),
         status_class = data.status.to_lowercase(),
         payment_display = payment_display,
-        customer_email = data.customer_email,
+        customer_email = escape_html(&data.customer_email),
         billing_html = format_address_html(&billing_lines),
         shipping_html = format_address_html(&shipping_lines),
         items_html = items_html,
@@ -616,5 +616,66 @@ mod tests {
         assert_eq!(data.discount_total, None);
         let html = generate_invoice_html(&data).expect("invoice html generation failed");
         assert!(!html.contains("Discount"), "no discount row must render");
+    }
+
+    fn hostile_invoice_data() -> InvoiceData {
+        InvoiceData {
+            order_number: "ORD-XSS-1".to_string(),
+            order_date: "2026-12-01".to_string(),
+            status: "confirmed".to_string(),
+            currency: "USD".to_string(),
+            customer_email: "evil<script>alert(1)</script>@example.com".to_string(),
+            billing: None,
+            shipping: None,
+            items: vec![InvoiceItem {
+                name: "Widget".to_string(),
+                variant_title: None,
+                sku: None,
+                quantity: 1,
+                unit_price: "10.00".to_string(),
+                total: "10.00".to_string(),
+                weight: None,
+            }],
+            subtotal: "10.00".to_string(),
+            discount_total: Some("2.00".to_string()),
+            coupon_code: Some("<img src=x onerror=alert(1)>".to_string()),
+            shipping_total: "0.00".to_string(),
+            tax_total: "0.00".to_string(),
+            total: "8.00".to_string(),
+            payment_method: "<script>alert(1)</script> Visa".to_string(),
+            shipping_method: None,
+            brand_name: String::new(),
+            brand_email: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_invoice_escapes_customer_email_coupon_and_payment() {
+        let html = generate_invoice_html(&hostile_invoice_data()).unwrap();
+        assert!(
+            !html.contains("<script>alert(1)</script>"),
+            "raw script must not appear"
+        );
+        assert!(
+            !html.contains("<img src=x onerror=alert(1)>"),
+            "raw img tag must not appear"
+        );
+        assert!(
+            html.contains("evil&lt;script&gt;"),
+            "customer_email escaped"
+        );
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "coupon code escaped"
+        );
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt; Visa"),
+            "payment display escaped"
+        );
+        // Coupon label still labels the discount row
+        assert!(
+            html.contains("Discount (&lt;img"),
+            "discount row keeps escaped coupon label"
+        );
     }
 }

@@ -84,3 +84,18 @@ export function stripHtmlTruncated(html: string | null | undefined, maxLength: n
   const lastSpace = sliced.lastIndexOf(' ');
   return (lastSpace > maxLength * 0.6 ? sliced.slice(0, lastSpace) : sliced).trimEnd() + '…';
 }
+
+/**
+ * Serialises a value for inline JSON-LD `<script>` blocks.
+ * Escapes the few sequences that can terminate a script element
+ * early (`</script>`, `&`, U+2028/U+2029) as Unicode escapes, which
+ * are valid in JSON strings and read back identically by parsers.
+ */
+export function serializeJsonLd(value: unknown): string {
+  return (JSON.stringify(value) ?? 'null')
+    .replace(/&/g, '\\u0026')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}

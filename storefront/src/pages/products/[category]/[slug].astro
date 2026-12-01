@@ -10,7 +10,7 @@ import type { PackOption, Product, ReviewSummary } from '../../../lib/types';
 import { API_BASE } from '../../../lib/api';
 import { productUrl } from '../../../lib/url';
 import { brand, content } from '../../../lib/brand';
-import { stripHtml, stripHtmlTruncated } from '../../../lib/html';
+import { serializeJsonLd, stripHtml, stripHtmlTruncated } from '../../../lib/html';
 
 const { slug } = Astro.params;
 let product: Product | null = null;
@@ -122,7 +122,7 @@ if (product) {
 >
   {product && (
     <Fragment slot="head">
-      <script type="application/ld+json" set:html={JSON.stringify({
+      <script type="application/ld+json" set:html={serializeJsonLd({
         '@context': 'https://schema.org',
         '@type': 'Product',
         name: stripHtml(product.title),

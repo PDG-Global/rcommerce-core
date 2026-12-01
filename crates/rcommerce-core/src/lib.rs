@@ -4,6 +4,7 @@ pub mod common;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod html_sanitize;
 pub mod import;
 pub mod inventory;
 pub mod invoice;
