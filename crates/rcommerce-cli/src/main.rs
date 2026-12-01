@@ -184,6 +184,12 @@ pub enum ProductCommands {
     /// List products
     List,
 
+    /// One-off: sanitise saved product descriptions with the allowlist
+    SanitiseHtml {
+        #[arg(long, help = "Report what would change without writing")]
+        dry_run: bool,
+    },
+
     /// Create a product
     Create,
 
@@ -735,6 +741,21 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 },
+                ProductCommands::SanitiseHtml { dry_run } => {
+                    match sanitise_product_descriptions(&pool, dry_run).await {
+                        Ok((scanned, changed)) => {
+                            let mode = if dry_run { "dry run" } else { "applied" };
+                            println!(
+                                "{}",
+                                format!("\n✅ Sanitise product HTML ({}): {} products scanned, {} changed", mode, scanned, changed).green().bold()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("{}", format!("❌ Failed to sanitise: {}", e).red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 ProductCommands::Update { id } => {
                     println!(
                         "{}",
@@ -2550,6 +2571,38 @@ fn slugify(input: &str) -> String {
 }
 
 /// Interactive product creation using dialoguer
+/// One-off backfill: re-sanitise every saved product description with the
+/// allowlist, so rows written before the repository-level sanitising were
+/// added get cleaned too. Returns (scanned, changed).
+async fn sanitise_product_descriptions(pool: &sqlx::PgPool, dry_run: bool) -> Result<(i64, i64)> {
+    let rows: Vec<(uuid::Uuid, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, description, seo_description FROM products")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| rcommerce_core::Error::internal(format!("list products: {}", e)))?;
+
+    let mut changed: i64 = 0;
+    for (id, description, seo_description) in &rows {
+        let clean_desc = rcommerce_core::html_sanitize::sanitize_opt_html(description);
+        let clean_seo = rcommerce_core::html_sanitize::sanitize_opt_html(seo_description);
+        if clean_desc != *description || clean_seo != *seo_description {
+            changed += 1;
+            if !dry_run {
+                sqlx::query(
+                    "UPDATE products SET description = $1, seo_description = $2, updated_at = NOW() WHERE id = $3",
+                )
+                .bind(clean_desc)
+                .bind(clean_seo)
+                .bind(id)
+                .execute(pool)
+                .await
+                .map_err(|e| rcommerce_core::Error::internal(format!("update {}: {}", id, e)))?;
+            }
+        }
+    }
+    Ok((rows.len() as i64, changed))
+}
+
 async fn interactive_create_product(pool: &sqlx::PgPool) -> Result<ProductRecord> {
     use colored::Colorize;
     use rust_decimal::Decimal;
@@ -2677,11 +2730,12 @@ async fn interactive_create_product(pool: &sqlx::PgPool) -> Result<ProductRecord
         .allow_empty(true)
         .interact()
         .map_err(|e| rcommerce_core::Error::validation(format!("Input error: {}", e)))?;
-    let description = if desc_input.trim().is_empty() {
-        None
-    } else {
-        Some(desc_input)
-    };
+    let description =
+        rcommerce_core::html_sanitize::sanitize_opt_html(&if desc_input.trim().is_empty() {
+            None
+        } else {
+            Some(desc_input)
+        });
 
     // Active status
     let is_active = Confirm::new()

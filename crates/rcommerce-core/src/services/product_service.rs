@@ -148,12 +148,6 @@ impl ProductService {
 
     /// Update product
     pub async fn update_product(&self, id: Uuid, request: UpdateProductRequest) -> Result<Product> {
-        // Sanitise trusted-markup fields; renderers insert them as raw HTML.
-        let mut request = request;
-        request.description = crate::html_sanitize::sanitize_opt_opt_html(&request.description);
-        request.seo_description =
-            crate::html_sanitize::sanitize_opt_opt_html(&request.seo_description);
-
         // Check if product exists
         self.repository
             .find_by_id(id)

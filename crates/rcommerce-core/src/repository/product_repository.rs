@@ -225,6 +225,14 @@ impl Repository<Product, Uuid> for ProductRepository {
 /// Extension trait for product-specific operations
 impl ProductRepository {
     pub async fn create_with_request(&self, request: CreateProductRequest) -> Result<Product> {
+        // Sanitise trusted-markup fields here so every write path
+        // (admin API, importers, scripts) is covered in one place.
+        let request = CreateProductRequest {
+            description: crate::html_sanitize::sanitize_opt_html(&request.description),
+            seo_description: crate::html_sanitize::sanitize_opt_html(&request.seo_description),
+            ..request
+        };
+
         let product = sqlx::query_as::<_, Product>(
             r#"
             INSERT INTO products (
@@ -278,6 +286,14 @@ impl ProductRepository {
     }
     
     pub async fn update_with_request(&self, id: Uuid, request: UpdateProductRequest) -> Result<Product> {
+        // Sanitise trusted-markup fields here so every write path
+        // (admin API, importers, scripts) is covered in one place.
+        let request = UpdateProductRequest {
+            description: crate::html_sanitize::sanitize_opt_opt_html(&request.description),
+            seo_description: crate::html_sanitize::sanitize_opt_opt_html(&request.seo_description),
+            ..request
+        };
+
         // Build dynamic update query based on which fields are provided
         let mut sets = Vec::new();
         let mut param_count = 0;
@@ -286,6 +302,7 @@ impl ProductRepository {
         let has_title = request.title.is_some();
         let has_slug = request.slug.is_some();
         let has_description = request.description.is_some();
+        let has_seo_description = request.seo_description.is_some();
         let has_gtin = request.gtin.is_some();
         let has_price = request.price.is_some();
         let has_currency = request.currency.is_some();
@@ -311,6 +328,10 @@ impl ProductRepository {
         if has_description {
             param_count += 1;
             sets.push(format!("description = ${}", param_count));
+        }
+        if has_seo_description {
+            param_count += 1;
+            sets.push(format!("seo_description = ${}", param_count));
         }
         if has_gtin {
             param_count += 1;
@@ -387,6 +408,9 @@ impl ProductRepository {
         }
         if let Some(description) = request.description {
             query_builder = query_builder.bind(description);
+        }
+        if let Some(seo_description) = request.seo_description {
+            query_builder = query_builder.bind(seo_description);
         }
         if let Some(gtin) = request.gtin {
             query_builder = query_builder.bind(gtin);

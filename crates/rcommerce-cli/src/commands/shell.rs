@@ -1047,11 +1047,12 @@ impl Shell {
             .allow_empty(true)
             .interact()
             .map_err(|e| rcommerce_core::Error::validation(format!("Input error: {}", e)))?;
-        let description = if desc_input.trim().is_empty() {
-            None
-        } else {
-            Some(desc_input)
-        };
+        let description =
+            rcommerce_core::html_sanitize::sanitize_opt_html(&if desc_input.trim().is_empty() {
+                None
+            } else {
+                Some(desc_input)
+            });
 
         // Active status
         let is_active = Confirm::new()

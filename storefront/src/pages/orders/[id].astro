@@ -46,7 +46,7 @@ const { id } = Astro.params;
 
     function money(currency: string, amount: any) {
       const value = parseFloat(amount);
-      return `${esc(currency)} ${Number.isNaN(value) ? amount : value.toFixed(2)}`;
+      return `${esc(currency)} ${Number.isNaN(value) ? esc(amount) : value.toFixed(2)}`;
     }
 
     function capitalize(s: string) {
@@ -266,10 +266,10 @@ const { id } = Astro.params;
                     </div>
                   </div>
                   <div class="px-5 py-4 border-t border-rcommerce-200 space-y-3">
-                    <button type="button" onclick="downloadInvoicePdf('${esc(order.id)}', '${esc(order.order_number)}', '${esc(token)}', this)" class="block w-full text-center rounded-md bg-rcommerce-900 px-4 py-3 text-sm font-semibold text-white hover:bg-rcommerce-accent transition-colors cursor-pointer disabled:opacity-50">
+                    <button type="button" data-invoice-pdf data-order-id="${esc(order.id)}" data-order-number="${esc(order.order_number)}" class="block w-full text-center rounded-md bg-rcommerce-900 px-4 py-3 text-sm font-semibold text-white hover:bg-rcommerce-accent transition-colors cursor-pointer disabled:opacity-50">
                       Download Invoice (PDF)
                     </button>
-                    <button type="button" onclick="fetchInvoice('${esc(order.id)}', '${esc(token)}')" class="block w-full text-center rounded-md border border-rcommerce-300 px-4 py-2.5 text-xs font-medium text-rcommerce-600 hover:border-rcommerce-900 hover:text-rcommerce-900 transition-colors cursor-pointer">
+                    <button type="button" data-invoice-view data-order-id="${esc(order.id)}" class="block w-full text-center rounded-md border border-rcommerce-300 px-4 py-2.5 text-xs font-medium text-rcommerce-600 hover:border-rcommerce-900 hover:text-rcommerce-900 transition-colors cursor-pointer">
                       View printable version
                     </button>
                     <p class="text-xs text-rcommerce-500 text-center">Need help? <a href="mailto:${supportEmail}" class="text-rcommerce-accent hover:underline">${supportEmail}</a></p>
@@ -278,6 +278,17 @@ const { id } = Astro.params;
               </div>
             </div>
           `;
+
+          // Wire invoice buttons without inline handlers; the token stays in
+          // localStorage and is read here, never embedded in markup.
+          const liveToken = localStorage.getItem('rcommerce_token');
+          container.querySelector('[data-invoice-pdf]')?.addEventListener('click', (ev) => {
+            const btn = ev.currentTarget;
+            downloadInvoicePdf(btn.dataset.orderId, btn.dataset.orderNumber, liveToken, btn);
+          });
+          container.querySelector('[data-invoice-view]')?.addEventListener('click', (ev) => {
+            fetchInvoice(ev.currentTarget.dataset.orderId, liveToken);
+          });
         })
         .catch((e) => {
           container.innerHTML = `

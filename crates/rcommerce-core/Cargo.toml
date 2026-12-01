@@ -12,7 +12,7 @@ rust-version.workspace = true
 # Core types
 serde = { workspace = true }
 serde_json = { workspace = true }
-ammonia = "3"
+ammonia = "4"
 uuid = { workspace = true }
 chrono = { workspace = true }
 

@@ -1,9 +1,33 @@
-import { test } from 'node:test';
+import { test, before } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { serializeJsonLd } from './html.mjs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-test('JSON-LD escapes sequences that terminate a script block', () => {
-  const out = serializeJsonLd({
+// Compile src/lib/html.ts fresh into the gitignored .compiled dir so the
+// test always runs the source, never a stale checked-in copy.
+const here = path.dirname(fileURLToPath(import.meta.url));
+const compiled = path.join(here, '.compiled');
+let html;
+
+before(() => {
+  execFileSync(
+    process.execPath,
+    [
+      path.join(here, '..', 'node_modules', 'typescript', 'bin', 'tsc'),
+      '--module', 'esnext',
+      '--target', 'es2022',
+      '--moduleResolution', 'node',
+      path.join(here, '..', 'src', 'lib', 'html.ts'),
+      '--outDir', compiled,
+    ],
+    { cwd: path.join(here, '..') }
+  );
+});
+
+test('JSON-LD escapes sequences that terminate a script block', async () => {
+  html = await import(path.join(compiled, 'html.js'));
+  const out = html.serializeJsonLd({
     headline: 'Nice & Co',
     review: "Great</script><script>alert(1)</script> > ok",
   });
@@ -13,15 +37,17 @@ test('JSON-LD escapes sequences that terminate a script block', () => {
   assert.equal(JSON.parse(out).review, "Great</script><script>alert(1)</script> > ok");
 });
 
-test('JSON-LD output parses back to identical values', () => {
+test('JSON-LD output parses back to identical values', async () => {
+  html = await import(path.join(compiled, 'html.js'));
   const value = { title: 'A&B <b>bold</b>', desc: 'line\u2028sep\u2029para' };
-  const parsed = JSON.parse(serializeJsonLd(value));
+  const parsed = JSON.parse(html.serializeJsonLd(value));
   assert.deepEqual(parsed, value);
 });
 
-test('JSON-LD handles primitives, null, undefined', () => {
-  assert.equal(serializeJsonLd(null), 'null');
-  assert.equal(serializeJsonLd(undefined), 'null');
-  assert.equal(serializeJsonLd('a<b'), '"a\\u003cb"');
-  assert.equal(serializeJsonLd(42), '42');
+test('JSON-LD handles primitives, null, undefined', async () => {
+  html = await import(path.join(compiled, 'html.js'));
+  assert.equal(html.serializeJsonLd(null), 'null');
+  assert.equal(html.serializeJsonLd(undefined), 'null');
+  assert.equal(html.serializeJsonLd('a<b'), '"a\\u003cb"');
+  assert.equal(html.serializeJsonLd(42), '42');
 });
