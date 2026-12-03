@@ -596,39 +596,17 @@ impl TaxService for DefaultTaxService {
     }
 
     async fn get_tax_zones(&self, query: &TaxZoneQuery) -> Result<Vec<TaxZone>> {
-        let mut sql = String::from("SELECT * FROM tax_zones WHERE 1=1");
-
-        if query.country_code.is_some() {
-            sql.push_str(" AND country_code = $1");
-        }
-        if query.zone_type.is_some() {
-            sql.push_str(&format!(
-                " AND zone_type = ${}",
-                if query.country_code.is_some() { 2 } else { 1 }
-            ));
-        }
-        if query.search.is_some() {
-            sql.push_str(&format!(
-                " AND (name ILIKE ${} OR code ILIKE ${})",
-                if query.country_code.is_some() { 3 } else { 2 },
-                if query.country_code.is_some() { 4 } else { 3 }
-            ));
-        }
-
-        sql.push_str(" ORDER BY name");
-
-        let mut query_builder = sqlx::query_as::<_, TaxZone>(sqlx::AssertSqlSafe(sql));
-
-        if let Some(country) = &query.country_code {
-            query_builder = query_builder.bind(country.to_uppercase());
-        }
-        if let Some(zone_type) = &query.zone_type {
-            query_builder = query_builder.bind(zone_type.to_lowercase());
-        }
-        if let Some(search) = &query.search {
-            let pattern = format!("%{}%", search);
-            query_builder = query_builder.bind(pattern.clone()).bind(pattern);
-        }
+        // a filter left out is NULL, which lets every zone through
+        let query_builder = sqlx::query_as::<_, TaxZone>(
+            "SELECT * FROM tax_zones \
+             WHERE ($1::text IS NULL OR country_code = $1) \
+               AND ($2::text IS NULL OR zone_type = $2) \
+               AND ($3::text IS NULL OR name ILIKE $3 OR code ILIKE $3) \
+             ORDER BY name",
+        )
+        .bind(query.country_code.as_ref().map(|c| c.to_uppercase()))
+        .bind(query.zone_type.as_ref().map(|t| t.to_lowercase()))
+        .bind(query.search.as_ref().map(|s| format!("%{}%", s)));
 
         let zones = query_builder
             .fetch_all(&self.db)
@@ -708,4 +686,98 @@ fn country_name(code: &str) -> String {
         .get(code)
         .map(|&s| s.to_string())
         .unwrap_or_else(|| code.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped without it
+    async fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!("Skipping DB test: cannot connect to {url}: {e}");
+                return None;
+            }
+        };
+        if let Err(e) = crate::ensure_test_migrations(&pool).await {
+            eprintln!("Skipping DB test: migration failed: {e}");
+            return None;
+        }
+        Some(pool)
+    }
+
+    fn zone_query(country: Option<&str>, zone_type: Option<&str>, search: &str) -> TaxZoneQuery {
+        TaxZoneQuery {
+            country_code: country.map(str::to_string),
+            zone_type: zone_type.map(str::to_string),
+            search: Some(search.to_string()),
+        }
+    }
+
+    /// Every mix of the country, type and search filters finds its zones: the
+    /// search alone, or with only a country, no longer numbers its placeholders past
+    /// the values bound
+    #[tokio::test]
+    async fn tax_zones_filter_by_any_mix_of_country_type_and_search() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let mark = Uuid::new_v4().simple().to_string()[..8].to_string();
+        for (suffix, country, zone_type) in [
+            ("a", "BE", "country"),
+            ("b", "BE", "custom"),
+            ("c", "NL", "custom"),
+        ] {
+            sqlx::query(
+                "INSERT INTO tax_zones (name, code, country_code, zone_type) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(format!("Zones {mark} {suffix}"))
+            .bind(format!("ZT{mark}{suffix}"))
+            .bind(country)
+            .bind(zone_type)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let service = DefaultTaxService::new(pool.clone());
+        let found = |zones: Vec<TaxZone>| -> Vec<String> {
+            zones.into_iter().map(|z| z.code.to_lowercase()).collect()
+        };
+        let code = |suffix: &str| format!("zt{mark}{suffix}");
+
+        let all = service
+            .get_tax_zones(&zone_query(None, None, &mark))
+            .await
+            .unwrap();
+        assert_eq!(found(all), [code("a"), code("b"), code("c")]);
+        let belgian = service
+            .get_tax_zones(&zone_query(Some("be"), None, &mark))
+            .await
+            .unwrap();
+        assert_eq!(found(belgian), [code("a"), code("b")]);
+        let custom = service
+            .get_tax_zones(&zone_query(None, Some("CUSTOM"), &mark))
+            .await
+            .unwrap();
+        assert_eq!(found(custom), [code("b"), code("c")]);
+        let both = service
+            .get_tax_zones(&zone_query(Some("BE"), Some("custom"), &mark))
+            .await
+            .unwrap();
+        assert_eq!(found(both), [code("b")]);
+
+        sqlx::query("DELETE FROM tax_zones WHERE code LIKE $1")
+            .bind(format!("ZT{mark}%"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }
