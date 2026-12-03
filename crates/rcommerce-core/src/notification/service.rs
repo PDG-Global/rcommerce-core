@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::Row;
+use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::models::address::Address;
@@ -208,22 +208,23 @@ impl NotificationService {
         channel: Option<NotificationChannel>,
         since: Option<DateTime<Utc>>,
     ) -> Result<DeliveryStats> {
-        let mut query = String::from("SELECT status, COUNT(*) FROM delivery_attempts WHERE 1=1");
+        let mut query = QueryBuilder::<Postgres>::new(
+            "SELECT status, COUNT(*) FROM delivery_attempts WHERE 1=1",
+        );
 
         if let Some(ch) = channel {
-            query.push_str(&format!(
-                " AND channel = '{}'",
-                format!("{:?}", ch).to_lowercase()
-            ));
+            query
+                .push(" AND channel = ")
+                .push_bind(format!("{:?}", ch).to_lowercase());
         }
 
         if let Some(date) = since {
-            query.push_str(&format!(" AND created_at >= '{}'", date));
+            query.push(" AND created_at >= ").push_bind(date);
         }
 
-        query.push_str(" GROUP BY status");
+        query.push(" GROUP BY status");
 
-        let rows = sqlx::query(&query).fetch_all(self.db()).await?;
+        let rows = query.build().fetch_all(self.db()).await?;
 
         let mut stats = DeliveryStats::default();
 

@@ -8,6 +8,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::models::{
@@ -16,6 +17,28 @@ use crate::models::{
     UpdateSubscriptionRequest,
 };
 use crate::{Error, Result};
+
+/// Adds the conditions of `filter` to a subscriptions query, each value bound
+fn push_filter(query: &mut QueryBuilder<Postgres>, filter: &SubscriptionFilter) {
+    if let Some(customer_id) = filter.customer_id {
+        query.push(" AND customer_id = ").push_bind(customer_id);
+    }
+    if let Some(product_id) = filter.product_id {
+        query.push(" AND product_id = ").push_bind(product_id);
+    }
+    if let Some(status) = filter.status {
+        query.push(" AND status = ").push_bind(status);
+    }
+    if let Some(gateway) = &filter.gateway {
+        query.push(" AND gateway = ").push_bind(gateway.clone());
+    }
+    if let Some(before) = filter.billing_before {
+        query.push(" AND next_billing_at <= ").push_bind(before);
+    }
+    if let Some(after) = filter.billing_after {
+        query.push(" AND next_billing_at >= ").push_bind(after);
+    }
+}
 
 /// Subscription repository trait for database operations
 #[async_trait]
@@ -240,33 +263,16 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
     ) -> Result<Vec<Subscription>> {
         let offset = (page - 1) * per_page;
 
-        let mut query = String::from("SELECT * FROM subscriptions WHERE 1=1");
+        let mut query = QueryBuilder::new("SELECT * FROM subscriptions WHERE 1=1");
+        push_filter(&mut query, filter);
+        query
+            .push(" ORDER BY created_at DESC LIMIT ")
+            .push_bind(per_page)
+            .push(" OFFSET ")
+            .push_bind(offset);
 
-        if let Some(customer_id) = filter.customer_id {
-            query.push_str(&format!(" AND customer_id = '{}'", customer_id));
-        }
-        if let Some(product_id) = filter.product_id {
-            query.push_str(&format!(" AND product_id = '{}'", product_id));
-        }
-        if let Some(status) = filter.status {
-            query.push_str(&format!(" AND status = '{:?}'", status));
-        }
-        if let Some(gateway) = &filter.gateway {
-            query.push_str(&format!(" AND gateway = '{}'", gateway));
-        }
-        if let Some(before) = filter.billing_before {
-            query.push_str(&format!(" AND next_billing_at <= '{}'", before));
-        }
-        if let Some(after) = filter.billing_after {
-            query.push_str(&format!(" AND next_billing_at >= '{}'", after));
-        }
-
-        query.push_str(&format!(
-            " ORDER BY created_at DESC LIMIT {} OFFSET {}",
-            per_page, offset
-        ));
-
-        let subscriptions = sqlx::query_as::<_, Subscription>(&query)
+        let subscriptions = query
+            .build_query_as::<Subscription>()
             .fetch_all(&self.pool)
             .await
             .map_err(Error::Database)?;
@@ -275,16 +281,11 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
     }
 
     async fn count(&self, filter: &SubscriptionFilter) -> Result<i64> {
-        let mut query = String::from("SELECT COUNT(*) FROM subscriptions WHERE 1=1");
+        let mut query = QueryBuilder::new("SELECT COUNT(*) FROM subscriptions WHERE 1=1");
+        push_filter(&mut query, filter);
 
-        if let Some(customer_id) = filter.customer_id {
-            query.push_str(&format!(" AND customer_id = '{}'", customer_id));
-        }
-        if let Some(status) = filter.status {
-            query.push_str(&format!(" AND status = '{:?}'", status));
-        }
-
-        let count: i64 = sqlx::query_scalar(&query)
+        let count: i64 = query
+            .build_query_scalar()
             .fetch_one(&self.pool)
             .await
             .map_err(Error::Database)?;
@@ -392,19 +393,16 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
         customer_id: Uuid,
         status: Option<SubscriptionStatus>,
     ) -> Result<Vec<Subscription>> {
-        let mut query = String::from("SELECT * FROM subscriptions WHERE customer_id = $1");
-
-        if let Some(s) = status {
-            query.push_str(&format!(" AND status = '{:?}'", s));
-        }
-
-        query.push_str(" ORDER BY created_at DESC");
-
-        let subscriptions = sqlx::query_as::<_, Subscription>(&query)
-            .bind(customer_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(Error::Database)?;
+        let subscriptions = sqlx::query_as::<_, Subscription>(
+            "SELECT * FROM subscriptions WHERE customer_id = $1 \
+             AND ($2::subscription_status IS NULL OR status = $2) \
+             ORDER BY created_at DESC",
+        )
+        .bind(customer_id)
+        .bind(status)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Error::Database)?;
 
         Ok(subscriptions)
     }
@@ -740,5 +738,143 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
             .map_err(Error::Database)?;
 
         Ok(email)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped without it
+    async fn test_pool() -> Option<sqlx::PgPool> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!("Skipping DB test: cannot connect to {url}: {e}");
+                return None;
+            }
+        };
+        if let Err(e) = crate::ensure_test_migrations(&pool).await {
+            eprintln!("Skipping DB test: migration failed: {e}");
+            return None;
+        }
+        Some(pool)
+    }
+
+    /// A subscription of `customer` in `status` through `gateway`, with its own order
+    /// and product
+    async fn subscription(
+        pool: &sqlx::PgPool,
+        customer: Uuid,
+        status: &str,
+        gateway: &str,
+    ) -> Uuid {
+        let (order, product) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO orders (id, order_number, customer_email, currency, subtotal, total, \
+             status, payment_status, fulfillment_status) \
+             VALUES ($1, $2, 'filters@example.com', 'USD', 10, 10, 'confirmed', 'paid', 'pending')",
+        )
+        .bind(order)
+        .bind(format!("SUB-{order}"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO products (id, title, slug, price) VALUES ($1, 'Box', $2, 10.00)")
+            .bind(product)
+            .bind(format!("box-{product}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query_scalar(
+            "INSERT INTO subscriptions (customer_id, order_id, product_id, status, interval, \
+             amount, next_billing_at, gateway) \
+             VALUES ($1, $2, $3, $4::subscription_status, 'monthly', 10, NOW(), $5) RETURNING id",
+        )
+        .bind(customer)
+        .bind(order)
+        .bind(product)
+        .bind(status)
+        .bind(gateway)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn ids(subscriptions: Vec<Subscription>) -> Vec<Uuid> {
+        subscriptions.into_iter().map(|s| s.id).collect()
+    }
+
+    /// The list, its count and a customer's list bind their filters: a status or a
+    /// gateway picks its own subscriptions, and a quote in a value is only data
+    #[tokio::test]
+    async fn filters_pick_subscriptions_by_status_and_gateway() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let customer: Uuid = sqlx::query_scalar(
+            "INSERT INTO customers (email, first_name, last_name) VALUES ($1, 'Sub', 'Filters') \
+             RETURNING id",
+        )
+        .bind(format!("filters-{}@example.com", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let active = subscription(&pool, customer, "active", "stripe").await;
+        let paused = subscription(&pool, customer, "paused", "airwallex").await;
+        let repo = PostgresSubscriptionRepository::new(pool.clone());
+        let mine = SubscriptionFilter {
+            customer_id: Some(customer),
+            ..Default::default()
+        };
+
+        let by_status = SubscriptionFilter {
+            status: Some(SubscriptionStatus::Active),
+            ..mine.clone()
+        };
+        assert_eq!(
+            ids(repo.list(&by_status, 1, 20).await.unwrap()),
+            vec![active]
+        );
+        assert_eq!(repo.count(&by_status).await.unwrap(), 1);
+
+        let by_gateway = SubscriptionFilter {
+            gateway: Some("airwallex".into()),
+            ..mine.clone()
+        };
+        assert_eq!(
+            ids(repo.list(&by_gateway, 1, 20).await.unwrap()),
+            vec![paused]
+        );
+        assert_eq!(repo.count(&by_gateway).await.unwrap(), 1);
+
+        let quoted = SubscriptionFilter {
+            gateway: Some("stripe' OR '1'='1".into()),
+            ..mine.clone()
+        };
+        assert!(repo.list(&quoted, 1, 20).await.unwrap().is_empty());
+        assert_eq!(repo.count(&quoted).await.unwrap(), 0);
+
+        let paused_only = repo
+            .list_by_customer(customer, Some(SubscriptionStatus::Paused))
+            .await
+            .unwrap();
+        assert_eq!(ids(paused_only), vec![paused]);
+        assert_eq!(
+            repo.list_by_customer(customer, None).await.unwrap().len(),
+            2
+        );
+
+        sqlx::query("DELETE FROM customers WHERE id = $1")
+            .bind(customer)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

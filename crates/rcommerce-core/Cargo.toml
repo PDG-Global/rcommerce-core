@@ -28,7 +28,7 @@ anyhow = { workspace = true }
 tokio = { workspace = true }
 
 # Database types
-sqlx = { workspace = true, features = ["postgres", "runtime-tokio-rustls"] }
+sqlx = { workspace = true }
 
 # Validation
 validator = { workspace = true }

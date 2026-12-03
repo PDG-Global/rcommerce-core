@@ -372,7 +372,7 @@ impl PostgresProductRepository {
         );
 
         // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Product>(&query);
+        let mut query_builder = sqlx::query_as::<_, Product>(sqlx::AssertSqlSafe(query));
 
         if let Some(title) = request.title {
             query_builder = query_builder.bind(title);
@@ -874,7 +874,7 @@ impl ProductRepositoryTrait for PostgresProductRepository {
         query.push_str(&format!(" LIMIT ${} OFFSET ${}", limit_idx, offset_idx));
 
         // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Product>(&query);
+        let mut query_builder = sqlx::query_as::<_, Product>(sqlx::AssertSqlSafe(query));
 
         if let Some(category_id) = filter.category_id {
             query_builder = query_builder.bind(category_id);
@@ -944,7 +944,7 @@ impl ProductRepositoryTrait for PostgresProductRepository {
             ));
         }
 
-        let mut q = sqlx::query(&query);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query));
         if let Some(category_id) = filter.category_id {
             q = q.bind(category_id);
         }

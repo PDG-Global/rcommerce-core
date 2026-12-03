@@ -617,7 +617,7 @@ impl TaxService for DefaultTaxService {
 
         sql.push_str(" ORDER BY name");
 
-        let mut query_builder = sqlx::query_as::<_, TaxZone>(&sql);
+        let mut query_builder = sqlx::query_as::<_, TaxZone>(sqlx::AssertSqlSafe(sql));
 
         if let Some(country) = &query.country_code {
             query_builder = query_builder.bind(country.to_uppercase());

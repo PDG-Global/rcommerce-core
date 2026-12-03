@@ -46,7 +46,7 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 
 # Database
-sqlx = { workspace = true, features = ["postgres", "runtime-tokio-rustls"] }
+sqlx = { workspace = true }
 
 # Colors for terminal output
 console = "0.15"
