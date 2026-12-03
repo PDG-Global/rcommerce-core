@@ -2019,23 +2019,23 @@ pub fn payment_routes() -> Router<AppState> {
         // Initiate a payment
         .route("/payments", post(initiate_payment))
         // Get payment status
-        .route("/payments/:payment_id", get(get_payment_status))
+        .route("/payments/{payment_id}", get(get_payment_status))
         // Complete payment action (3DS, redirect)
         .route(
-            "/payments/:payment_id/complete",
+            "/payments/{payment_id}/complete",
             post(complete_payment_action),
         )
         // Refund a payment
-        .route("/payments/:payment_id/refund", post(refund_payment))
+        .route("/payments/{payment_id}/refund", post(refund_payment))
         // Save payment method
         .route("/payment-methods", post(save_payment_method))
         // Get saved payment methods
         .route(
-            "/customers/:customer_id/payment-methods",
+            "/customers/{customer_id}/payment-methods",
             get(get_saved_payment_methods),
         )
         // Delete payment method
-        .route("/payment-methods/:token", delete(delete_payment_method))
+        .route("/payment-methods/{token}", delete(delete_payment_method))
 }
 
 #[cfg(test)]

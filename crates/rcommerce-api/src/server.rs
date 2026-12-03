@@ -309,7 +309,7 @@ fn build_http_challenge_router(app_state: AppState) -> Router {
     Router::new()
         // ACME HTTP-01 challenge endpoint
         .route(
-            "/.well-known/acme-challenge/:token",
+            "/.well-known/acme-challenge/{token}",
             get(handle_acme_challenge),
         )
         // Health check (also available on HTTP)
@@ -334,11 +334,21 @@ async fn handle_acme_challenge(
     )
 }
 
-/// Redirect HTTP requests to HTTPS
+/// Redirect HTTP requests to HTTPS, on the host the request named in its `Host`
+/// header (or its URI); `X-Forwarded-Host` is not read, so a client can't choose
+/// where it is sent
 async fn handle_http_redirect(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    axum::extract::Host(host): axum::extract::Host,
-) -> impl axum::response::IntoResponse {
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()));
+    let Some(host) = host else {
+        return (axum::http::StatusCode::BAD_REQUEST, "No host").into_response();
+    };
     let path = uri.path();
     let query = uri.query().map(|q| format!("?{}", q)).unwrap_or_default();
     let https_url = format!("https://{}{}{}", host, path, query);
@@ -348,6 +358,7 @@ async fn handle_http_redirect(
         [(axum::http::header::LOCATION, https_url)],
         "Redirecting to HTTPS...",
     )
+        .into_response()
 }
 
 #[derive(Default, Clone)]
@@ -1233,13 +1244,13 @@ fn log_routes(config: &Config) {
     info!(
         "  GET  /api/v1/products             - List products (supports ?category= and ?q= search)"
     );
-    info!("  GET  /api/v1/products/:id         - Get product");
-    info!("  GET  /api/v1/products/:id/pack-options - Pack purchase options for a product");
-    info!("  GET  /api/v1/products/:id/reviews - List product reviews");
+    info!("  GET  /api/v1/products/{{id}}         - Get product");
+    info!("  GET  /api/v1/products/{{id}}/pack-options - Pack purchase options for a product");
+    info!("  GET  /api/v1/products/{{id}}/reviews - List product reviews");
     info!("  GET  /api/v1/customers            - List customers");
-    info!("  GET  /api/v1/customers/:id        - Get customer");
+    info!("  GET  /api/v1/customers/{{id}}        - Get customer");
     info!("  GET  /api/v1/orders               - List orders");
-    info!("  GET  /api/v1/orders/:id           - Get order");
+    info!("  GET  /api/v1/orders/{{id}}           - Get order");
     info!("  POST /api/v1/checkout/initiate    - Initiate checkout (with tax/shipping calc)");
     info!("  POST /api/v1/checkout/shipping    - Select shipping method");
     info!("  POST /api/v1/checkout/complete    - Complete checkout");
@@ -1248,15 +1259,15 @@ fn log_routes(config: &Config) {
     info!("  POST /api/v1/carts/guest          - Create guest cart");
     info!("  GET  /api/v1/carts/me             - Get customer cart");
     info!("  POST /api/v1/carts/merge          - Merge carts");
-    info!("  POST /api/v1/products/:id/reviews - Submit a product review (auth)");
+    info!("  POST /api/v1/products/{{id}}/reviews - Submit a product review (auth)");
     info!("  POST /api/v1/newsletter/subscribe - Subscribe to newsletter");
     info!("  GET  /api/v1/coupons              - List coupons");
     info!("  POST /api/v1/coupons              - Create coupon");
     info!("  POST /api/v1/payments/methods     - Get payment methods");
     info!("  POST /api/v1/payments             - Create payment");
-    info!("  GET  /api/v1/payments/:id         - Get payment status");
-    info!("  POST /api/v1/payments/:id/complete - Complete payment");
-    info!("  POST /api/v1/payments/:id/refund  - Refund payment");
+    info!("  GET  /api/v1/payments/{{id}}         - Get payment status");
+    info!("  POST /api/v1/payments/{{id}}/complete - Complete payment");
+    info!("  POST /api/v1/payments/{{id}}/refund  - Refund payment");
     info!("  GET  /api/v1/admin/statistics/dashboard - Dashboard stats (admin)");
     info!("  GET  /api/v1/admin/statistics/sales     - Sales statistics (admin)");
     info!("  GET  /api/v1/admin/statistics/orders    - Order statistics (admin)");
@@ -1325,7 +1336,7 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(crate::routes::checkout_router())
         // Webhooks are public (signature verification handles security)
         .route(
-            "/webhooks/:gateway_id",
+            "/webhooks/{gateway_id}",
             post(crate::routes::payment::handle_webhook),
         )
         // Contact form is public; input is validated before sending email

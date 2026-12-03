@@ -1385,12 +1385,12 @@ fn map_models_status(status: rcommerce_core::models::OrderStatus) -> LifecycleOr
 pub fn router() -> Router<AppState> {
     axum::Router::new()
         .route("/orders", get(list_orders).post(create_order))
-        .route("/orders/:id", get(get_order))
-        .route("/orders/:id/invoice", get(get_invoice))
-        .route("/orders/:id/cancel", post(cancel_order))
-        .route("/orders/:id/refund", post(refund_order))
-        .route("/orders/:id/fulfillments", post(create_fulfillment))
-        .route("/orders/:id/status", put(update_order_status))
+        .route("/orders/{id}", get(get_order))
+        .route("/orders/{id}/invoice", get(get_invoice))
+        .route("/orders/{id}/cancel", post(cancel_order))
+        .route("/orders/{id}/refund", post(refund_order))
+        .route("/orders/{id}/fulfillments", post(create_fulfillment))
+        .route("/orders/{id}/status", put(update_order_status))
 }
 
 #[cfg(test)]

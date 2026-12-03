@@ -497,9 +497,9 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/webhooks", get(list_webhooks).post(create_webhook))
         .route(
-            "/webhooks/:id",
+            "/webhooks/{id}",
             get(get_webhook).put(update_webhook).delete(delete_webhook),
         )
-        .route("/webhooks/:id/test", post(test_webhook))
-        .route("/webhooks/:id/deliveries", get(get_webhook_deliveries))
+        .route("/webhooks/{id}/test", post(test_webhook))
+        .route("/webhooks/{id}/deliveries", get(get_webhook_deliveries))
 }
