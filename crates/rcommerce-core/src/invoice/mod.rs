@@ -224,12 +224,15 @@ fn draw_line(ops: &mut Vec<Op>, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f
 
 /// Decode the embedded 88 logo PNG into a printpdf raster image (RGBA8).
 fn load_logo_image() -> Result<RawImage> {
-    let mut decoder = png::Decoder::new(LOGO_PNG);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder
         .read_info()
         .map_err(|e| Error::internal(format!("Failed to read logo PNG: {}", e)))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| Error::internal("Logo PNG too large to decode"))?;
+    let mut buf = vec![0u8; size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| Error::internal(format!("Failed to decode logo PNG: {}", e)))?;

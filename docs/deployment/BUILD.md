@@ -56,7 +56,7 @@ cargo build --release -p rcommerce-cli
 
 ### All Platforms
 
-- [Rust](https://rustup.rs/) 1.70.0 or later
+- [Rust](https://rustup.rs/) 1.95.0 or later
 - PostgreSQL 14+ (for runtime)
 
 ### macOS (Build Host for Cross-Compilation)

@@ -52,7 +52,7 @@ mime_guess = "2.0"
 tera = { workspace = true }
 
 # Colors for terminal output
-colored = "2.0"
+colored = "3"
 
 # URL parsing
 url = { workspace = true }
