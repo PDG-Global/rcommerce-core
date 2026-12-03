@@ -295,6 +295,7 @@ pub fn generate_invoice_pdf(data: &InvoiceData) -> Result<Vec<u8>> {
             scale_x: None,
             scale_y: None,
             dpi: Some(logo_dpi),
+            no_auto_scale: false,
         },
     });
     let brand_name = if data.brand_name.is_empty() {
