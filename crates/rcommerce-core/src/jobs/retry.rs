@@ -162,9 +162,9 @@ impl ExponentialBackoff {
         // Apply jitter
         let jitter_range = delay_secs * self.jitter;
         let jitter = if self.jitter > 0.0 {
-            use rand::Rng;
-            let mut rng = rand::thread_rng();
-            rng.gen_range(-jitter_range..=jitter_range)
+            use rand::RngExt;
+            let mut rng = rand::rng();
+            rng.random_range(-jitter_range..=jitter_range)
         } else {
             0.0
         };

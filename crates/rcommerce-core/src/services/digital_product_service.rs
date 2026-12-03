@@ -3,7 +3,7 @@
 //! Handles digital product file management, download tracking, and license key generation.
 
 use chrono::{Duration, Utc};
-use rand::Rng;
+use rand::RngExt;
 use sqlx::Row;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -293,8 +293,8 @@ impl DigitalProductService {
 
     /// Generate a unique download token
     fn generate_download_token(&self) -> String {
-        let mut rng = rand::thread_rng();
-        let bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
+        let mut rng = rand::rng();
+        let bytes: Vec<u8> = (0..32).map(|_| rng.random()).collect();
         hex::encode(&bytes)
     }
 
@@ -431,11 +431,11 @@ impl DigitalProductService {
 
     /// Generate a license key in format: XXXX-XXXX-XXXX-XXXX
     fn generate_license_key(&self) -> String {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let segments: Vec<String> = (0..4)
             .map(|_| {
                 (0..4)
-                    .map(|_| rng.gen_range(0..36))
+                    .map(|_| rng.random_range(0..36))
                     .map(|i| {
                         if i < 10 {
                             (b'0' + i as u8) as char
@@ -537,13 +537,13 @@ mod tests {
     /// Standalone license key generation for testing
     fn generate_license_key_static() -> String {
         const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         let segments: Vec<String> = (0..4)
             .map(|_| {
                 (0..4)
                     .map(|_| {
-                        let idx = rng.gen_range(0..CHARSET.len());
+                        let idx = rng.random_range(0..CHARSET.len());
                         CHARSET[idx] as char
                     })
                     .collect()
