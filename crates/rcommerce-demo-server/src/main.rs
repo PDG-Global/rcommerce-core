@@ -219,16 +219,14 @@ async fn main() -> Result<()> {
 
     // Initialize Tera template engine
     let template_glob = format!("{}/**/*.html", config.template_dir.display());
-    let tera = match Tera::new(&template_glob) {
-        Ok(t) => {
-            info!("Loaded {} templates", t.get_template_names().count());
-            t
-        }
+    let mut tera = Tera::new();
+    match tera.load_from_glob(&template_glob) {
+        Ok(()) => info!("Loaded {} templates", tera.get_template_names().count()),
         Err(e) => {
             warn!("Failed to load templates: {}. Using default.", e);
-            Tera::default()
+            tera = Tera::new();
         }
-    };
+    }
 
     // Initialize cache
     let cache_backend: Arc<dyn CacheBackend> = match &config.redis_url {

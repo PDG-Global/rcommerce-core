@@ -36,7 +36,7 @@ R commerce is designed to run on multiple operating systems including **FreeBSD*
 #### All Platforms
 
 ```bash
-# Rust 1.70+ (Install from https://rustup.rs)
+# Rust 1.95+ (Install from https://rustup.rs)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # PostgreSQL 13+
@@ -1045,7 +1045,7 @@ Use this checklist to verify deployment on each platform:
 - [ ] Backup strategy in place
 
 ### Build Phase
-- [ ] Rust toolchain installed (1.70+)
+- [ ] Rust toolchain installed (1.95+)
 - [ ] All dependencies available
 - [ ] Binary compiles without errors
 - [ ] Tests pass (`cargo test`)
