@@ -247,7 +247,9 @@ impl SettlementSync {
         if limit > 0 {
             query.push_str(&format!(" LIMIT {}", limit));
         }
-        let intent_ids: Vec<String> = sqlx::query_scalar(&query).fetch_all(pool).await?;
+        let intent_ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(pool)
+            .await?;
 
         let mut report = SyncReport {
             queried: intent_ids.len(),

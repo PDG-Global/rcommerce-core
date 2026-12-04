@@ -142,7 +142,7 @@ impl OrderRepository for PostgresOrderRepository {
 
         sql.push_str(" ORDER BY created_at DESC");
 
-        let mut query = sqlx::query_as::<_, Order>(&sql);
+        let mut query = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(sql));
 
         if let Some(customer_id) = filter.customer_id {
             query = query.bind(customer_id);
@@ -184,7 +184,7 @@ impl OrderRepository for PostgresOrderRepository {
             sql.push_str(&format!(" AND status = ${}", bind_idx));
         }
 
-        let mut query = sqlx::query_scalar::<_, i64>(&sql);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
 
         if let Some(customer_id) = filter.customer_id {
             query = query.bind(customer_id);

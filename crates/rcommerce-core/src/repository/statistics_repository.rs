@@ -224,7 +224,7 @@ impl StatisticsRepository for PgStatisticsRepository {
     ) -> Result<Vec<SalesSummary>> {
         let trunc = self.date_trunc(period);
 
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT 
                 DATE_TRUNC('{}', created_at) as period_start,
@@ -238,7 +238,7 @@ impl StatisticsRepository for PgStatisticsRepository {
             ORDER BY period_start
             "#,
             trunc, trunc
-        ))
+        )))
         .bind(date_from)
         .bind(date_to)
         .fetch_all(&self.pool)
@@ -472,7 +472,8 @@ impl StatisticsRepository for PgStatisticsRepository {
             limit_param
         ));
 
-        let mut query_builder = sqlx::query_as::<_, ProductPerformanceRow>(&query);
+        let mut query_builder =
+            sqlx::query_as::<_, ProductPerformanceRow>(sqlx::AssertSqlSafe(query));
 
         if let Some(from) = date_from {
             query_builder = query_builder.bind(from);
@@ -680,7 +681,7 @@ impl StatisticsRepository for PgStatisticsRepository {
     ) -> Result<Vec<RevenueDataPoint>> {
         let trunc = self.date_trunc(period);
 
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT 
                 DATE_TRUNC('{}', created_at) as period,
@@ -693,7 +694,7 @@ impl StatisticsRepository for PgStatisticsRepository {
             ORDER BY period
             "#,
             trunc, trunc, periods_count, trunc, trunc
-        ))
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(Error::Database)?;

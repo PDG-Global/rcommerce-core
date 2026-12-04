@@ -1368,13 +1368,15 @@ async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> an
 async fn migration_022_upgrade_handles_legacy_duplicate_identifiers() -> anyhow::Result<()> {
     let pool = test_pool().await?;
     let schema = format!("payment_022_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await?;
     let mut connection = pool.acquire().await?;
-    sqlx::query(&format!("SET search_path TO {schema}, public"))
-        .execute(&mut *connection)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO {schema}, public"
+    )))
+    .execute(&mut *connection)
+    .await?;
     sqlx::raw_sql(
         "CREATE TABLE customers (id UUID PRIMARY KEY, airwallex_customer_id VARCHAR(255)); \
          CREATE TABLE orders (id UUID PRIMARY KEY); \
@@ -1467,7 +1469,7 @@ async fn migration_022_upgrade_handles_legacy_duplicate_identifiers() -> anyhow:
     sqlx::query("SET search_path TO public")
         .execute(&mut *connection)
         .await?;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&mut *connection)
         .await?;
     Ok(())

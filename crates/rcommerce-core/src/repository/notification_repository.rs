@@ -278,7 +278,7 @@ impl NotificationRepository for PostgresNotificationRepository {
             }
         ));
 
-        let mut q = sqlx::query_as::<_, Notification>(&query);
+        let mut q = sqlx::query_as::<_, Notification>(sqlx::AssertSqlSafe(query));
 
         if let Some(s) = status {
             q = q.bind(s);
