@@ -735,6 +735,50 @@ mod tests {
     }
 
     #[test]
+    fn test_admin_order_email_address_is_markup_and_escaped() {
+        let detail = sample_order_detail("0.00");
+        let addr = sample_address_json();
+        let hostile = serde_json::json!({
+            "first_name": "<script>alert(1)</script>",
+            "last_name": "Eve",
+            "address1": "<img src=x onerror=alert(2)>",
+            "address2": "",
+            "city": "Boston",
+            "state": "MA",
+            "zip": "02110",
+            "country": "US"
+        });
+        let notification = build_admin_order_notification(
+            "admin@example.com",
+            &detail,
+            Some(&addr),
+            Some(&hostile),
+            &brand_fixture(),
+        )
+        .unwrap();
+        let html = notification.html_body.as_deref().unwrap();
+        // Shipping column renders as markup, not escaped tags
+        assert!(
+            html.contains(
+                "<strong>Jane Doe</strong><br>123 Main St<br>Los Angeles, CA 90001<br>US</p>"
+            ),
+            "shipping address must render as markup: {html}"
+        );
+        assert!(
+            !html.contains("&lt;strong&gt;"),
+            "address markup double-escaped"
+        );
+        assert!(
+            !html.contains("&lt;br&gt;"),
+            "address markup double-escaped"
+        );
+        // Billing column: guest-typed fields stay escaped
+        assert!(!html.contains("<script>alert(1)"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; Eve"));
+    }
+
+    #[test]
     fn test_admin_order_email_hides_zero_tax_row() {
         let detail = sample_order_detail("0.00");
         let addr = sample_address_json();

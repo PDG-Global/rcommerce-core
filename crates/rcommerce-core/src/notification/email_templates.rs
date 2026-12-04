@@ -4,7 +4,7 @@
 //! It uses the existing template system with the invoice.html as the base design.
 
 use crate::notification::{
-    templates::{NotificationTemplate, TemplateVariables},
+    templates::{escape_html_value, NotificationTemplate, TemplateVariables},
     Notification, NotificationChannel,
 };
 use crate::Result;
@@ -355,11 +355,17 @@ impl EmailNotificationFactory {
         html
     }
 
-    /// Format address as HTML
+    /// Format address as HTML. The result is inserted raw (it is in
+    /// RAW_HTML_KEYS), so every guest-typed field is escaped here.
     pub fn format_address(address: &Address) -> String {
         format!(
             "<p style=\"margin:0;font-size:13px;line-height:1.7;color:#333333;\"><strong>{}</strong><br>{}<br>{}, {} {}<br>{}</p>",
-            address.name, address.street, address.city, address.state, address.zip, address.country
+            escape_html_value(&address.name),
+            escape_html_value(&address.street),
+            escape_html_value(&address.city),
+            escape_html_value(&address.state),
+            escape_html_value(&address.zip),
+            escape_html_value(&address.country)
         )
     }
 }
@@ -617,5 +623,88 @@ mod tests {
         assert!(html.contains("John Doe"));
         assert!(html.contains("123 Main St"));
         assert!(html.contains("New York"));
+    }
+
+    fn hostile_address() -> Address {
+        Address {
+            name: "<script>alert(1)</script>Eve".to_string(),
+            street: "<img src=x onerror=alert(2)>1 Rd".to_string(),
+            city: "A&B\"town".to_string(),
+            state: "<b>".to_string(),
+            zip: "'0'".to_string(),
+            country: "<i>US</i>".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_address_formatting_escapes_guest_fields() {
+        let html = EmailNotificationFactory::format_address(&hostile_address());
+        // Structure stays markup
+        assert!(html.starts_with("<p style="));
+        assert!(html.contains("<strong>&lt;script&gt;alert(1)&lt;/script&gt;Eve</strong><br>"));
+        // Every guest-typed field is escaped
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img"));
+        assert!(!html.contains("<b>") && !html.contains("<i>"));
+        assert!(html.contains("A&amp;B&quot;town"));
+        assert!(html.contains("&#39;0&#39;"));
+    }
+
+    fn confirmation_html(addr: &Address) -> String {
+        let items = vec![];
+        let notification = EmailNotificationFactory::order_confirmation(OrderConfirmationParams {
+            recipient_email: "customer@example.com",
+            customer_name: "John",
+            order_number: "ORD-3",
+            order_date: "Dec 04, 2026",
+            order_total: "USD 108.00",
+            subtotal: "$88.00",
+            discount_total: "$0.00",
+            discount_code: None,
+            shipping_total: "$20.00",
+            shipping_method: "",
+            tax_total: "$0.00",
+            items: &items,
+            shipping_address: addr,
+            billing_address: addr,
+            branding: &crate::config::BrandingConfig::default(),
+        })
+        .expect("order confirmation email must build");
+        notification.html_body.expect("html body must be present")
+    }
+
+    #[test]
+    fn test_order_confirmation_address_renders_as_markup() {
+        let addr = Address {
+            name: "John Doe".to_string(),
+            street: "123 Main St, Apt 5".to_string(),
+            city: "Brookline".to_string(),
+            state: "MA".to_string(),
+            zip: "02446".to_string(),
+            country: "US".to_string(),
+        };
+        let html = confirmation_html(&addr);
+        assert!(
+            html.contains(
+                "<strong>John Doe</strong><br>123 Main St, Apt 5<br>Brookline, MA 02446<br>US</p>"
+            ),
+            "address block must render as markup: {html}"
+        );
+        assert!(
+            !html.contains("&lt;strong&gt;"),
+            "address markup double-escaped"
+        );
+        assert!(
+            !html.contains("&lt;br&gt;"),
+            "address markup double-escaped"
+        );
+    }
+
+    #[test]
+    fn test_order_confirmation_address_escapes_hostile_fields() {
+        let html = confirmation_html(&hostile_address());
+        assert!(!html.contains("<script>alert(1)"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;Eve"));
     }
 }
