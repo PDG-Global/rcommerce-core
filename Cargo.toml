@@ -23,11 +23,11 @@ tokio = { version = "1.35", features = ["full"] }
 tokio-stream = "0.1"
 
 # HTTP server
-axum = { version = "0.7", features = ["macros"] }
+axum = { version = "0.8", features = ["macros"] }
 hyper = "1.1"
-tower = "0.4"
+tower = "0.5"
 http = "1.0"
-tower-http = { version = "0.5", features = ["trace", "cors", "compression-br", "compression-deflate", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "compression-br", "compression-deflate", "compression-gzip"] }
 
 # Database
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json", "rust_decimal", "derive"] }
@@ -76,7 +76,7 @@ tokio-smtp = "0.1"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder"] }
 
 # HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "multipart", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "multipart", "stream", "form", "query"] }
 
 # Pagination
 ulid = { version = "1.1", features = ["serde"] }
@@ -125,7 +125,7 @@ log = "0.4"
 # --- Missing dependencies added below ---
 
 # WebSocket support
-tokio-tungstenite = "0.21"
+tokio-tungstenite = "0.30"
 futures = "0.3"
 
 # Redis caching

@@ -242,13 +242,13 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/customers", get(list_customers))
         .route("/customers/me", get(get_current_customer))
-        .route("/customers/:id", get(get_customer))
+        .route("/customers/{id}", get(get_customer))
         .route(
             "/customers/me/addresses",
             get(list_addresses).post(create_address),
         )
         .route(
-            "/customers/me/addresses/:address_id",
+            "/customers/me/addresses/{address_id}",
             put(update_address).delete(delete_address),
         )
 }

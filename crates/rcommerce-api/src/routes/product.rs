@@ -514,10 +514,10 @@ pub async fn delete_product(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/products", get(list_products))
-        .route("/products/:id", get(get_product))
-        .route("/products/:id/pack-options", get(get_pack_options))
+        .route("/products/{id}", get(get_product))
+        .route("/products/{id}/pack-options", get(get_pack_options))
         .route("/categories", get(list_categories))
-        .route("/categories/:slug", get(get_category))
+        .route("/categories/{slug}", get(get_category))
 }
 
 /// List all active product categories
@@ -579,7 +579,7 @@ pub async fn get_category(
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/products", post(create_product))
-        .route("/products/:id", put(update_product).delete(delete_product))
+        .route("/products/{id}", put(update_product).delete(delete_product))
 }
 
 #[cfg(test)]

@@ -446,11 +446,11 @@ async fn admin_get_stats(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(
-            "/subscriptions/:id/dunning-history",
+            "/subscriptions/{id}/dunning-history",
             get(get_dunning_history),
         )
         .route(
-            "/subscriptions/:id/reset-dunning",
+            "/subscriptions/{id}/reset-dunning",
             post(reset_dunning_state),
         )
 }
@@ -461,7 +461,10 @@ pub fn admin_router() -> Router<AppState> {
         .route("/admin/dunning/process", post(admin_process_dunning))
         .route("/admin/dunning/retries", get(admin_list_pending_retries))
         .route("/admin/dunning/retries/due", get(admin_list_due_retries))
-        .route("/admin/dunning/retry/:invoice_id", post(admin_manual_retry))
+        .route(
+            "/admin/dunning/retry/{invoice_id}",
+            post(admin_manual_retry),
+        )
         .route("/admin/dunning/config", get(admin_get_config))
         .route("/admin/dunning/stats", get(admin_get_stats))
         .route(

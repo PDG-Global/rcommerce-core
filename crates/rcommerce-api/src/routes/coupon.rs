@@ -267,11 +267,11 @@ pub fn router() -> Router<AppState> {
         // Coupon CRUD
         .route("/coupons", get(list_coupons).post(create_coupon))
         .route(
-            "/coupons/:coupon_id",
+            "/coupons/{coupon_id}",
             get(get_coupon).put(update_coupon).delete(delete_coupon),
         )
         // Coupon validation
         .route("/coupons/validate", post(validate_coupon))
         // Coupon stats
-        .route("/coupons/:coupon_id/stats", get(get_coupon_stats))
+        .route("/coupons/{coupon_id}/stats", get(get_coupon_stats))
 }

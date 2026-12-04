@@ -10,7 +10,7 @@
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use axum::{
-    extract::{Extension, Path, State},
+    extract::{rejection::JsonRejection, Extension, Path, State},
     http::StatusCode,
     routing::{get, post, put},
     Json, Router,
@@ -34,14 +34,17 @@ pub struct GuestCartRequest {
     pub currency: Option<String>,
 }
 
+/// The body is optional: none, an empty one, `null` or anything unreadable gets
+/// the store's currency
 pub async fn create_guest_cart(
     State(state): State<AppState>,
-    body: Option<Json<GuestCartRequest>>,
+    body: Result<Json<GuestCartRequest>, JsonRejection>,
 ) -> Result<Json<CartWithItems>, Error> {
     // Generate session token for guest cart
     let session_token = format!("sess_{}", Uuid::new_v4().to_string().replace("-", ""));
 
     let currency = body
+        .ok()
         .and_then(|Json(b)| b.currency)
         .filter(|c| !c.trim().is_empty())
         .unwrap_or_else(|| state.default_currency.clone());
@@ -557,17 +560,17 @@ pub fn public_router() -> Router<AppState> {
         // Guest cart creation is always public
         .route("/carts/guest", post(create_guest_cart))
         // Guest carts are identified by UUID; customer carts require their owner
-        .route("/carts/:cart_id", get(get_cart).delete(delete_cart))
+        .route("/carts/{cart_id}", get(get_cart).delete(delete_cart))
         .route(
-            "/carts/:cart_id/items",
+            "/carts/{cart_id}/items",
             post(add_item_to_cart).delete(clear_cart),
         )
         .route(
-            "/carts/:cart_id/items/:item_id",
+            "/carts/{cart_id}/items/{item_id}",
             put(update_cart_item).delete(remove_cart_item),
         )
         .route(
-            "/carts/:cart_id/coupon",
+            "/carts/{cart_id}/coupon",
             post(apply_coupon).delete(remove_coupon),
         )
 }

@@ -89,7 +89,7 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 tokio-rustls = { workspace = true }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 
 # Let's Encrypt (optional, enabled by default) - pure Rust, no OpenSSL
 rustls-acme = { version = "0.15", optional = true, features = ["axum"] }

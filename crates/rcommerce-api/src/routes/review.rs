@@ -126,18 +126,18 @@ pub async fn delete_product_review(
 
 /// Router for public review routes
 pub fn public_router() -> Router<AppState> {
-    Router::new().route("/products/:id/reviews", get(list_product_reviews))
+    Router::new().route("/products/{id}/reviews", get(list_product_reviews))
 }
 
 /// Router for review routes requiring JWT authentication
 pub fn protected_router() -> Router<AppState> {
-    Router::new().route("/products/:id/reviews", post(create_product_review))
+    Router::new().route("/products/{id}/reviews", post(create_product_review))
 }
 
 /// Router for admin review routes (mounted under the admin middleware layer)
 pub fn admin_router() -> Router<AppState> {
     Router::new().route(
-        "/admin/products/:id/reviews/:review_id",
+        "/admin/products/{id}/reviews/{review_id}",
         delete(delete_product_review),
     )
 }

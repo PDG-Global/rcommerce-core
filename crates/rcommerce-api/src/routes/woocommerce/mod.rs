@@ -47,13 +47,13 @@ pub fn wc_v3_routes() -> Router<AppState> {
     // Products
     let app = dual(app, "/products", get(products::list_products));
     let app = dual(app, "/products/categories", get(products::list_categories));
-    let app = dual(app, "/products/:id", get(products::get_product));
+    let app = dual(app, "/products/{id}", get(products::get_product));
     // Orders
     let app = dual(app, "/orders", get(orders::list_orders));
     // Dianxiaomi updates orders via POST as well as PUT
     let app = dual(
         app,
-        "/orders/:id",
+        "/orders/{id}",
         get(orders::get_order)
             .put(orders::update_order)
             .post(orders::update_order),
@@ -61,21 +61,21 @@ pub fn wc_v3_routes() -> Router<AppState> {
     // Shipment tracking (WooCommerce Shipment Tracking plugin compatible)
     // Dianxiaomi posts a shipment note when marking an order shipped; it uses
     // an uppercase "NOTES" path segment, and axum matching is case-sensitive
-    let app = dual(app, "/orders/:id/notes", post(orders::create_order_note));
-    let app = dual(app, "/orders/:id/NOTES", post(orders::create_order_note));
+    let app = dual(app, "/orders/{id}/notes", post(orders::create_order_note));
+    let app = dual(app, "/orders/{id}/NOTES", post(orders::create_order_note));
     let app = dual(
         app,
-        "/orders/:order_id/shipment-trackings",
+        "/orders/{order_id}/shipment-trackings",
         get(tracking::list_trackings).post(tracking::create_tracking),
     );
     let app = dual(
         app,
-        "/orders/:order_id/shipment-trackings/:id",
+        "/orders/{order_id}/shipment-trackings/{id}",
         put(tracking::update_tracking),
     );
     // Customers
     let app = dual(app, "/customers", get(customers::list_customers));
-    let app = dual(app, "/customers/:id", get(customers::get_customer));
+    let app = dual(app, "/customers/{id}", get(customers::get_customer));
     // System status
     let app = dual(app, "/system_status", get(system_status::system_status));
     // Unknown paths inside the WC namespace must still return a JSON body
@@ -190,7 +190,7 @@ mod layer_probe_tests {
 
     #[tokio::test]
     async fn router_layer_cannot_fix_trailing_slash() {
-        let inner = Router::new().route("/orders/:id", get(|| async { "ok" }));
+        let inner = Router::new().route("/orders/{id}", get(|| async { "ok" }));
         // nest-then-layer: axum still skips the layer for unmatched requests
         let app = Router::new()
             .nest("/wc", inner.clone())
@@ -208,8 +208,8 @@ mod layer_probe_tests {
     async fn dual_route_registration_handles_trailing_slash() {
         let handler = get(|| async { "ok" });
         let inner = Router::new()
-            .route("/orders/:id", handler.clone())
-            .route("/orders/:id/", handler);
+            .route("/orders/{id}", handler.clone())
+            .route("/orders/{id}/", handler);
         let build = || Router::new().nest("/wc", inner.clone());
         assert_eq!(probe(build(), "/wc/orders/5").await, 200);
         assert_eq!(probe(build(), "/wc/orders/5/").await, 200);
