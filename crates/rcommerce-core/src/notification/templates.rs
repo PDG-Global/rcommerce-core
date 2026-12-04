@@ -36,13 +36,22 @@ pub struct NotificationTemplate {
 }
 
 /// Variable keys whose values are server-built HTML blocks (item rows,
-/// discount rows). Only these are inserted into HTML templates unescaped.
-const RAW_HTML_KEYS: &[&str] = &["items", "discount_row", "tax_row", "discount_line"];
+/// discount rows, address blocks). Only these are inserted into HTML
+/// templates unescaped, so whoever builds them must escape every
+/// guest-typed field inside (see `format_address`, `add_addresses`).
+const RAW_HTML_KEYS: &[&str] = &[
+    "items",
+    "discount_row",
+    "tax_row",
+    "discount_line",
+    "shipping_address",
+    "billing_address",
+];
 
 /// Escape a template variable for insertion into an HTML email. All
 /// guest-typed values (names, emails, addresses) pass through this; only
 /// RAW_HTML_KEYS keep their markup.
-fn escape_html_value(value: &str) -> String {
+pub(crate) fn escape_html_value(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1050,12 +1059,12 @@ impl TemplateVariables {
 
         let shipping_str = format!(
             "{}<br>{}<br>{}, {} {}<br>{}",
-            recipient_name,
-            street_address,
-            shipping.city,
-            shipping.state.as_deref().unwrap_or(""),
-            shipping.zip,
-            shipping.country
+            escape_html_value(&recipient_name),
+            escape_html_value(&street_address),
+            escape_html_value(&shipping.city),
+            escape_html_value(shipping.state.as_deref().unwrap_or("")),
+            escape_html_value(&shipping.zip),
+            escape_html_value(&shipping.country)
         );
         self.add("shipping_address".to_string(), shipping_str);
 
@@ -1072,12 +1081,12 @@ impl TemplateVariables {
 
         let billing_str = format!(
             "{}<br>{}<br>{}, {} {}<br>{}",
-            billing_recipient,
-            billing_street,
-            billing.city,
-            billing.state.as_deref().unwrap_or(""),
-            billing.zip,
-            billing.country
+            escape_html_value(&billing_recipient),
+            escape_html_value(&billing_street),
+            escape_html_value(&billing.city),
+            escape_html_value(billing.state.as_deref().unwrap_or("")),
+            escape_html_value(&billing.zip),
+            escape_html_value(&billing.country)
         );
         self.add("billing_address".to_string(), billing_str);
 
@@ -1150,8 +1159,8 @@ mod tests {
                 vars.insert(name.clone(), hostile);
             }
             // Server-built rows pass raw by design; give them benign rows.
-            for key in ["items", "discount_row", "tax_row", "discount_line"] {
-                vars.insert(key, "<table><tr><td>row</td></tr></table>");
+            for key in RAW_HTML_KEYS {
+                vars.insert(*key, "<table><tr><td>row</td></tr></table>");
             }
             let out = template.render_html(&vars).unwrap().unwrap();
             assert!(
@@ -1161,6 +1170,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn add_addresses_escapes_fields_and_keeps_line_breaks() {
+        let addr = crate::common::Address {
+            id: uuid::Uuid::nil(),
+            customer_id: uuid::Uuid::nil(),
+            first_name: "<script>x</script>".to_string(),
+            last_name: "Eve".to_string(),
+            company: None,
+            phone: None,
+            address1: "1 Rd".to_string(),
+            address2: None,
+            city: "A&B".to_string(),
+            state: Some("MA".to_string()),
+            country: "US".to_string(),
+            zip: "02446".to_string(),
+            is_default_shipping: false,
+            is_default_billing: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let template = NotificationTemplate::load("order_confirmation_html").unwrap();
+        let mut vars = TemplateVariables::new();
+        vars.add_addresses(&addr, &addr);
+        let out = template.render_html(&vars).unwrap().unwrap();
+        assert!(
+            out.contains("&lt;script&gt;x&lt;/script&gt; Eve<br>1 Rd<br>A&amp;B, MA 02446<br>US")
+        );
+        assert!(!out.contains("<script>x"));
+        assert!(!out.contains("&lt;br&gt;"), "line breaks double-escaped");
+    }
 
     #[test]
     fn html_render_escapes_guest_values_but_keeps_server_rows() {
