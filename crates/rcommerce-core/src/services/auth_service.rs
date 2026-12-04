@@ -1,8 +1,6 @@
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use password_hash::rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::sync::Arc;
@@ -29,9 +27,9 @@ impl AuthService {
 
     /// Hash a password using Argon2id (modern standard)
     pub fn hash_password(&self, password: &str) -> Result<String> {
-        let salt = SaltString::generate(&mut OsRng);
+        // a random salt from the operating system
         argon2()
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map(|h| h.to_string())
             .map_err(|e| Error::internal(format!("Failed to hash password: {}", e)))
     }
@@ -197,7 +195,7 @@ impl AuthService {
         };
 
         let header = Header::new(jsonwebtoken::Algorithm::HS256);
-        let encoding_key = EncodingKey::from_secret(self.config.security.jwt.secret.as_bytes());
+        let encoding_key = self.encoding_key()?;
 
         encode(&header, &claims, &encoding_key)
             .map_err(|e| Error::internal(format!("Failed to generate JWT: {}", e)))
@@ -227,15 +225,27 @@ impl AuthService {
         };
 
         let header = Header::new(jsonwebtoken::Algorithm::HS256);
-        let encoding_key = EncodingKey::from_secret(self.config.security.jwt.secret.as_bytes());
+        let encoding_key = self.encoding_key()?;
 
         encode(&header, &claims, &encoding_key)
             .map_err(|e| Error::internal(format!("Failed to generate refresh token: {}", e)))
     }
 
+    /// The key that signs the store's tokens (its JWT secret)
+    fn encoding_key(&self) -> Result<EncodingKey> {
+        EncodingKey::from_secret(self.config.security.jwt.secret.as_bytes())
+            .map_err(|e| Error::internal(format!("Unusable JWT secret: {}", e)))
+    }
+
+    /// The key that checks the store's tokens (its JWT secret)
+    fn decoding_key(&self) -> Result<DecodingKey> {
+        DecodingKey::from_secret(self.config.security.jwt.secret.as_bytes())
+            .map_err(|e| Error::internal(format!("Unusable JWT secret: {}", e)))
+    }
+
     /// Verify and decode a JWT token
     pub fn verify_token(&self, token: &str) -> Result<JwtClaims> {
-        let decoding_key = DecodingKey::from_secret(self.config.security.jwt.secret.as_bytes());
+        let decoding_key = self.decoding_key()?;
         let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
         // Disable audience validation since we're using simple validation
         validation.validate_aud = false;
@@ -292,7 +302,7 @@ impl AuthService {
         };
 
         let header = Header::new(jsonwebtoken::Algorithm::HS256);
-        let encoding_key = EncodingKey::from_secret(self.config.security.jwt.secret.as_bytes());
+        let encoding_key = self.encoding_key()?;
 
         encode(&header, &claims, &encoding_key)
             .map_err(|e| Error::internal(format!("Failed to generate password reset token: {}", e)))
@@ -332,7 +342,7 @@ impl AuthService {
         };
 
         let header = Header::new(jsonwebtoken::Algorithm::HS256);
-        let encoding_key = EncodingKey::from_secret(self.config.security.jwt.secret.as_bytes());
+        let encoding_key = self.encoding_key()?;
 
         encode(&header, &claims, &encoding_key).map_err(|e| {
             Error::internal(format!(
@@ -354,11 +364,11 @@ impl AuthService {
     }
 
     fn generate_prefix(&self) -> String {
-        use rand::Rng;
+        use rand::RngExt;
         let prefix_length = self.config.security.api_key_prefix_length;
 
-        rand::thread_rng()
-            .sample_iter(&rand::distributions::Standard)
+        rand::rng()
+            .sample_iter(&rand::distr::StandardUniform)
             .filter_map(|b: u8| {
                 if b < 240 {
                     Some(format!("{:02x}", b))
@@ -372,11 +382,11 @@ impl AuthService {
     }
 
     fn generate_secret(&self) -> String {
-        use rand::Rng;
+        use rand::RngExt;
         let secret_length = self.config.security.api_key_secret_length;
 
-        rand::thread_rng()
-            .sample_iter(&rand::distributions::Standard)
+        rand::rng()
+            .sample_iter(&rand::distr::StandardUniform)
             .filter_map(|b: u8| {
                 if b < 240 {
                     Some(format!("{:02x}", b))

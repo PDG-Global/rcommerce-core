@@ -163,9 +163,9 @@ pub async fn create_webhook(
 
     // Generate secret if not provided
     let secret = request.secret.unwrap_or_else(|| {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let bytes: Vec<u8> = (0..32).map(|_| rng.random()).collect();
         hex::encode(bytes)
     });
 
@@ -479,7 +479,7 @@ pub async fn get_webhook_deliveries(
 
 /// Sign webhook payload with HMAC-SHA256
 fn sign_payload(payload: &serde_json::Value, secret: &str) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
     type HmacSha256 = Hmac<Sha256>;

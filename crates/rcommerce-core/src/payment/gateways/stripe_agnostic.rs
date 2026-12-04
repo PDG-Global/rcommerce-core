@@ -3,7 +3,7 @@
 //! Server-to-server implementation that handles card data securely without exposing keys to frontend.
 
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use reqwest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
