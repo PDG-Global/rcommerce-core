@@ -87,7 +87,6 @@ reqwest = { workspace = true }
 
 # TLS/SSL
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 tokio-rustls = { workspace = true }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 

@@ -128,7 +128,7 @@ impl CacheBackend for RedisCache {
 
         match data {
             Some(bytes) => {
-                let cached: CachedResponse = bincode::deserialize(&bytes)?;
+                let cached: CachedResponse = serde_json::from_slice(&bytes)?;
                 Ok(Some(cached))
             }
             None => Ok(None),
@@ -137,7 +137,7 @@ impl CacheBackend for RedisCache {
 
     async fn set(&self, key: &str, value: &CachedResponse, ttl_secs: u64) -> Result<()> {
         let mut conn = self.client.clone();
-        let data = bincode::serialize(value)?;
+        let data = serde_json::to_vec(value)?;
         let ttl = if ttl_secs > 0 {
             ttl_secs
         } else {

@@ -85,7 +85,6 @@ dashmap = { workspace = true }
 
 # Import functionality
 csv = "1.3"
-quick-xml = { version = "0.31", features = ["serialize"] }
 arc-swap = { workspace = true }
 
 # URL parsing
@@ -116,10 +115,10 @@ time = { workspace = true }
 handlebars = { workspace = true }
 
 # LRU Cache support  
-lru = "0.12"
+lru = "0.19"
 
 # PDF generation (invoices)
-printpdf = { version = "0.11", features = ["images"] }
+printpdf = { version = "0.13", default-features = false, features = ["images"] }
 png = "0.17"
 
 [dev-dependencies]
