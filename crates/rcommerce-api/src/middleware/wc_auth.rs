@@ -59,22 +59,11 @@ pub async fn wc_auth_middleware(
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, impl IntoResponse> {
-    let method = request.method().clone();
-    let uri = request.uri().clone();
-    let headers = request.headers().clone();
+    let path = request.uri().path().to_string();
 
     tracing::info!(
-        "[WC] {} {} | User-Agent: {} | Authorization: {}",
-        method,
-        uri,
-        headers
-            .get("user-agent")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("(none)"),
-        headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("(none)"),
+        "{}",
+        request_log_line(request.method(), request.uri(), request.headers())
     );
 
     let credentials =
@@ -83,7 +72,7 @@ pub async fn wc_auth_middleware(
     let (ck, cs) = match credentials {
         Some(creds) => creds,
         None => {
-            tracing::warn!("[WC] No credentials found in request to {}", uri);
+            tracing::warn!("[WC] No credentials found in request to {}", path);
             return Err(wc_error_response(
                 401,
                 "woocommerce_rest_cannot_view",
@@ -92,25 +81,14 @@ pub async fn wc_auth_middleware(
         }
     };
 
-    tracing::info!(
-        "[WC] Extracted consumer_key: {}...{}",
-        &ck[..ck.len().min(8)],
-        if ck.len() > 8 {
-            &ck[ck.len() - 3..]
-        } else {
-            ""
-        }
-    );
+    tracing::info!("[WC] Extracted consumer_key: {}", redacted_key(&ck));
 
     // Strip ck_ and cs_ prefixes to get the rCommerce key format
     let prefix = ck.strip_prefix("ck_").unwrap_or(&ck);
     let secret = cs.strip_prefix("cs_").unwrap_or(&cs);
     let full_key = format!("{}.{}", prefix, secret);
 
-    tracing::info!(
-        "[WC] Verifying key prefix: {}...",
-        &prefix[..prefix.len().min(8)]
-    );
+    tracing::info!("[WC] Verifying key prefix: {}", redacted_key(prefix));
 
     let key_record = match repo.verify_key(&full_key).await {
         Ok(Some(record)) => {
@@ -120,7 +98,7 @@ pub async fn wc_auth_middleware(
         Ok(None) => {
             tracing::warn!(
                 "[WC] Key verification failed — key not found or revoked (prefix: {})",
-                prefix
+                redacted_key(prefix)
             );
             return Err(wc_error_response(
                 401,
@@ -163,6 +141,38 @@ pub async fn wc_auth_middleware(
     Ok(response)
 }
 
+/// The request log line: method, path, User-Agent and whether an
+/// Authorization header was present. Credentials arrive in the query string
+/// (`consumer_key`/`consumer_secret`) and in the Authorization header, so the
+/// query string and the header value are deliberately left out.
+fn request_log_line(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+) -> String {
+    format!(
+        "[WC] {} {} | User-Agent: {} | Authorization: {}",
+        method,
+        uri.path(),
+        headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("(none)"),
+        if headers.contains_key("authorization") {
+            "(present)"
+        } else {
+            "(none)"
+        },
+    )
+}
+
+/// A consumer key reduced to a short prefix for logs; never the whole key and
+/// never the secret.
+fn redacted_key(key: &str) -> String {
+    let prefix: String = key.chars().take(8).collect();
+    format!("{prefix}…")
+}
+
 /// Extract ck_xxx:cs_xxx from Basic Auth header
 fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
     let header = headers
@@ -170,21 +180,11 @@ fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String
         .to_str()
         .ok()?;
 
-    tracing::debug!(
-        "[WC] Raw Authorization header: {}",
-        &header[..header.len().min(40)]
-    );
-
     let encoded = header.strip_prefix("Basic ")?.trim();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
     let credentials = String::from_utf8(decoded).ok()?;
-
-    tracing::debug!(
-        "[WC] Decoded Basic auth: {}...",
-        &credentials[..credentials.len().min(20)]
-    );
 
     let (key, secret) = credentials.split_once(':')?;
 
@@ -207,4 +207,65 @@ fn extract_query_credentials(uri: &axum::http::Uri) -> Option<(String, String)> 
     }
 
     Some((key.to_string(), secret.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, Method, Uri};
+
+    #[test]
+    fn request_log_line_contains_no_credentials() {
+        let uri: Uri = "/wp-json/wc/v3/orders?consumer_key=ck_public_part_123\
+                        &consumer_secret=cs_the_secret_value&page=2"
+            .parse()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Basic Y2tfcHVibGljX3BhcnRfMTIzOmNzX3RoZV9zZWNyZXRfdmFsdWU="),
+        );
+        headers.insert("user-agent", HeaderValue::from_static("WooCommerce/8.0"));
+
+        let line = request_log_line(&Method::GET, &uri, &headers);
+
+        assert!(line.contains("GET /wp-json/wc/v3/orders"), "{line}");
+        assert!(line.contains("User-Agent: WooCommerce/8.0"), "{line}");
+        assert!(line.contains("Authorization: (present)"), "{line}");
+        for leaked in [
+            "cs_the_secret_value",
+            "consumer_secret",
+            "ck_public_part_123",
+            "consumer_key",
+            "Y2tfcHVibGlj",
+            "Basic ",
+            "page=2",
+            "?",
+        ] {
+            assert!(!line.contains(leaked), "{leaked:?} leaked into {line:?}");
+        }
+
+        let anonymous = request_log_line(&Method::GET, &uri, &HeaderMap::new());
+        assert!(anonymous.contains("Authorization: (none)"), "{anonymous}");
+        assert!(!anonymous.contains("cs_the_secret_value"));
+    }
+
+    #[test]
+    fn redacted_key_keeps_only_a_short_prefix() {
+        assert_eq!(redacted_key("ck_1234567890abcdef"), "ck_12345…");
+        assert_eq!(redacted_key("ck_1"), "ck_1…");
+        assert!(!redacted_key("ck_1234567890abcdef").contains("90abcdef"));
+    }
+
+    #[test]
+    fn query_credentials_are_extracted_but_not_logged() {
+        let uri: Uri = "/wp-json/wc/v3/orders?consumer_key=ck_a&consumer_secret=cs_b"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            extract_query_credentials(&uri),
+            Some(("ck_a".to_string(), "cs_b".to_string()))
+        );
+        assert!(!request_log_line(&Method::GET, &uri, &HeaderMap::new()).contains("cs_b"));
+    }
 }
