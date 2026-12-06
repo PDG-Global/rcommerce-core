@@ -134,7 +134,7 @@ impl PostgresProductReviewRepository {
         Ok(row.map(|r| ReviewOrderFacts {
             // try_get: guest orders carry NULL customer_id, and
             // fulfillment_status is nullable — a plain `get` would panic
-            customer_id: Some(r.get("customer_id")),
+            customer_id: r.try_get("customer_id").ok().flatten(),
             payment_status: r.get("payment_status"),
             fulfillment_status: r.try_get("fulfillment_status").ok().flatten(),
         }))
