@@ -34,6 +34,9 @@ pub struct OrderResponse {
     pub coupon_code: Option<String>,
     pub total: Decimal,
     pub items: Vec<OrderItemResponse>,
+    /// Visible line count: bundle component lines are left out, matching
+    /// what the order page and invoice show.
+    pub item_count: i32,
     pub payments: Vec<OrderPaymentResponse>,
     pub billing_address: Option<serde_json::Value>,
     pub shipping_address: Option<serde_json::Value>,
@@ -114,125 +117,179 @@ pub struct OrderItemResponse {
     pub quantity: i32,
     pub price: Decimal,
     pub total: Decimal,
+    /// True for bundle component lines (hidden on the order page/invoice).
+    pub is_bundle_component: bool,
 }
 
 const ORDER_COLUMNS: &str = "id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, shipping_address_id, billing_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at";
 
-/// List orders for the authenticated customer (or all orders for admin)
+/// Visible line count: bundle component lines are left out, matching what
+/// the order page and invoice show (a 2-component bundle reads as 1 item).
+fn visible_item_count(items: &[OrderItemResponse]) -> i32 {
+    items.iter().filter(|i| !i.is_bundle_component).count() as i32
+}
+
+/// Paging parameters for the order list. Defaults: page 1, 10 per page.
+/// `per_page` is capped at 50 so one request cannot dump the whole table.
+#[derive(Debug, Deserialize)]
+pub struct OrderListQuery {
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+/// List orders for the authenticated customer (or all orders for admin),
+/// newest first, paged in SQL. `meta.total` is the FULL count for the
+/// caller's scope — the customer filter is a bound WHERE clause, never a
+/// post-fetch trim — so the storefront can render "Showing 11-20 of 47".
+/// A page past the end returns an empty list with the real meta.
 pub async fn list_orders(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
-) -> Json<serde_json::Value> {
-    let query = if auth.is_admin() {
-        format!(
-            "SELECT {} FROM orders ORDER BY created_at DESC LIMIT 50",
-            ORDER_COLUMNS
-        )
-    } else {
-        format!(
-            "SELECT {} FROM orders WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 50",
-            ORDER_COLUMNS
-        )
-    };
+    axum::extract::Query(query): axum::extract::Query<OrderListQuery>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let page = query.page.unwrap_or(1);
+    let per_page = query.per_page.unwrap_or(10);
+    if page < 1 {
+        return Err(Error::validation("page must be at least 1"));
+    }
+    if !(1..=50).contains(&per_page) {
+        return Err(Error::validation("per_page must be between 1 and 50"));
+    }
+    let offset = (page - 1)
+        .checked_mul(per_page)
+        .ok_or_else(|| Error::validation("page is too large"))?;
 
-    let result = if auth.is_admin() {
-        sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(query.as_str()))
-            .fetch_all(state.db.pool())
+    // Stable order: created_at newest first, id as the tiebreaker so equal
+    // timestamps cannot shuffle rows between pages.
+    let (total, orders) = if auth.is_admin() {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders")
+            .fetch_one(state.db.pool())
             .await
-    } else {
-        sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(query.as_str()))
-            .bind(auth.customer_id)
-            .fetch_all(state.db.pool())
-            .await
-    };
-
-    match result {
-        Ok(orders) => {
-            let order_ids: Vec<Uuid> = orders.iter().map(|order| order.id).collect();
-            let mut items_by_order: std::collections::HashMap<Uuid, Vec<OrderItemResponse>> =
-                std::collections::HashMap::new();
-            if !order_ids.is_empty() {
-                let items = match sqlx::query_as::<_, rcommerce_core::models::OrderItem>(
-                    "SELECT * FROM order_items WHERE order_id = ANY($1)",
-                )
-                .bind(&order_ids)
-                .fetch_all(state.db.pool())
-                .await
-                {
-                    Ok(items) => items,
-                    Err(e) => {
-                        tracing::error!("Failed to load items for order list: {}", e);
-                        return Json(serde_json::json!({
-                            "orders": [],
-                            "meta": { "total": 0, "page": 1, "per_page": 50 }
-                        }));
-                    }
-                };
-                for item in items {
-                    items_by_order
-                        .entry(item.order_id)
-                        .or_default()
-                        .push(OrderItemResponse {
-                            id: item.id,
-                            product_id: item.product_id,
-                            variant_id: item.variant_id,
-                            name: item.title,
-                            sku: item.sku,
-                            quantity: item.quantity,
-                            price: item.price,
-                            total: item.total,
-                        });
-                }
-            }
-
-            let order_responses: Vec<OrderResponse> = orders
-                .into_iter()
-                .map(|o| OrderResponse {
-                    id: o.id,
-                    order_number: o.order_number,
-                    customer_id: o.customer_id,
-                    customer_email: o.customer_email,
-                    status: format!("{:?}", o.status).to_lowercase(),
-                    payment_status: format!("{:?}", o.payment_status).to_lowercase(),
-                    fulfillment_status: format!("{:?}", o.fulfillment_status).to_lowercase(),
-                    currency: o.currency.to_string(),
-                    subtotal: o.subtotal,
-                    tax_total: o.tax_total,
-                    shipping_total: o.shipping_total,
-                    discount_total: o.discount_total,
-                    coupon_code: o.coupon_code.clone(),
-                    total: o.total,
-                    items: items_by_order.remove(&o.id).unwrap_or_default(),
-                    payments: vec![],
-                    billing_address: o.billing_address.clone(),
-                    shipping_address: o.shipping_address.clone(),
-                    notes: o.notes.clone(),
-                    fulfillments: vec![],
-                    created_at: o.created_at.to_rfc3339(),
-                })
-                .collect();
-
-            Json(serde_json::json!({
-                "orders": order_responses,
-                "meta": {
-                    "total": order_responses.len(),
-                    "page": 1,
-                    "per_page": 50,
-                }
-            }))
-        }
-        Err(e) => {
+            .map_err(|e| {
+                tracing::error!("Failed to count orders: {}", e);
+                Error::internal("Failed to list orders")
+            })?;
+        let orders = sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
+            format!(
+                "SELECT {} FROM orders ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2",
+                ORDER_COLUMNS
+            )
+            .as_str(),
+        ))
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(|e| {
             tracing::error!("Failed to list orders: {}", e);
-            Json(serde_json::json!({
-                "orders": [],
-                "meta": {
-                    "total": 0,
-                    "page": 1,
-                    "per_page": 50,
-                }
-            }))
+            Error::internal("Failed to list orders")
+        })?;
+        (total, orders)
+    } else {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1")
+            .bind(auth.customer_id)
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to count customer orders: {}", e);
+                Error::internal("Failed to list orders")
+            })?;
+        let orders = sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
+            format!(
+                "SELECT {} FROM orders WHERE customer_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
+                ORDER_COLUMNS
+            )
+            .as_str(),
+        ))
+        .bind(auth.customer_id)
+        .bind(per_page)
+        .bind(offset)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to list customer orders: {}", e);
+            Error::internal("Failed to list orders")
+        })?;
+        (total, orders)
+    };
+
+    let order_ids: Vec<Uuid> = orders.iter().map(|order| order.id).collect();
+    let mut items_by_order: std::collections::HashMap<Uuid, Vec<OrderItemResponse>> =
+        std::collections::HashMap::new();
+    if !order_ids.is_empty() {
+        let items = sqlx::query_as::<_, rcommerce_core::models::OrderItem>(
+            "SELECT * FROM order_items WHERE order_id = ANY($1)",
+        )
+        .bind(&order_ids)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to load items for order list: {}", e);
+            Error::internal("Failed to list orders")
+        })?;
+        for item in items {
+            items_by_order
+                .entry(item.order_id)
+                .or_default()
+                .push(OrderItemResponse {
+                    id: item.id,
+                    product_id: item.product_id,
+                    variant_id: item.variant_id,
+                    name: item.title,
+                    sku: item.sku,
+                    quantity: item.quantity,
+                    price: item.price,
+                    total: item.total,
+                    is_bundle_component: item.is_bundle_component == Some(true),
+                });
         }
     }
+
+    let order_responses: Vec<OrderResponse> = orders
+        .into_iter()
+        .map(|o| OrderResponse {
+            id: o.id,
+            order_number: o.order_number,
+            customer_id: o.customer_id,
+            customer_email: o.customer_email,
+            status: format!("{:?}", o.status).to_lowercase(),
+            payment_status: format!("{:?}", o.payment_status).to_lowercase(),
+            fulfillment_status: format!("{:?}", o.fulfillment_status).to_lowercase(),
+            currency: o.currency.to_string(),
+            subtotal: o.subtotal,
+            tax_total: o.tax_total,
+            shipping_total: o.shipping_total,
+            discount_total: o.discount_total,
+            coupon_code: o.coupon_code.clone(),
+            total: o.total,
+            item_count: items_by_order
+                .get(&o.id)
+                .map(|v| visible_item_count(v))
+                .unwrap_or(0),
+            items: items_by_order.remove(&o.id).unwrap_or_default(),
+            payments: vec![],
+            billing_address: o.billing_address.clone(),
+            shipping_address: o.shipping_address.clone(),
+            notes: o.notes.clone(),
+            fulfillments: vec![],
+            created_at: o.created_at.to_rfc3339(),
+        })
+        .collect();
+
+    let total_pages = if total == 0 {
+        0
+    } else {
+        (total + per_page - 1) / per_page
+    };
+    Ok(Json(serde_json::json!({
+        "orders": order_responses,
+        "meta": {
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": total_pages,
+        }
+    })))
 }
 
 /// Get order by ID
@@ -301,6 +358,7 @@ pub async fn get_order(
             quantity: i.quantity,
             price: i.price,
             total: i.total,
+            is_bundle_component: i.is_bundle_component == Some(true),
         })
         .collect();
 
@@ -363,6 +421,7 @@ pub async fn get_order(
         discount_total: order.discount_total,
         coupon_code: order.coupon_code.clone(),
         total: order.total,
+        item_count: visible_item_count(&item_responses),
         items: item_responses,
         payments: payment_responses,
         billing_address: order.billing_address.clone(),
@@ -844,6 +903,7 @@ async fn build_order_response(
             quantity: i.quantity,
             price: i.price,
             total: i.total,
+            is_bundle_component: i.is_bundle_component == Some(true),
         })
         .collect();
 
@@ -893,6 +953,7 @@ async fn build_order_response(
         discount_total: order.discount_total,
         coupon_code: order.coupon_code.clone(),
         total: order.total,
+        item_count: visible_item_count(&item_responses),
         items: item_responses,
         payments: payment_responses,
         billing_address: order.billing_address.clone(),

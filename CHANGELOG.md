@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The customer order list pages for real: `GET /orders?page&per_page`
+  (defaults 1 and 10, per_page capped at 50, invalid values refused) slices
+  newest-first in SQL, scoped to the signed-in customer. `meta.total` is
+  the full count for that scope (with `total_pages`), so a storefront can
+  render "Showing 11–20 of 47"; a page past the end returns an empty list
+  with the real meta. Each order carries `item_count` — visible lines only,
+  bundle components left out — and items expose `is_bundle_component`.
+
 - Saving an address as the default (shipping or billing) now clears the
   flag on the customer's other addresses in the SAME transaction, so there
   is never more than one default per kind — the storefront no longer needs
