@@ -1184,7 +1184,11 @@ fn send_renewal_confirmation_emails(
 }
 
 /// Build the main API router
-fn build_router(
+///
+/// `pub` for integration tests that need the real layer order; not part of
+/// the supported API surface.
+#[doc(hidden)]
+pub fn build_router(
     app_state: AppState,
     tls_config: Option<TlsConfig>,
     cors_config: &CorsConfig,
@@ -1198,7 +1202,6 @@ fn build_router(
         .route("/health", get(health_check))
         .route("/", get(root))
         .nest("/api/v1", api_routes(app_state.clone()))
-        .layer(cors)
         .layer(TraceLayer::new_for_http());
 
     // Mount WooCommerce compatibility layer
@@ -1236,6 +1239,12 @@ fn build_router(
         app_state.clone(),
         crate::middleware::client_ip_middleware,
     ));
+
+    // CORS wraps everything, including the limiter: a 429 from the rate
+    // limiter (or any other early refusal) must still carry the CORS
+    // headers, or a cross-origin storefront sees a CORS failure instead of
+    // the real status.
+    app = app.layer(cors);
 
     app.with_state(app_state)
 }

@@ -570,3 +570,66 @@ async fn ip_attempt_budget_is_enforced() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(headers.get("retry-after").is_some());
 }
+
+/// The per-IP limiter used to sit outside the CORS layer, so its 429 (and
+/// a spent preflight) reached a cross-origin storefront as a CORS failure
+/// with no readable status. CORS now wraps the limiter.
+#[tokio::test]
+async fn rate_limit_refusal_carries_cors_headers() {
+    let rate = RateLimitConfig {
+        enabled: true,
+        requests_per_minute: 2,
+        ..Default::default()
+    };
+    let state = build_app_state(rate.clone(), true).await.unwrap();
+    let cors = rcommerce_core::config::CorsConfig {
+        enabled: true,
+        allowed_origins: vec!["https://store.example".to_string()],
+        ..Default::default()
+    };
+    let app = rcommerce_api::server::build_router(state, None, &cors, &rate);
+    let (addr, _h) = serve(app).await;
+    let client = client();
+    let origin = || ("origin", "https://store.example");
+
+    // Two within budget, then the refusal — all three must carry the
+    // CORS header for the allowed origin.
+    for i in 0..3 {
+        let resp = client
+            .get(format!("http://{addr}/health"))
+            .header(origin().0, origin().1)
+            .send()
+            .await
+            .unwrap();
+        let expected = if i < 2 {
+            StatusCode::OK
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(resp.status(), expected, "request {i}");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://store.example"),
+            "request {i} (status {expected}) must carry the CORS header"
+        );
+    }
+
+    // A preflight is answered by the CORS layer without spending limiter
+    // budget (the limiter sits inside it now).
+    let resp = client
+        .request(reqwest::Method::OPTIONS, format!("http://{addr}/health"))
+        .header("origin", "https://store.example")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://store.example"),
+        "preflight must be answered with CORS headers"
+    );
+}
