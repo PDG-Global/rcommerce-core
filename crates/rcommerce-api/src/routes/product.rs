@@ -571,7 +571,11 @@ pub async fn get_pack_options(
     Ok(Json(serde_json::json!({ "options": options })))
 }
 
-/// Create a new product (admin only)
+/// Create a new product (admin only).
+///
+/// `inventory_quantity` is written to the default location's
+/// `inventory_levels` row in the same transaction — the cart gate reads
+/// levels, not the product column. Zero stock writes no row.
 pub async fn create_product(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
@@ -597,7 +601,14 @@ pub async fn create_product(
     ))
 }
 
-/// Update a product (admin only)
+/// Update a product (admin only).
+///
+/// `inventory_quantity` is the ON-HAND count at the DEFAULT location: the
+/// level row's available becomes on-hand minus the committed reservations
+/// (derived from `stock_reservations`; a drifted reserved counter is healed
+/// in the same write). Rows at other locations are managed by inventory
+/// tools and are not touched here. Below the committed claim the available
+/// goes negative — an honest oversold state the cart refuses.
 pub async fn update_product(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,

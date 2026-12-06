@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Products and variants created or updated through the API, CLI or an
+  importer now write their stock into `inventory_levels` in the same
+  transaction — the source the cart gate reads. Before, a product created
+  with stock could never be added to a cart ("out of stock" on a product
+  showing stock). An update treats the quantity as on-hand at the default
+  location: available becomes on-hand minus the COMMITTED reservations
+  (derived from `stock_reservations`, healing a drifted reserved counter
+  in the same write); other locations' rows are untouched. A count below
+  the committed claim stores negative available — an honest oversold state
+  the cart refuses — never a silent clamp.
+
 - Sign-ups racing for one e-mail no longer end in a server error: the
   customer repository matches the e-mail unique constraint by name and
   returns the same "Email already exists" client error (400) the service's
