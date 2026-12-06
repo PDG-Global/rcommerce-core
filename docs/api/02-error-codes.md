@@ -24,6 +24,19 @@ All errors follow a consistent JSON format:
 }
 ```
 
+### Client-safe messages (one rule for the whole API)
+
+Client errors (4xx) keep their message and their own status — 401, 403, 409
+and 422 are never flattened to 400. Server failures (5xx) answer a generic
+message ("Internal server error", or "Service temporarily unavailable" for
+503); the details (SQL, constraint names, upstream hosts) are logged
+server-side and never sent to the client.
+
+This applies to both response shapes: the structured `Error::into_response`
+body above, and the plain `{"error": "..."}` body used by the checkout and
+saved-card consent handlers (via the shared `routes::error_json` rule).
+Server failures in checkout answer their real 5xx status, not 400.
+
 ## HTTP Status Codes
 
 | Status | Meaning | Retryable |
