@@ -61,37 +61,18 @@ export default function AddressManager({ addresses, onUpdated }: Props) {
     phone: (a.phone || '').trim(),
   });
 
-  /// The API keeps whatever flags it is sent, so a new default clears the
-  /// flag on the address that held it.
-  const clearOtherDefaults = async (keepId: string | null, shipping: boolean, billing: boolean) => {
-    for (const other of addresses) {
-      if (other.id === keepId) continue;
-      const clearShipping = shipping && other.is_default_shipping;
-      const clearBilling = billing && other.is_default_billing;
-      if (!clearShipping && !clearBilling) continue;
-      await apiFetchAuthenticated(`/customers/me/addresses/${other.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(payloadOf({
-          ...other,
-          is_default_shipping: clearShipping ? false : other.is_default_shipping,
-          is_default_billing: clearBilling ? false : other.is_default_billing,
-        })),
-      });
-    }
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError(null);
     try {
+      // The API clears a claimed default on the customer's other
+      // addresses in the same transaction.
       const isEdit = editing !== null && editing !== 'new';
-      const saved = await apiFetchAuthenticated<{ id?: string; address?: { id?: string } }>(
+      await apiFetchAuthenticated(
         isEdit ? `/customers/me/addresses/${editing.id}` : '/customers/me/addresses',
         { method: isEdit ? 'PUT' : 'POST', body: JSON.stringify(payloadOf(form)) },
       );
-      const savedId = isEdit ? editing.id : saved?.address?.id ?? saved?.id ?? null;
-      await clearOtherDefaults(savedId, form.is_default_shipping, form.is_default_billing);
       close();
       onUpdated();
     } catch (e: any) {
@@ -112,7 +93,6 @@ export default function AddressManager({ addresses, onUpdated }: Props) {
           is_default_billing: addr.is_default_billing || billing,
         })),
       });
-      await clearOtherDefaults(addr.id, shipping, billing);
       onUpdated();
     } catch (e: any) {
       alert(e.message || 'Failed to update address');
