@@ -151,6 +151,118 @@ async fn lock_product(
     }
 }
 
+/// Default write location for product/variant stock: the first active
+/// location, creating the Default Warehouse fallback when none exists —
+/// the same resolution the order service uses for reservations. Runs inside
+/// the caller's transaction so the location and the level commit together.
+async fn default_location_id_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Uuid> {
+    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        return Ok(id);
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'Default Warehouse', $2)",
+    )
+    .bind(id)
+    .bind(format!("MAIN-{}", &id.to_string()[..8]))
+    .execute(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
+/// Write an on-hand count into the default location's `inventory_levels` row
+/// in the SAME transaction as the product/variant write — the cart gate reads
+/// levels, never the legacy `inventory_quantity` column, so a write that only
+/// set the column left the product unbuyable.
+///
+/// The count is the admin's ON-HAND truth for the DEFAULT location (rows at
+/// other locations are managed by inventory tools and stay untouched).
+/// The claim is DERIVED from the committed reservations — the source of
+/// truth — and the reserved counter is healed to match in the same write:
+/// a drifted counter (far above the claim actually committed)
+/// must not silently undercount every later stock update. ACTIVE holds are
+/// not subtracted: in this model they never decremented available (commit is
+/// the hard claim); FULFILLED claims are excluded — those goods shipped.
+/// A count below the committed claim yields negative available — an honest
+/// oversold state the cart refuses — rather than a silent clamp.
+///
+/// The level row is locked FOR UPDATE before the sum: a racing commit either
+/// fully precedes this write or applies its delta after it (it flips the
+/// reservation status last in its own transaction), so available + reserved
+/// stays consistent either way. NULL-variant rows need IS NOT DISTINCT FROM:
+/// the unique index treats NULLs as distinct, so ON CONFLICT cannot match
+/// them (same pattern as the Woo importer's level write).
+async fn set_level_on_hand_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    product_id: Uuid,
+    variant_id: Option<Uuid>,
+    on_hand: i32,
+) -> Result<()> {
+    let location_id = default_location_id_tx(tx).await?;
+    let existing: Option<(i32,)> = sqlx::query_as(
+        "SELECT reserved_quantity FROM inventory_levels \
+         WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $3 \
+         FOR UPDATE",
+    )
+    .bind(product_id)
+    .bind(variant_id)
+    .bind(location_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match existing {
+        Some(_) => {
+            let committed_sum: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(quantity), 0) FROM stock_reservations \
+                 WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 \
+                 AND location_id = $3 AND status = 'committed'",
+            )
+            .bind(product_id)
+            .bind(variant_id)
+            .bind(location_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            let committed = i32::try_from(committed_sum).map_err(|_| {
+                Error::internal("Committed reservation sum out of range for a stock write")
+            })?;
+            let available = on_hand.checked_sub(committed).ok_or_else(|| {
+                Error::internal("Inventory quantity out of range for the committed claim")
+            })?;
+            sqlx::query(
+                "UPDATE inventory_levels \
+                 SET available_quantity = $1, reserved_quantity = $2, updated_at = NOW() \
+                 WHERE product_id = $3 AND variant_id IS NOT DISTINCT FROM $4 AND location_id = $5",
+            )
+            .bind(available)
+            .bind(committed)
+            .bind(product_id)
+            .bind(variant_id)
+            .bind(location_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO inventory_levels \
+                 (id, product_id, variant_id, location_id, available_quantity, reserved_quantity, incoming_quantity) \
+                 VALUES ($1, $2, $3, $4, $5, 0, 0)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(product_id)
+            .bind(variant_id)
+            .bind(location_id)
+            .bind(on_hand)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a variant whose set of (option, value) pairs duplicates another
 /// variant of the same product. Runs inside the caller's transaction so the
 /// check and the insert commit (or roll back) together. A combination is the
@@ -222,6 +334,7 @@ impl PostgresProductRepository {
         };
 
         validate_product_pack_size(request.pack_size, request.product_type)?;
+        let mut tx = self.db.pool().begin().await?;
         let product = sqlx::query_as::<_, Product>(
             r#"
             INSERT INTO products (
@@ -257,8 +370,16 @@ impl PostgresProductRepository {
         .bind(request.gtin)
         .bind(request.pack_size)
         .bind(request.product_type)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+
+        // The cart gate reads inventory_levels, not the column: seed the
+        // default location's level in the same transaction. Zero stock needs
+        // no row (the cart refuses either way); a later update inserts it.
+        if product.inventory_quantity > 0 {
+            set_level_on_hand_tx(&mut tx, product.id, None, product.inventory_quantity).await?;
+        }
+        tx.commit().await?;
 
         Ok(product)
     }
@@ -277,6 +398,10 @@ impl PostgresProductRepository {
         };
         let mut sets = Vec::new();
         let mut param_count = 0;
+
+        // A stock write must also reach inventory_levels (the cart gate's
+        // source); capture it before the request is consumed by the binds.
+        let new_on_hand = request.inventory_quantity;
 
         // Track which fields are present
         let has_title = request.title.is_some();
@@ -435,7 +560,20 @@ impl PostgresProductRepository {
         }
         query_builder = query_builder.bind(id);
 
-        let product = query_builder.fetch_one(self.db.pool()).await?;
+        let mut tx = self.db.pool().begin().await?;
+        // Serialize stock writers on the product row BEFORE the level write:
+        // the unique index treats NULL variant_ids as distinct, so it cannot
+        // stop two concurrent check-then-insert writes of the same level row
+        // (migration 014 cleaned up such duplicates). The product lock makes
+        // the check-then-insert atomic, as on the variant paths.
+        lock_product(&mut tx, id).await?;
+        let product = query_builder.fetch_one(&mut *tx).await?;
+        // A stock write must reach inventory_levels in the same transaction:
+        // the admin's number is the on-hand truth for the default location.
+        if let Some(on_hand) = new_on_hand {
+            set_level_on_hand_tx(&mut tx, id, None, on_hand).await?;
+        }
+        tx.commit().await?;
 
         Ok(product)
     }
@@ -577,6 +715,17 @@ impl PostgresProductRepository {
         .bind(request.pack_size)
         .fetch_one(&mut *tx)
         .await?;
+        // Variant stock is what the cart gate reads for Variable products:
+        // seed the variant's level in the same transaction.
+        if request.inventory_quantity > 0 {
+            set_level_on_hand_tx(
+                &mut tx,
+                request.product_id,
+                Some(variant.id),
+                request.inventory_quantity,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(variant)
     }
@@ -699,6 +848,16 @@ impl PostgresProductRepository {
         .bind(request.pack_size)
         .fetch_one(&mut *tx)
         .await?;
+        // Same level write as create_variant: the cart gate reads levels.
+        if request.inventory_quantity > 0 {
+            set_level_on_hand_tx(
+                &mut tx,
+                request.product_id,
+                Some(variant.id),
+                request.inventory_quantity,
+            )
+            .await?;
+        }
 
         let mut created = Vec::new();
         let mut seen_options: BTreeSet<Uuid> = BTreeSet::new();
