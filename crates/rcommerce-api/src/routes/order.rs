@@ -1105,6 +1105,23 @@ async fn persist_manual_fulfillment(
     .bind(note)
     .execute(&mut *tx)
     .await?;
+
+    // Shipping ends the committed reservations' claim on stock: reserved drops
+    // (available unchanged) and the claims become 'fulfilled', in this same
+    // transaction, so a later refund cannot restock goods that already shipped.
+    let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
+        "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+    )
+    .bind(order_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for reservation in reservations {
+        state
+            .inventory_service
+            .fulfill_reservation_on(reservation.id, reservation.quantity, &mut tx)
+            .await?;
+    }
+
     tx.commit().await?;
     Ok(())
 }

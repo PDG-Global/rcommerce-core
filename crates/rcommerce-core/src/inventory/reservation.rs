@@ -47,6 +47,9 @@ pub enum ReservationStatus {
     Committed,
     Released,
     Expired,
+    /// Fulfillment ended the claim: the goods shipped, so `reserved_quantity`
+    /// was decremented (available unchanged). Excluded from the committed sum.
+    Fulfilled,
 }
 
 /// Reservation query parameters
