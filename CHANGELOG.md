@@ -28,6 +28,13 @@
   the committed claim stores negative available — an honest oversold state
   the cart refuses — never a silent clamp.
 
+- Storefront account page: Orders, Addresses and Profile tabs. Orders
+  show 10 per page, newest first, with the tab and page kept in the URL
+  so Back from an order returns to the same page. Addresses are cards,
+  and the address form opens only to add or edit one; making an address
+  the default is one request (the API clears the previous default).
+  Profile edits name, phone and the offers opt-in (`PUT /customers/me`),
+  and sends a password link through the existing reset email.
 - Sign-ups racing for one e-mail no longer end in a server error: the
   customer repository matches the e-mail unique constraint by name and
   returns the same "Email already exists" client error (400) the service's
