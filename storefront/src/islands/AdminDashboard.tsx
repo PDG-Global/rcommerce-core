@@ -38,7 +38,7 @@ function DashboardContent() {
     if (!stats) {
       fetchAdminStats().then(setStats).catch((e: any) => setError(e.message || 'Failed to load stats'));
     }
-    apiFetchAuthenticated<{ orders: AdminOrderListItem[] }>('/orders')
+    apiFetchAuthenticated<{ orders: AdminOrderListItem[] }>('/orders?per_page=50')
       .then((data) => setOrders(data.orders))
       .catch((e: any) => setError(e.message || 'Failed to load orders'));
   }, []);
