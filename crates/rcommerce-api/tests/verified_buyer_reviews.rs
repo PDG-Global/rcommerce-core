@@ -17,6 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The schema reset + migrate runs once per test binary: every test in this
+/// file shares one database, and a second reset would drop the schema out
+/// from under tests already running against it. Tests isolate by random
+/// UUIDs in every row they create instead of by a clean database.
+static MIGRATION_DONE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 use axum::{routing::get, Router};
 use rust_decimal::Decimal;
@@ -217,6 +222,13 @@ impl TestApp {
     }
 
     async fn run_migrations(pool: &Pool<Postgres>) -> anyhow::Result<()> {
+        MIGRATION_DONE
+            .get_or_try_init(|| Self::reset_and_migrate(pool))
+            .await?;
+        Ok(())
+    }
+
+    async fn reset_and_migrate(pool: &Pool<Postgres>) -> anyhow::Result<()> {
         let _guard = MIGRATION_LOCK.lock().await;
         let cleanup_sql = r#"
             DO $$
