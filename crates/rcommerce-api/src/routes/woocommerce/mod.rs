@@ -116,6 +116,23 @@ pub(crate) fn require_order_write(
     None
 }
 
+/// Guard for Woo read routes: the key needs a read scope for the resource.
+/// Customer-bound keys may read (per-order ownership is enforced by the
+/// handlers that return customer data).
+pub(crate) fn require_read(
+    auth: &crate::middleware::api_key_auth::ApiKeyAuth,
+    resource: rcommerce_core::services::Resource,
+) -> Option<axum::response::Response> {
+    if !auth.can_read(resource) {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to view this resource.",
+        ));
+    }
+    None
+}
+
 /// Adds routes under `/wp-json/wc/v3/` with the WooCommerce auth middleware.
 pub fn mount_wc_compat(
     mut app: Router<AppState>,

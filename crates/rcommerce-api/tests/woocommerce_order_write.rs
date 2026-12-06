@@ -1012,3 +1012,65 @@ async fn delivered_order_is_not_downgraded_to_shipped() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// GET a Woo path with an API key; returns the status code
+async fn wc_get(app: &TestApp, path: &str, key: &(String, String)) -> anyhow::Result<u16> {
+    let response = app
+        .http_client
+        .get(format!("{}/wp-json/wc/v3{}", app.base_url(), path))
+        .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
+        .send()
+        .await?;
+    Ok(response.status().as_u16())
+}
+
+#[tokio::test]
+async fn exports_key_cannot_read_orders_or_customers() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let key = app.create_api_key(None, &["exports:read"]).await?;
+    assert_eq!(wc_get(&app, "/orders", &key).await?, 403);
+    assert_eq!(wc_get(&app, "/customers", &key).await?, 403);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_read_is_enforced_per_resource() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    // products:read reads products but not orders
+    let key = app.create_api_key(None, &["products:read"]).await?;
+    assert_eq!(wc_get(&app, "/products", &key).await?, 200);
+    assert_eq!(wc_get(&app, "/orders", &key).await?, 403);
+    Ok(())
+}
+
+#[tokio::test]
+async fn erp_key_reads_still_work() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let erp = app
+        .create_api_key(
+            None,
+            &[
+                "orders:read",
+                "orders:write",
+                "products:read",
+                "customers:read",
+            ],
+        )
+        .await?;
+    assert_eq!(wc_get(&app, "/orders", &erp).await?, 200);
+    assert_eq!(wc_get(&app, "/customers", &erp).await?, 200);
+    assert_eq!(wc_get(&app, "/products", &erp).await?, 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_status_is_operator_only() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+    assert_eq!(wc_get(&app, "/system_status", &erp).await?, 403);
+    let admin = app.create_api_key(None, &["admin"]).await?;
+    assert_eq!(wc_get(&app, "/system_status", &admin).await?, 200);
+    Ok(())
+}

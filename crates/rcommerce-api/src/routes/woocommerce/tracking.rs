@@ -154,9 +154,12 @@ pub async fn create_tracking(
 /// GET /wp-json/wc/v3/orders/:order_id/shipment-trackings
 pub async fn list_trackings(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(order_id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Orders) {
+        return refusal.into_response();
+    }
     let order_id_int: i64 = match order_id.parse() {
         Ok(n) => n,
         Err(_) => {

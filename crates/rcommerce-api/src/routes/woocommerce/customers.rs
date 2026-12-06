@@ -82,9 +82,13 @@ fn map_customer(
 /// GET /wp-json/wc/v3/customers
 pub async fn list_customers(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Query(params): Query<CustomerListParams>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Customers)
+    {
+        return refusal.into_response();
+    }
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
 
     let customers = sqlx::query_as::<_, rcommerce_core::models::Customer>(
@@ -140,9 +144,13 @@ pub async fn list_customers(
 /// GET /wp-json/wc/v3/customers/:id
 pub async fn get_customer(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Customers)
+    {
+        return refusal.into_response();
+    }
     let customer_id = match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => uuid,
         Err(_) => {

@@ -347,6 +347,9 @@ pub async fn list_orders(
     Extension(auth): Extension<ApiKeyAuth>,
     Query(params): Query<OrderListParams>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Orders) {
+        return refusal;
+    }
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
     let customer_id = auth.customer_id;
 
@@ -821,6 +824,9 @@ pub async fn get_order(
     Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Orders) {
+        return refusal;
+    }
     let order_id = match resolve_order_id(&state, &id).await {
         Ok(uuid) => uuid,
         Err(response) => return response,
