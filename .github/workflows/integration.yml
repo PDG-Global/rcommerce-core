@@ -132,6 +132,17 @@ jobs:
           --no-fail-fast
           -- --test-threads=1
 
+      # Public stock exposure pins: not #[ignore]d (they fail without a
+      # database when CI=true), so they cannot join the --ignored command
+      # above. Single-threaded: each test serves its own app on a fresh
+      # port and seeds its own rows.
+      - name: Phase 1 — public stock exposure pins
+        run: >-
+          cargo test -p rcommerce-api
+          --test public_stock_hidden
+          --no-fail-fast
+          -- --test-threads=1
+
       - name: Start the API server (runs migrations)
         run: |
           RCOMMERCE_CONFIG=/tmp/rcommerce-ci.toml nohup ./target/debug/rcommerce server > /tmp/rcommerce-server.log 2>&1 &
