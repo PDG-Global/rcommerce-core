@@ -8,7 +8,7 @@ interface Props {
 
 export default function HeroAddToCart({ product }: Props) {
   const [loading, setLoading] = useState(false);
-  const outOfStock = product.inventory_quantity <= 0;
+  const outOfStock = !product.in_stock;
 
   const handleClick = async () => {
     if (outOfStock || loading) return;

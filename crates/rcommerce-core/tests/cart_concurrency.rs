@@ -204,7 +204,12 @@ async fn concurrent_adds_preserve_quantities_ids_and_header_totals() {
         )
         .await
         .expect_err("stock cap must include the existing cart quantity");
-    assert!(error.to_string().contains("Only 6 units"));
+    let msg = error.to_string();
+    assert!(msg.contains("Not enough stock for"));
+    assert!(
+        !msg.contains("6 units"),
+        "no on-hand count in customer errors: {msg}"
+    );
     assert_eq!(
         service.get_cart_with_items(cart_id).await.unwrap().items[0].quantity,
         6

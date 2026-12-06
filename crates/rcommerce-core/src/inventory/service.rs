@@ -1,4 +1,5 @@
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::inventory::{
@@ -110,10 +111,11 @@ impl InventoryService {
             .await?;
 
         if available < reservation.quantity {
-            return Err(Error::validation(format!(
-                "Insufficient stock. Available: {}, Requested: {}",
-                available, reservation.quantity
-            )));
+            // Exact counts are internal: the customer-facing error must not
+            // reveal how many units are on hand (competition probes).
+            return Err(Error::validation(
+                "Not enough stock for the requested quantity",
+            ));
         }
 
         // Create reservation
@@ -597,6 +599,31 @@ impl InventoryService {
         .await?;
 
         Ok(i32::try_from(available).unwrap_or(i32::MAX))
+    }
+
+    /// Sellable units per (product, variant) for a batch of products, from
+    /// `inventory_levels` — the same source the cart gate uses. The key's
+    /// variant is NULL for the product's own (simple-product) level rows.
+    /// One query for a whole page; missing entries mean no level rows (0).
+    pub async fn available_stock_many(
+        &self,
+        product_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, Option<Uuid>), i32>> {
+        if product_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
+            "SELECT product_id, variant_id, COALESCE(SUM(available_quantity), 0) \
+             FROM inventory_levels WHERE product_id = ANY($1) \
+             GROUP BY product_id, variant_id",
+        )
+        .bind(product_ids)
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(p, v, n)| ((p, v), i32::try_from(n).unwrap_or(i32::MAX)))
+            .collect())
     }
 
     /// Helper: Get location name

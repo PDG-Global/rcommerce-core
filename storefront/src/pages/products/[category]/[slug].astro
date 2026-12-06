@@ -80,7 +80,7 @@ if (product) {
 }
 
 const images = product?.images ?? [];
-const outOfStock = (product?.inventory_quantity ?? 0) <= 0;
+const outOfStock = !product?.in_stock;
 const onSale =
   !!product?.compare_at_price &&
   parseFloat(product.compare_at_price) > parseFloat(product.price);
@@ -335,7 +335,7 @@ if (product) {
                 <p><span class="text-rcommerce-900 font-medium">SKU:</span> {product.sku || 'N/A'}</p>
                 <p>
                   <span class="text-rcommerce-900 font-medium">Availability:</span>{' '}
-                  {product.inventory_quantity > 0 ? 'In stock and ready to ship' : 'Out of stock'}
+                  {product.in_stock ? 'In stock and ready to ship' : 'Out of stock'}
                 </p>
                 {product.weight && parseFloat(product.weight) > 0 && (
                   <p>

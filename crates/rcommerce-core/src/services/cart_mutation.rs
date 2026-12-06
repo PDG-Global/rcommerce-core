@@ -584,9 +584,9 @@ async fn ensure_stock(
     .fetch_one(&mut **tx)
     .await?;
     if requested_units > available {
+        // Exact counts are internal: no on-hand number in customer errors.
         return Err(Error::validation(format!(
-            "Only {} units of '{}' are available",
-            available.max(0),
+            "Not enough stock for '{}'",
             title
         )));
     }
