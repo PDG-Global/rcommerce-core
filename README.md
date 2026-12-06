@@ -61,7 +61,7 @@ storefront/             # Whitelabel Astro storefront for Cloudflare Pages
 
 ### Prerequisites
 
-- Rust 1.70+
+- Rust 1.89+
 - PostgreSQL 14+
 - (Optional) Redis 7+ for caching
 

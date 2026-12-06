@@ -26,12 +26,14 @@ async fn setup() -> Option<(PgPool, Arc<CartService>)> {
     {
         Ok(pool) => pool,
         Err(error) => {
-            eprintln!("Skipping cart concurrency tests: cannot connect to {url}: {error}");
+            rcommerce_core::skip_db_test(format!(
+                "cart concurrency tests: cannot connect to {url}: {error}"
+            ));
             return None;
         }
     };
     if let Err(error) = rcommerce_core::ensure_test_migrations(&pool).await {
-        eprintln!("Skipping cart concurrency tests: migration failed: {error}");
+        rcommerce_core::skip_db_test(format!("cart concurrency tests: migration failed: {error}"));
         return None;
     }
 

@@ -9,7 +9,7 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/PDG-Global/rcommerce-core"
 homepage = "https://rcommerce.app"
-rust-version = "1.70.0"
+rust-version = "1.89.0"
 
 [workspace.dependencies]
 # rustls with ring crypto provider (avoids aws-lc-sys for cross-compilation)

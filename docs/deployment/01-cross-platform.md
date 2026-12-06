@@ -36,7 +36,7 @@ R commerce is designed to run on multiple operating systems including **FreeBSD*
 #### All Platforms
 
 ```bash
-# Rust 1.70+ (Install from https://rustup.rs)
+# Rust 1.89+ (Install from https://rustup.rs)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # PostgreSQL 13+

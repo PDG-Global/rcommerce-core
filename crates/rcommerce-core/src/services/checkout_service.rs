@@ -1923,7 +1923,8 @@ mod tests {
 
     /// DB-backed checkout idempotency tests. Require PostgreSQL; set
     /// TEST_DATABASE_URL (defaults to the local scratch database). Tests skip
-    /// gracefully when no database is available.
+    /// gracefully when no database is available, except in CI where they
+    /// fail (see `crate::skip_db_test`).
     struct CheckoutTestContext {
         pool: sqlx::PgPool,
         cart_id: Uuid,
@@ -1953,13 +1954,15 @@ mod tests {
         {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("Skipping checkout idempotency tests: cannot connect to {url}: {e}");
+                crate::skip_db_test(format!(
+                    "checkout idempotency tests: cannot connect to {url}: {e}"
+                ));
                 return None;
             }
         };
 
         if let Err(e) = crate::ensure_test_migrations(&pool).await {
-            eprintln!("Skipping checkout idempotency tests: migration failed: {e}");
+            crate::skip_db_test(format!("checkout idempotency tests: migration failed: {e}"));
             return None;
         }
 
@@ -2287,12 +2290,12 @@ mod tests {
         {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("Skipping pack checkout tests: cannot connect to {url}: {e}");
+                crate::skip_db_test(format!("pack checkout tests: cannot connect to {url}: {e}"));
                 return None;
             }
         };
         if let Err(e) = crate::ensure_test_migrations(&pool).await {
-            eprintln!("Skipping pack checkout tests: migration failed: {e}");
+            crate::skip_db_test(format!("pack checkout tests: migration failed: {e}"));
             return None;
         }
         let db = Database::new(pool.clone());

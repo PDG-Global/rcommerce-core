@@ -3,7 +3,8 @@
 //! These tests require a PostgreSQL database. Point `TEST_DATABASE_URL` at a
 //! scratch database (default: `postgres://postgres@localhost:5432/rcommerce_scratch`);
 //! if the database is unreachable the tests skip gracefully so `cargo test`
-//! passes on machines without Postgres.
+//! passes on machines without Postgres (in CI they fail instead, see
+//! `rcommerce_core::skip_db_test`).
 
 use chrono::Duration;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService, StockReservation};
@@ -27,7 +28,9 @@ async fn setup() -> Option<(PgPool, InventoryService)> {
     {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("Skipping inventory variant tests: cannot connect to {url}: {e}");
+            rcommerce_core::skip_db_test(format!(
+                "inventory variant tests: cannot connect to {url}: {e}"
+            ));
             return None;
         }
     };
@@ -36,7 +39,7 @@ async fn setup() -> Option<(PgPool, InventoryService)> {
     // see ensure_test_migrations; concurrent DDL deadlocks against the DML
     // of other parallel tests).
     if let Err(e) = rcommerce_core::ensure_test_migrations(&pool).await {
-        eprintln!("Skipping inventory variant tests: migration failed: {e}");
+        rcommerce_core::skip_db_test(format!("inventory variant tests: migration failed: {e}"));
         return None;
     }
 

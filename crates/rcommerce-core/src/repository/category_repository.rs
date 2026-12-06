@@ -402,7 +402,8 @@ impl CategoryRepository for PostgresCategoryRepository {
 mod tests {
     use super::*;
 
-    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped without it
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped
+    /// without it locally, failed without it in CI (see `skip_db_test`).
     async fn test_pool() -> Option<sqlx::PgPool> {
         let url = std::env::var("TEST_DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
@@ -413,12 +414,12 @@ mod tests {
         {
             Ok(pool) => pool,
             Err(e) => {
-                eprintln!("Skipping DB test: cannot connect to {url}: {e}");
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
                 return None;
             }
         };
         if let Err(e) = crate::ensure_test_migrations(&pool).await {
-            eprintln!("Skipping DB test: migration failed: {e}");
+            crate::skip_db_test(format!("migration failed: {e}"));
             return None;
         }
         Some(pool)

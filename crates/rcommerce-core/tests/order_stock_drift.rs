@@ -6,7 +6,8 @@
 //!
 //! These tests require PostgreSQL. Point `TEST_DATABASE_URL` at a scratch
 //! database (default `postgres://postgres@localhost:5432/rcommerce_scratch`);
-//! unreachable database => the tests skip gracefully.
+//! unreachable database => the tests skip gracefully (or fail, in CI; see
+//! `rcommerce_core::skip_db_test`).
 use async_trait::async_trait;
 use chrono::Duration;
 use rcommerce_core::{
@@ -37,12 +38,14 @@ async fn pool() -> Option<PgPool> {
     {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("Skipping stock-drift tests: cannot connect to {url}: {e}");
+            rcommerce_core::skip_db_test(format!(
+                "stock-drift tests: cannot connect to {url}: {e}"
+            ));
             return None;
         }
     };
     if let Err(e) = rcommerce_core::ensure_test_migrations(&pool).await {
-        eprintln!("Skipping stock-drift tests: migration failed: {e}");
+        rcommerce_core::skip_db_test(format!("stock-drift tests: migration failed: {e}"));
         return None;
     }
     Some(pool)
