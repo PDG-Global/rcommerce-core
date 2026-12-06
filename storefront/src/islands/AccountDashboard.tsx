@@ -2,10 +2,53 @@ import { useEffect, useState } from 'react';
 import type { Customer, Address } from '../lib/types';
 import AddressManager from './AddressManager';
 import OrderHistory from './OrderHistory';
+import AccountProfile from './AccountProfile';
 import LoginForm from './LoginForm';
 import { apiFetchAuthenticated, clearAuth, getAuthToken, getRefreshToken } from '../lib/api';
 
+type Tab = 'orders' | 'addresses' | 'profile';
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'orders', label: 'Orders' },
+  { id: 'addresses', label: 'Addresses' },
+  { id: 'profile', label: 'Profile' },
+];
+
+/// The tab and order page live in the URL (?tab=orders&page=2), so Back from
+/// an order returns to the same place.
+function readLocation(): { tab: Tab; page: number } {
+  const params = new URLSearchParams(window.location.search);
+  const tab = TABS.some((t) => t.id === params.get('tab')) ? (params.get('tab') as Tab) : 'orders';
+  const page = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
+  return { tab, page };
+}
+
+function writeLocation(tab: Tab, page: number) {
+  const params = new URLSearchParams(window.location.search);
+  params.set('tab', tab);
+  if (tab === 'orders' && page > 1) params.set('page', String(page));
+  else params.delete('page');
+  history.pushState(null, '', `${window.location.pathname}?${params.toString()}`);
+}
+
 export default function AccountDashboard() {
+  // Starts at the default and reads the URL after mount, so the server
+  // render and the first client render match (no hydration mismatch).
+  const [{ tab, page }, setLocation] = useState<{ tab: Tab; page: number }>({ tab: 'orders', page: 1 });
+  const [orderTotal, setOrderTotal] = useState<number | null>(null);
+
+  useEffect(() => {
+    setLocation(readLocation());
+    const onPop = () => setLocation(readLocation());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const go = (nextTab: Tab, nextPage = 1) => {
+    writeLocation(nextTab, nextPage);
+    setLocation({ tab: nextTab, page: nextPage });
+    if (nextTab === 'orders' && nextPage !== page) window.scrollTo({ top: 0 });
+  };
+
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [addresses, setAddresses] = useState<Address[]>([]);
   const [loading, setLoading] = useState(true);
@@ -17,7 +60,8 @@ export default function AccountDashboard() {
       setLoading(false);
       return;
     }
-    setLoading(true);
+    // A refresh after a save keeps the tabs on screen; only the first load
+    // shows the loading line.
     apiFetchAuthenticated<{ customer: Customer; addresses: Address[] }>('/customers/me')
       .then((data) => {
         setCustomer({ ...data.customer, addresses: data.addresses });
@@ -56,44 +100,57 @@ export default function AccountDashboard() {
     );
   }
 
+  const counts: Record<Tab, number | null> = { orders: orderTotal, addresses: addresses.length, profile: null };
+
   return (
-    <div className="space-y-8">
-      <div>
-        <p className="eyebrow text-xl">Welcome back,</p>
-        <h1 className="font-serif text-4xl font-semibold text-rcommerce-900 mt-1">
-          {customer.first_name || customer.email}
-        </h1>
+    <div>
+      <div className="flex items-end justify-between gap-4">
+        <div>
+          <p className="eyebrow text-xl">Welcome back,</p>
+          <h1 className="font-serif text-4xl font-semibold text-rcommerce-900 mt-1">
+            {customer.first_name || customer.email}
+          </h1>
+        </div>
+        <button
+          onClick={() => {
+            clearAuth();
+            window.location.href = '/account/logout';
+          }}
+          className="btn-secondary"
+        >
+          Sign Out
+        </button>
       </div>
 
-      <section className="border border-rcommerce-200 p-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-xl font-semibold">Profile</h2>
-            <p className="text-rcommerce-600 mt-1">
-              {customer.first_name} {customer.last_name} — {customer.email}
-            </p>
-          </div>
+      <div role="tablist" aria-label="Account" className="flex gap-7 border-b border-rcommerce-200 mt-8 mb-6 overflow-x-auto">
+        {TABS.map((t) => (
           <button
-            onClick={() => {
-              clearAuth();
-              window.location.href = '/account/logout';
-            }}
-            className="btn-secondary"
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => go(t.id)}
+            className={`pb-3 -mb-px border-b-2 whitespace-nowrap text-sm font-semibold uppercase tracking-widest transition-colors ${
+              tab === t.id
+                ? 'text-rcommerce-900 border-rcommerce-accent'
+                : 'text-rcommerce-500 border-transparent hover:text-rcommerce-900'
+            }`}
           >
-            Sign Out
+            {t.label}
+            {counts[t.id] !== null && (
+              <span className="ml-1.5 font-normal tracking-normal text-rcommerce-400">{counts[t.id]}</span>
+            )}
           </button>
-        </div>
-      </section>
+        ))}
+      </div>
 
-      <section className="border border-rcommerce-200 p-6">
-        <h2 className="text-xl font-semibold mb-4">Orders</h2>
-        <OrderHistory />
-      </section>
-
-      <section className="border border-rcommerce-200 p-6">
-        <h2 className="text-xl font-semibold mb-4">Addresses</h2>
-        <AddressManager addresses={addresses} onUpdated={fetchProfile} />
-      </section>
+      <div role="tabpanel">
+        {tab === 'orders' && (
+          <OrderHistory page={page} onPageChange={(n) => go('orders', n)} onTotal={setOrderTotal} />
+        )}
+        {tab === 'addresses' && <AddressManager addresses={addresses} onUpdated={fetchProfile} />}
+        {tab === 'profile' && <AccountProfile customer={customer} onUpdated={fetchProfile} />}
+      </div>
     </div>
   );
 }
