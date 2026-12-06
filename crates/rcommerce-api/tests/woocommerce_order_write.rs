@@ -970,7 +970,12 @@ async fn unknown_status_refused_with_clear_error() -> anyhow::Result<()> {
     assert_eq!(
         body["code"].as_str(),
         Some("woocommerce_rest_invalid_status"),
-        "with the invalid-status code, not a misleading transition error: {body}"
+        "with the invalid-status code: {body}"
+    );
+    assert_eq!(
+        body["message"].as_str(),
+        Some("Invalid order status."),
+        "and the clear unknown-status message, not a misleading transition one: {body}"
     );
     assert_eq!(app.order_status(order_id).await?, "confirmed");
     Ok(())
