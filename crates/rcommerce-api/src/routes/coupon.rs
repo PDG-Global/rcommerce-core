@@ -64,7 +64,7 @@ fn parse_datetime(value: &str, field: &str) -> Result<DateTime<Utc>, rcommerce_c
 /// can never carry markup anywhere it is shown (update has no code
 /// field, so creation is the only write path).
 fn validate_coupon_code(code: &str) -> Result<(), rcommerce_core::Error> {
-    const MAX_CODE_LENGTH: usize = 64;
+    const MAX_CODE_LENGTH: usize = 50; // coupons.code is VARCHAR(50)
     if code.is_empty() {
         return Err(rcommerce_core::Error::validation(
             "Coupon code must not be empty",
@@ -328,7 +328,7 @@ mod tests {
         ] {
             assert!(validate_coupon_code(code).is_err(), "{code} must fail");
         }
-        assert!(validate_coupon_code(&"A".repeat(65)).is_err());
-        assert!(validate_coupon_code(&"A".repeat(64)).is_ok());
+        assert!(validate_coupon_code(&"A".repeat(51)).is_err());
+        assert!(validate_coupon_code(&"A".repeat(50)).is_ok());
     }
 }
