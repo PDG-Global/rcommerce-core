@@ -229,6 +229,11 @@ impl Migrator {
                 "verified_buyer_reviews",
                 include_str!("../../migrations/026_verified_buyer_reviews.sql"),
             ),
+            (
+                27,
+                "auth_sessions",
+                include_str!("../../migrations/027_auth_sessions.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

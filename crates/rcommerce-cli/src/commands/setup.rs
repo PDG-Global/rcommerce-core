@@ -248,12 +248,12 @@ async fn setup_security(mut config: Config) -> Result<Config, String> {
     }
 
     let jwt_expiry: u64 = Input::new()
-        .with_prompt("JWT token expiry (hours)")
-        .default(24)
+        .with_prompt("Access token expiry (minutes)")
+        .default(30)
         .interact()
         .map_err(|e| format!("Input error: {}", e))?;
 
-    config.security.jwt.expiry_hours = jwt_expiry;
+    config.security.jwt.expiry_minutes = jwt_expiry;
 
     // Rate limiting
     let enable_rate_limiting = Confirm::new()

@@ -120,8 +120,11 @@ api_key_secret_length = 32
 # Generate with: openssl rand -base64 48
 secret = "change_this_to_a_secure_random_string_at_least_32_chars_long"
 
-# Token expiry time in hours (default: 24)
-expiry_hours = 24
+# Access-token lifetime in minutes (default: 30). Clients refresh quietly in
+# the background; keep it short so logout and password changes bite quickly.
+expiry_minutes = 30
+# Legacy override in whole hours: when set, it wins over expiry_minutes.
+# expiry_hours = 24
 
 # =============================================================================
 # CACHE & PERFORMANCE

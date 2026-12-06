@@ -108,6 +108,9 @@ rcgen = "0.14"
 rcommerce-core = { path = "../rcommerce-core", features = ["mock-gateway"] }
 # Additional test dependencies
 async-trait = { workspace = true }
+jsonwebtoken = { workspace = true }
+# Seed legacy-format password hashes in the rehash-on-login pin
+bcrypt = "0.19"
 redis = { workspace = true }
 rand = { workspace = true }
 once_cell = { workspace = true }

@@ -145,6 +145,7 @@ mod notification_integration_tests {
             is_imported: false,
             email_verified: true,
             last_login_at: None,
+            password_changed_at: None,
             role: crate::models::CustomerRole::Customer,
         };
 

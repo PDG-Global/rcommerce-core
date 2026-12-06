@@ -69,11 +69,24 @@ impl CustomerService {
         self.repository.find_by_email(email).await
     }
 
-    /// Update password hash (for password rehashing after migration)
-    pub async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()> {
+    /// Transactional password change/reset: hash + `password_changed_at`
+    /// commit together with the session revocation.
+    pub async fn update_password_hash_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        password_hash: &str,
+    ) -> Result<()> {
         self.repository
-            .update_password_hash(id, password_hash)
+            .update_password_hash_tx(tx, id, password_hash)
             .await
+    }
+
+    /// Upgrade a legacy hash format at login WITHOUT stamping
+    /// `password_changed_at`: the password did not change, so other devices
+    /// keep their sessions.
+    pub async fn rehash_password(&self, id: Uuid, password_hash: &str) -> Result<()> {
+        self.repository.rehash_password(id, password_hash).await
     }
 
     /// Update email verification status

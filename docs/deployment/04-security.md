@@ -706,7 +706,7 @@ api_key_secret_length = 32
 
 [security.jwt]
 secret = "your-very-long-and-secure-random-secret-key-min-32-chars"
-expiry_hours = 24
+expiry_minutes = 30
 
 [tls]
 enabled = true

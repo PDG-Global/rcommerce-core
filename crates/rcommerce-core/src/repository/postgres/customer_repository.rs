@@ -450,16 +450,60 @@ impl PostgresCustomerRepository {
         Ok(())
     }
 
-    /// Update password hash (for password rehashing after migration)
-    pub async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE customers SET password_hash = $1, is_imported = false, updated_at = NOW() WHERE id = $2"
-        )
-        .bind(password_hash)
-        .bind(id)
-        .execute(self.db.pool())
-        .await?;
+    /// Transactional form for change/reset: the hash and stamp commit together
+    /// with the session revocation, so a failure cannot leave a changed
+    /// password with live old sessions. `password_changed_at` comes from the
+    /// app's clock — the same clock that stamps token `iat` — and refresh
+    /// refuses tokens issued at or before it.
+    pub async fn update_password_hash_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        password_hash: &str,
+    ) -> Result<()> {
+        self.write_password_hash(&mut **tx, id, password_hash, true)
+            .await
+    }
 
+    /// Upgrade a legacy hash format (PHPass/bcrypt) at login. The password
+    /// itself did not change, so NO `password_changed_at` stamp: the
+    /// customer's other devices keep their sessions.
+    pub async fn rehash_password(&self, id: Uuid, password_hash: &str) -> Result<()> {
+        self.write_password_hash(self.db.pool(), id, password_hash, false)
+            .await
+    }
+
+    async fn write_password_hash<'e, E>(
+        &self,
+        executor: E,
+        id: Uuid,
+        password_hash: &str,
+        stamp_change: bool,
+    ) -> Result<()>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        if stamp_change {
+            let changed_at = chrono::Utc::now();
+            sqlx::query(
+                "UPDATE customers SET password_hash = $1, is_imported = false, \
+                 password_changed_at = $2, updated_at = NOW() WHERE id = $3",
+            )
+            .bind(password_hash)
+            .bind(changed_at)
+            .bind(id)
+            .execute(executor)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE customers SET password_hash = $1, is_imported = false, \
+                 updated_at = NOW() WHERE id = $2",
+            )
+            .bind(password_hash)
+            .bind(id)
+            .execute(executor)
+            .await?;
+        }
         Ok(())
     }
 }

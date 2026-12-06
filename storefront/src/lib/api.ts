@@ -129,20 +129,101 @@ function tokenExpiryMs(token: string): number | null {
 
 let refreshPromise: Promise<string> | null = null;
 
+/** A stored access token that is still comfortably before its expiry */
+function stillFreshAccessToken(): string | null {
+  const t = getAuthToken();
+  if (!t) return null;
+  const exp = tokenExpiryMs(t);
+  return exp && exp - Date.now() > REFRESH_BUFFER_MS ? t : null;
+}
+
+/** The actual refresh, run inside the cross-tab lock. Another tab may have
+ *  refreshed while we waited: then its stored access token is still fresh
+ *  and we use it instead of rotating again. The stored refresh token is
+ *  re-read INSIDE the lock, and the rotated one is persisted — each refresh
+ *  token works once, so dropping the successor would log the customer out
+ *  at the next refresh. */
+async function performRefresh(): Promise<string> {
+  const fresh = stillFreshAccessToken();
+  if (fresh) {
+    // Another tab already rotated: reuse its token, but keep THIS tab's
+    // refresh timer running so it wakes up before expiry too.
+    scheduleTokenRefresh(fresh);
+    return fresh;
+  }
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) throw new ApiError('No refresh token', 401);
+  const res = await apiFetchJson<{ access_token: string; refresh_token?: string; expires_in: number }>('/auth/refresh', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  });
+  setAuthToken(res.access_token);
+  if (res.refresh_token) setRefreshToken(res.refresh_token);
+  scheduleTokenRefresh(res.access_token);
+  return res.access_token;
+}
+
+const REFRESH_LEASE_KEY = 'rcommerce_refresh_lease';
+const REFRESH_LEASE_MS = 5000;
+
+/** Fallback for browsers without Web Locks: a short localStorage lease.
+ *  Best-effort — two tabs can still collide in the check-and-set window;
+ *  the server's reuse detection then ends the session, as designed. */
+async function refreshWithLease(): Promise<string> {
+  if (typeof localStorage === 'undefined') return performRefresh();
+  const deadline = Date.now() + REFRESH_LEASE_MS * 2;
+  while (Date.now() < deadline) {
+    const now = Date.now();
+    const raw = localStorage.getItem(REFRESH_LEASE_KEY);
+    let held = false;
+    if (raw) {
+      try {
+        held = JSON.parse(raw).until > now;
+      } catch {
+        held = false;
+      }
+    }
+    if (held) {
+      await new Promise((r) => setTimeout(r, 150));
+      const fresh = stillFreshAccessToken();
+      if (fresh) return fresh;
+      continue;
+    }
+    const mine = now + REFRESH_LEASE_MS;
+    localStorage.setItem(REFRESH_LEASE_KEY, JSON.stringify({ until: mine }));
+    await new Promise((r) => setTimeout(r, 30));
+    let won = false;
+    try {
+      won = JSON.parse(localStorage.getItem(REFRESH_LEASE_KEY) || '{}').until === mine;
+    } catch {
+      won = false;
+    }
+    if (won) {
+      try {
+        return await performRefresh();
+      } finally {
+        localStorage.removeItem(REFRESH_LEASE_KEY);
+      }
+    }
+  }
+  return performRefresh();
+}
+
+/** One refresh at a time across ALL tabs: Web Locks where available, the
+ *  localStorage lease otherwise. Server-side reuse detection stays strict. */
+async function refreshAcrossTabs(): Promise<string> {
+  if (typeof navigator !== 'undefined' && 'locks' in navigator && navigator.locks) {
+    return navigator.locks.request('rc-refresh', () => performRefresh());
+  }
+  return refreshWithLease();
+}
+
 export async function refreshAccessToken(): Promise<string> {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
     try {
-      const refreshToken = getRefreshToken();
-      if (!refreshToken) throw new ApiError('No refresh token', 401);
-      const res = await apiFetchJson<{ access_token: string; expires_in: number }>('/auth/refresh', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      });
-      setAuthToken(res.access_token);
-      scheduleTokenRefresh(res.access_token);
-      return res.access_token;
+      return await refreshAcrossTabs();
     } finally {
       refreshPromise = null;
     }
