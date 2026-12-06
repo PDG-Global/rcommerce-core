@@ -171,11 +171,48 @@ impl PostgresCustomerRepository {
         Ok(address)
     }
 
+    /// Serialize a customer's address writes: two concurrent "make this my
+    /// default" writes must not both clear-then-set and leave two defaults.
+    /// The customer row lock is the same pattern the product writes use.
+    async fn lock_customer(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        customer_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query("SELECT id FROM customers WHERE id = $1 FOR UPDATE")
+            .bind(customer_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Create an address. When it claims a default (shipping or billing),
+    /// the customer's other addresses lose that flag in the SAME
+    /// transaction, so there is never more than one default per kind.
     pub async fn create_address(
         &self,
         customer_id: Uuid,
         address: crate::models::Address,
     ) -> Result<crate::models::Address> {
+        let mut tx = self.db.pool().begin().await?;
+        Self::lock_customer(&mut tx, customer_id).await?;
+        if address.is_default_shipping {
+            sqlx::query(
+                "UPDATE addresses SET is_default_shipping = false \
+                 WHERE customer_id = $1 AND is_default_shipping = true",
+            )
+            .bind(customer_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if address.is_default_billing {
+            sqlx::query(
+                "UPDATE addresses SET is_default_billing = false \
+                 WHERE customer_id = $1 AND is_default_billing = true",
+            )
+            .bind(customer_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         let created = sqlx::query_as::<_, crate::models::Address>(
             r#"
             INSERT INTO addresses (
@@ -200,17 +237,43 @@ impl PostgresCustomerRepository {
         .bind(address.zip)
         .bind(address.is_default_shipping)
         .bind(address.is_default_billing)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(created)
     }
 
+    /// Update an address. Claiming a default clears the flag on the
+    /// customer's OTHER addresses in the same transaction; setting a flag
+    /// to false simply un-defaults this address (no other row is promoted).
     pub async fn update_address(
         &self,
         customer_id: Uuid,
         address: crate::models::Address,
     ) -> Result<crate::models::Address> {
+        let mut tx = self.db.pool().begin().await?;
+        Self::lock_customer(&mut tx, customer_id).await?;
+        if address.is_default_shipping {
+            sqlx::query(
+                "UPDATE addresses SET is_default_shipping = false \
+                 WHERE customer_id = $1 AND id <> $2 AND is_default_shipping = true",
+            )
+            .bind(customer_id)
+            .bind(address.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if address.is_default_billing {
+            sqlx::query(
+                "UPDATE addresses SET is_default_billing = false \
+                 WHERE customer_id = $1 AND id <> $2 AND is_default_billing = true",
+            )
+            .bind(customer_id)
+            .bind(address.id)
+            .execute(&mut *tx)
+            .await?;
+        }
         let updated = sqlx::query_as::<_, crate::models::Address>(
             r#"
             UPDATE addresses SET
@@ -245,8 +308,9 @@ impl PostgresCustomerRepository {
         .bind(address.is_default_billing)
         .bind(address.id)
         .bind(customer_id)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(updated)
     }
