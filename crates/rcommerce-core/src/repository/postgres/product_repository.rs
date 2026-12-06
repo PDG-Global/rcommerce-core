@@ -228,9 +228,10 @@ impl PostgresProductRepository {
                 title, slug, description, sku, price, compare_at_price, cost_price,
                 currency, inventory_quantity, inventory_policy, inventory_management,
                 continues_selling_when_out_of_stock, weight, weight_unit, requires_shipping,
-                is_active, is_featured, seo_title, seo_description, gtin, pack_size
+                is_active, is_featured, seo_title, seo_description, gtin, pack_size,
+                product_type
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, COALESCE($21, 1))
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, COALESCE($21, 1), $22)
             RETURNING *
             "#
         )
@@ -255,6 +256,7 @@ impl PostgresProductRepository {
         .bind(request.seo_description)
         .bind(request.gtin)
         .bind(request.pack_size)
+        .bind(request.product_type)
         .fetch_one(self.db.pool())
         .await?;
 
@@ -290,6 +292,7 @@ impl PostgresProductRepository {
         let has_inventory_quantity = request.inventory_quantity.is_some();
         let has_gtin = request.gtin.is_some();
         let has_pack_size = request.pack_size.is_some();
+        let has_product_type = request.product_type.is_some();
 
         if has_pack_size {
             // Bundle refusal applies to the type the product WILL have: the
@@ -305,6 +308,16 @@ impl PostgresProductRepository {
                 .ok_or_else(|| Error::not_found("Product not found"))?,
             };
             validate_product_pack_size(request.pack_size, target_type)?;
+        } else if let Some(new_type) = request.product_type {
+            // Type-only change: the STORED pack size must stay valid for the
+            // new type (packs > 1 are refused on bundle/subscription).
+            let stored_pack: i32 =
+                sqlx::query_scalar("SELECT pack_size FROM products WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(self.db.pool())
+                    .await?
+                    .ok_or_else(|| Error::not_found("Product not found"))?;
+            validate_product_pack_size(Some(stored_pack), new_type)?;
         }
 
         if has_title {
@@ -359,6 +372,10 @@ impl PostgresProductRepository {
             param_count += 1;
             sets.push(format!("pack_size = ${}", param_count));
         }
+        if has_product_type {
+            param_count += 1;
+            sets.push(format!("product_type = ${}", param_count));
+        }
 
         if sets.is_empty() {
             return Err(crate::Error::Validation("No fields to update".to_string()));
@@ -412,6 +429,9 @@ impl PostgresProductRepository {
         }
         if let Some(pack_size) = request.pack_size {
             query_builder = query_builder.bind(pack_size);
+        }
+        if let Some(product_type) = request.product_type {
+            query_builder = query_builder.bind(product_type);
         }
         query_builder = query_builder.bind(id);
 
@@ -1871,5 +1891,129 @@ mod tests {
         assert_eq!(effective, vec![6, 2]);
 
         cleanup_products(&pool, &[pid]).await;
+    }
+
+    /// 0.2.4 bug: create accepted `product_type` but the INSERT dropped it, so
+    /// every API-created product stored as `simple`. The type must survive the
+    /// round trip for variable and bundle products (bundle/variable stock reads it).
+    #[tokio::test]
+    async fn create_stores_product_type() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresProductRepository::new(crate::repository::postgres::PostgresDb::new(
+            pool.clone(),
+        ));
+        for (i, ptype) in [
+            crate::models::ProductType::Variable,
+            crate::models::ProductType::Bundle,
+            crate::models::ProductType::Simple,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = pack_product_request(
+                &format!("Typed create {i}"),
+                &format!("typed-create-{i}-{}", Uuid::new_v4()),
+                ptype,
+                None,
+            );
+            let created = repo.create_with_request(req).await.unwrap();
+            assert_eq!(
+                created.product_type, ptype,
+                "RETURNING * must carry the type"
+            );
+            let reread = repo.find_by_id(created.id).await.unwrap().unwrap();
+            assert_eq!(
+                reread.product_type, ptype,
+                "stored type must match the request"
+            );
+            cleanup_products(&pool, &[created.id]).await;
+        }
+    }
+
+    /// A PUT carrying only `product_type` used to 400 "No fields to update";
+    /// the UPDATE now writes the type.
+    #[tokio::test]
+    async fn update_product_type_only() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresProductRepository::new(crate::repository::postgres::PostgresDb::new(
+            pool.clone(),
+        ));
+        let req = pack_product_request(
+            "Type update",
+            &format!("type-update-{}", Uuid::new_v4()),
+            crate::models::ProductType::Simple,
+            None,
+        );
+        let created = repo.create_with_request(req).await.unwrap();
+        assert_eq!(created.product_type, crate::models::ProductType::Simple);
+
+        let mut upd = empty_update_request(None);
+        upd.product_type = Some(crate::models::ProductType::Variable);
+        let updated = repo.update_with_request(created.id, upd).await.unwrap();
+        assert_eq!(updated.product_type, crate::models::ProductType::Variable);
+        let reread = repo.find_by_id(created.id).await.unwrap().unwrap();
+        assert_eq!(reread.product_type, crate::models::ProductType::Variable);
+        cleanup_products(&pool, &[created.id]).await;
+    }
+
+    /// Changing the type alone must keep the pack invariant: a stored pack > 1
+    /// refuses a switch to bundle/subscription, and the refused update changes
+    /// nothing. Create-time validation agrees with what is stored.
+    #[tokio::test]
+    async fn type_change_keeps_pack_invariant() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresProductRepository::new(crate::repository::postgres::PostgresDb::new(
+            pool.clone(),
+        ));
+        let req = pack_product_request(
+            "Pack three",
+            &format!("pack-three-{}", Uuid::new_v4()),
+            crate::models::ProductType::Simple,
+            Some(3),
+        );
+        let created = repo.create_with_request(req).await.unwrap();
+
+        for refused in [
+            crate::models::ProductType::Bundle,
+            crate::models::ProductType::Subscription,
+        ] {
+            let mut upd = empty_update_request(None);
+            upd.product_type = Some(refused);
+            let err = repo.update_with_request(created.id, upd).await.unwrap_err();
+            assert!(
+                err.to_string().contains("Pack size greater than 1"),
+                "got: {err}"
+            );
+            let reread = repo.find_by_id(created.id).await.unwrap().unwrap();
+            assert_eq!(reread.product_type, crate::models::ProductType::Simple);
+            assert_eq!(reread.pack_size, 3);
+        }
+
+        // Variable keeps packs: the switch succeeds.
+        let mut upd = empty_update_request(None);
+        upd.product_type = Some(crate::models::ProductType::Variable);
+        let updated = repo.update_with_request(created.id, upd).await.unwrap();
+        assert_eq!(updated.product_type, crate::models::ProductType::Variable);
+        assert_eq!(updated.pack_size, 3);
+
+        // Create-time refusal uses the same type that is now stored.
+        let bad = pack_product_request(
+            "Bundle pack",
+            &format!("bundle-pack-{}", Uuid::new_v4()),
+            crate::models::ProductType::Bundle,
+            Some(3),
+        );
+        let err = repo.create_with_request(bad).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Pack size greater than 1"),
+            "got: {err}"
+        );
+        cleanup_products(&pool, &[created.id]).await;
     }
 }
