@@ -237,7 +237,7 @@ export default function ProductReviews({ productId, initialReviews, initialAvera
                       >
                         {eligibleOrders.map((o) => (
                           <option key={o.id} value={o.id}>
-                            {o.order_number} · ordered {formatDateShort(o.created_at)}
+                            {o.order_number} · {formatDateShort(o.created_at)}
                           </option>
                         ))}
                       </select>
