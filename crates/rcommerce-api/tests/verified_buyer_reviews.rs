@@ -458,12 +458,13 @@ impl TestApp {
         Ok((status, body))
     }
 
-    /// GET the caller's reviewable orders for a product
+    /// GET the caller's reviewable orders for a product (id, order number,
+    /// created_at — what the storefront's order picker shows)
     pub async fn get_reviewable_orders(
         &self,
         product_id: Uuid,
         token: &str,
-    ) -> anyhow::Result<Vec<Uuid>> {
+    ) -> anyhow::Result<Vec<(Uuid, String)>> {
         let response = self
             .http_client
             .get(format!(
@@ -475,12 +476,15 @@ impl TestApp {
             .send()
             .await?;
         let body: serde_json::Value = response.json().await?;
-        Ok(body["order_ids"]
+        Ok(body["orders"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter_map(|v| Uuid::parse_str(v).ok())
+                    .filter_map(|v| {
+                        let id = Uuid::parse_str(v["id"].as_str()?).ok()?;
+                        let number = v["order_number"].as_str()?.to_string();
+                        Some((id, number))
+                    })
                     .collect()
             })
             .unwrap_or_default())
@@ -1051,16 +1055,22 @@ async fn reviewable_orders_endpoint_lists_eligible_only() -> anyhow::Result<()> 
         .create_order(&customer, other_product, "paid", "shipped")
         .await?;
 
-    let ids = app.get_reviewable_orders(product_id, &token).await?;
+    let orders = app.get_reviewable_orders(product_id, &token).await?;
+    let ids: Vec<Uuid> = orders.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids, vec![eligible], "only the eligible order is listed");
+    assert!(
+        orders[0].1.starts_with("T-"),
+        "the picker needs the order number, got {:?}",
+        orders[0].1
+    );
 
     // After reviewing, the order drops off the list
     let (status, _) = app
         .post_review(product_id, eligible, Some(&token), 5, "done")
         .await?;
     assert_eq!(status, 200);
-    let ids = app.get_reviewable_orders(product_id, &token).await?;
-    assert!(ids.is_empty(), "a reviewed order is no longer listed");
+    let orders = app.get_reviewable_orders(product_id, &token).await?;
+    assert!(orders.is_empty(), "a reviewed order is no longer listed");
     Ok(())
 }
 
@@ -1092,6 +1102,50 @@ async fn status_column_defaults_to_pending() -> anyhow::Result<()> {
     // And it is not publicly visible
     let listing = app.get_reviews(product_id).await?;
     assert_eq!(listing["total_reviews"].as_i64(), Some(0));
+    Ok(())
+}
+
+/// A PARTIALLY refunded shipped order stays reviewable: the payment_status
+/// enum has no partial state, so a partial refund leaves the order 'paid'
+/// and the gate treats it as a verified purchase. Accepted semantics per
+/// the security review — this test says so explicitly. A FULLY refunded
+/// order is refused (see refunded_order_refused).
+#[tokio::test]
+async fn partially_refunded_shipped_order_stays_reviewable() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let fx = eligible_fixture(&app).await?;
+    // Record a partial refund against the order; its payment_status stays
+    // 'paid' (the refund route only flips it on a full refund)
+    let payment_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO payments (id, order_id, amount, gateway, status, created_at, updated_at) VALUES ($1, $2, 25.00, 'mock', 'paid', NOW(), NOW())",
+    )
+    .bind(payment_id)
+    .bind(fx.order_id)
+    .execute(&app.db_pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO refunds (id, payment_id, order_id, amount, status, created_at, updated_at) VALUES ($1, $2, $3, 5.00, 'paid', NOW(), NOW())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(payment_id)
+    .bind(fx.order_id)
+    .execute(&app.db_pool)
+    .await?;
+
+    let (status, body) = app
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            4,
+            "kept most of it",
+        )
+        .await?;
+    assert_eq!(
+        status, 200,
+        "a partially refunded shipped order stays reviewable: {body}"
+    );
     Ok(())
 }
 

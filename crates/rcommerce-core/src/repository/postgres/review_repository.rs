@@ -9,8 +9,15 @@ use crate::{
     Error, Result,
 };
 
-/// Order facts needed for verified-buyer eligibility checks
-#[derive(Debug, Clone)]
+/// An order the customer may still review a product from, with the display
+/// fields the storefront's order picker shows
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct ReviewableOrder {
+    pub id: Uuid,
+    pub order_number: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Fields for a new review row (groups `create`'s parameters)
 pub struct NewProductReview<'a> {
     pub product_id: Uuid,
@@ -23,6 +30,8 @@ pub struct NewProductReview<'a> {
     pub status: &'a str,
 }
 
+/// Order facts needed for verified-buyer eligibility checks
+#[derive(Debug, Clone)]
 pub struct ReviewOrderFacts {
     /// NULL for guest orders, which no account may review
     pub customer_id: Option<Uuid>,
@@ -131,25 +140,29 @@ impl PostgresProductReviewRepository {
         .fetch_optional(self.db.pool())
         .await?;
 
-        Ok(row.map(|r| ReviewOrderFacts {
-            // try_get: guest orders carry NULL customer_id, and
-            // fulfillment_status is nullable — a plain `get` would panic
-            customer_id: r.try_get("customer_id").ok().flatten(),
-            payment_status: r.get("payment_status"),
-            fulfillment_status: r.try_get("fulfillment_status").ok().flatten(),
-        }))
+        // try_get: guest orders carry NULL customer_id, and
+        // fulfillment_status is nullable — a plain `get` would panic
+        match row {
+            None => Ok(None),
+            Some(r) => Ok(Some(ReviewOrderFacts {
+                customer_id: r.try_get("customer_id")?,
+                payment_status: r.get("payment_status"),
+                fulfillment_status: r.try_get("fulfillment_status")?,
+            })),
+        }
     }
 
     /// Orders of `customer_id` eligible to review `product_id`: paid, shipped
-    /// or delivered, containing the product, with no review yet for that pair
+    /// or delivered, containing the product, with no review yet for that
+    /// pair. Returns the display fields the storefront's order picker needs.
     pub async fn find_reviewable_orders(
         &self,
         customer_id: Uuid,
         product_id: Uuid,
-    ) -> Result<Vec<Uuid>> {
-        let ids = sqlx::query_scalar::<_, Uuid>(
+    ) -> Result<Vec<ReviewableOrder>> {
+        let orders = sqlx::query_as::<_, ReviewableOrder>(
             r#"
-            SELECT o.id FROM orders o
+            SELECT o.id, o.order_number, o.created_at FROM orders o
             WHERE o.customer_id = $1
               AND o.payment_status = 'paid'
               AND o.fulfillment_status IN ('shipped', 'delivered')
@@ -168,7 +181,7 @@ impl PostgresProductReviewRepository {
         .bind(product_id)
         .fetch_all(self.db.pool())
         .await?;
-        Ok(ids)
+        Ok(orders)
     }
 
     /// Whether the order contains the product among its items
