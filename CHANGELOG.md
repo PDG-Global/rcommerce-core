@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Hide server error details in every hand-built error response (redo of
+  tranKILL's #23): checkout (initiate, shipping, complete, confirm, cart
+  access) and saved-card consents answered `{"error": e.to_string()}` for
+  every failure, leaking SQL, constraint names and upstream hosts. All 16
+  sites now use one shared rule (`routes::error_json` + `Error::public_message`):
+  client errors keep their message and their own status (401/403/404/409/422
+  are never flattened to 400); server failures answer their real 5xx status
+  with a generic message, details logged with the category. A source-scan
+  guard test fails if a route reintroduces the `e.to_string()` error-text
+  forms (admin/products.rs is exempted pending the #28 redo; the exemption
+  self-invalidates when fixed).
+  Note: payment-gateway HTTP rejections (`Error::Payment`, a 4xx) still carry
+  the gateway's own message — Airwallex includes the raw upstream body — as
+  before; only server failures (5xx, e.g. network errors) are hidden. Whether
+  customers should see gateway text on payment failures is a separate
+  separate maintainer decision; #23 does not close that question.
+
 - CORS configuration fixes (redo of the CORS half of tranKILL's #34; the
   cost_price half already landed): a `[server.cors]` section that sets
   `allowed_origins` but omits `allowed_methods` or `allowed_headers` now keeps

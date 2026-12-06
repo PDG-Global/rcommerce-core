@@ -56,6 +56,29 @@ pub use statistics::router as statistics_router;
 pub use subscription::{admin_router as subscription_admin_router, router as subscription_router};
 pub use webhook::router as webhook_router;
 
+/// The client-safe `{"error": ...}` response for handlers that build their
+/// error JSON by hand (checkout, saved-card consents) instead of returning
+/// `Error::into_response`. One rule for the whole API:
+///
+/// - the error's OWN status is kept — 401/403/404/409/422 stay themselves,
+///   they are never flattened to 400;
+/// - client errors (4xx) keep their message;
+/// - server failures (5xx) answer their own 5xx status with a generic
+///   message, and the details are logged with the error category.
+pub(crate) fn error_json(
+    error: rcommerce_core::Error,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let status = axum::http::StatusCode::from_u16(error.status_code())
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    if status.is_server_error() {
+        tracing::error!(category = error.category(), "request failed: {}", error);
+    }
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": error.public_message() })),
+    )
+}
+
 /// WooCommerce-format error response
 pub fn woocommerce_error(status: u16, code: &str, message: &str) -> axum::response::Response {
     let body = serde_json::json!({
@@ -75,6 +98,85 @@ pub fn woocommerce_error(status: u16, code: &str, message: &str) -> axum::respon
 #[cfg(test)]
 mod tests {
     use super::require_address_phone;
+
+    /// Server failures answer their own 5xx status with a generic message;
+    /// the internal details (column names, upstream hosts) never reach the
+    /// body.
+    #[test]
+    fn error_json_hides_server_failures_and_keeps_their_status() {
+        let db = rcommerce_core::Error::Database(sqlx::Error::ColumnNotFound(
+            "customers.secret_column".to_string(),
+        ));
+        let (status, body) = super::error_json(db);
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.0["error"], "Internal server error");
+        assert!(!body.0.to_string().contains("secret_column"));
+
+        let net = rcommerce_core::Error::Network(
+            "connect to https://upstream.internal:443 failed".to_string(),
+        );
+        let (status, body) = super::error_json(net);
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0["error"], "Service temporarily unavailable");
+        assert!(!body.0.to_string().contains("upstream.internal"));
+    }
+
+    /// Client errors keep their message AND their own status — 401/403/409/422
+    /// are never flattened to 400.
+    #[test]
+    fn error_json_keeps_client_statuses_and_messages() {
+        let cases: Vec<(rcommerce_core::Error, u16, &str)> = vec![
+            (
+                rcommerce_core::Error::Unauthorized("Invalid or expired token".into()),
+                401,
+                "Invalid or expired token",
+            ),
+            (
+                rcommerce_core::Error::Forbidden("Admin access required".into()),
+                403,
+                "Admin access required",
+            ),
+            (
+                rcommerce_core::Error::NotFound("Order not found".into()),
+                404,
+                "Order not found",
+            ),
+            (
+                rcommerce_core::Error::Validation("Phone number is required".into()),
+                400,
+                "Phone number is required",
+            ),
+            (
+                rcommerce_core::Error::Payment("Card declined".into()),
+                402,
+                "Card declined",
+            ),
+            (
+                rcommerce_core::Error::HttpError(
+                    axum::http::StatusCode::CONFLICT,
+                    "Email already registered".into(),
+                ),
+                409,
+                "Email already registered",
+            ),
+            (
+                rcommerce_core::Error::HttpError(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "Coupon expired".into(),
+                ),
+                422,
+                "Coupon expired",
+            ),
+        ];
+        for (err, status, _msg) in cases {
+            // 4xx keep their full Display message (prefix included), exactly
+            // as Error::into_response has always answered it.
+            let expected = err.to_string();
+            let (got_status, body) = super::error_json(err);
+            assert_eq!(got_status.as_u16(), status);
+            assert_eq!(body.0["error"], expected);
+        }
+    }
 
     #[test]
     fn require_address_phone_accepts_present_numbers() {

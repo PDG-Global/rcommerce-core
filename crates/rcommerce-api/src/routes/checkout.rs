@@ -370,12 +370,7 @@ impl From<CheckoutResult> for CheckoutResultResponse {
 }
 
 fn cart_access_error(error: rcommerce_core::Error) -> (StatusCode, Json<serde_json::Value>) {
-    let status =
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
-        Json(serde_json::json!({"error": error.to_string()})),
-    )
+    super::error_json(error)
 }
 
 /// Initiate checkout endpoint
@@ -390,19 +385,9 @@ pub async fn initiate_checkout(
         .await
         .map_err(cart_access_error)?;
 
-    super::require_address_phone(&request.shipping_address.phone).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-    })?;
+    super::require_address_phone(&request.shipping_address.phone).map_err(super::error_json)?;
     if let Some(ref billing) = request.billing_address {
-        super::require_address_phone(&billing.phone).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+        super::require_address_phone(&billing.phone).map_err(super::error_json)?;
     }
 
     // Build the core request
@@ -429,10 +414,7 @@ pub async fn initiate_checkout(
         }
         Err(e) => {
             tracing::error!("Failed to initiate checkout: {}", e);
-            Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            ))
+            Err(super::error_json(e))
         }
     }
 }
@@ -449,12 +431,7 @@ pub async fn select_shipping(
         .await
         .map_err(cart_access_error)?;
 
-    super::require_address_phone(&request.shipping_address.phone).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-    })?;
+    super::require_address_phone(&request.shipping_address.phone).map_err(super::error_json)?;
 
     // Convert shipping rate and create package estimate
     let shipping_rate: rcommerce_core::shipping::ShippingRate = request.shipping_rate.into();
@@ -485,10 +462,7 @@ pub async fn select_shipping(
         }
         Err(e) => {
             tracing::error!("Failed to select shipping: {}", e);
-            Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            ))
+            Err(super::error_json(e))
         }
     }
 }
@@ -528,19 +502,9 @@ pub async fn complete_checkout(
     }
 
     // Phone is required on the shipping address (and billing, when supplied).
-    super::require_address_phone(&request.shipping_address.phone).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-    })?;
+    super::require_address_phone(&request.shipping_address.phone).map_err(super::error_json)?;
     if let Some(ref billing) = request.billing_address {
-        super::require_address_phone(&billing.phone).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+        super::require_address_phone(&billing.phone).map_err(super::error_json)?;
     }
 
     // Authenticated customers must have a verified email to check out.
@@ -549,12 +513,7 @@ pub async fn complete_checkout(
             .customer_service
             .find_by_id(auth.customer_id)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-            })?
+            .map_err(super::error_json)?
             .ok_or_else(|| {
                 (
                     StatusCode::UNAUTHORIZED,
@@ -671,10 +630,7 @@ pub async fn complete_checkout(
         }
         Err(e) => {
             tracing::error!("Failed to complete checkout: {}", e);
-            Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            ))
+            Err(super::error_json(e))
         }
     }
 }
@@ -935,12 +891,7 @@ pub async fn confirm_checkout(
         }
         Err(e) => {
             tracing::error!("Failed to confirm checkout: {}", e);
-            let status = if matches!(&e, rcommerce_core::Error::NotFound(_)) {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            Err((status, Json(serde_json::json!({"error": e.to_string()}))))
+            Err(super::error_json(e))
         }
     }
 }
