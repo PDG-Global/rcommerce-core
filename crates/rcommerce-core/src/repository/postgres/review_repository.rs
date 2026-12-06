@@ -9,6 +9,14 @@ use crate::{
     Result,
 };
 
+/// Order facts needed for verified-buyer eligibility checks
+#[derive(Debug, Clone)]
+pub struct ReviewOrderFacts {
+    pub customer_id: Uuid,
+    pub payment_status: String,
+    pub fulfillment_status: String,
+}
+
 /// PostgreSQL product review repository
 #[derive(Clone)]
 pub struct PostgresProductReviewRepository {
@@ -55,82 +63,138 @@ impl PostgresProductReviewRepository {
         Ok((average_rating.unwrap_or(0.0), total_reviews))
     }
 
-    /// Find an existing review by customer and product (for upsert semantics)
-    pub async fn find_by_customer_and_product(
+    /// Find an existing review for a (order, product) pair (one review per
+    /// product per order)
+    pub async fn find_by_order_and_product(
         &self,
+        order_id: Uuid,
         product_id: Uuid,
-        customer_id: Uuid,
     ) -> Result<Option<ProductReview>> {
         let review = sqlx::query_as::<_, ProductReview>(
             r#"
             SELECT * FROM product_reviews
-            WHERE product_id = $1 AND customer_id = $2
+            WHERE order_id = $1 AND product_id = $2
             ORDER BY created_at DESC
             LIMIT 1
             "#,
         )
+        .bind(order_id)
         .bind(product_id)
-        .bind(customer_id)
         .fetch_optional(self.db.pool())
         .await?;
 
         Ok(review)
     }
 
-    /// Create a new review
+    /// Count a customer's reviews created within the last `hours` hours
+    /// (submission rate limit)
+    pub async fn count_recent_by_customer(&self, customer_id: Uuid, hours: i32) -> Result<i64> {
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::int8 FROM product_reviews
+            WHERE customer_id = $1 AND created_at > NOW() - ($2 * INTERVAL '1 hour')
+            "#,
+        )
+        .bind(customer_id)
+        .bind(hours)
+        .fetch_one(self.db.pool())
+        .await?;
+
+        Ok(count)
+    }
+
+    /// Order facts for the verified-buyer eligibility check
+    pub async fn find_review_order(&self, order_id: Uuid) -> Result<Option<ReviewOrderFacts>> {
+        let row = sqlx::query(
+            r#"
+            SELECT customer_id, payment_status::text AS payment_status,
+                   fulfillment_status::text AS fulfillment_status
+            FROM orders
+            WHERE id = $1
+            "#,
+        )
+        .bind(order_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+
+        Ok(row.map(|r| ReviewOrderFacts {
+            customer_id: r.get("customer_id"),
+            payment_status: r.get("payment_status"),
+            fulfillment_status: r.get("fulfillment_status"),
+        }))
+    }
+
+    /// Whether the order contains the product among its items
+    pub async fn order_contains_product(&self, order_id: Uuid, product_id: Uuid) -> Result<bool> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM order_items WHERE order_id = $1 AND product_id = $2)",
+        )
+        .bind(order_id)
+        .bind(product_id)
+        .fetch_one(self.db.pool())
+        .await?;
+
+        Ok(exists)
+    }
+
+    /// Create a new review. `status` is explicit: storefront submissions pass
+    /// 'pending' (moderation default-on); importers pass their own semantics.
     pub async fn create(
         &self,
         product_id: Uuid,
         customer_id: Option<Uuid>,
+        order_id: Option<Uuid>,
         author_name: &str,
         rating: i32,
         title: Option<&str>,
         content: &str,
+        status: &str,
     ) -> Result<ProductReview> {
         let review = sqlx::query_as::<_, ProductReview>(
             r#"
             INSERT INTO product_reviews (
-                id, product_id, customer_id, author_name, rating, title, content,
-                status, created_at, updated_at
+                id, product_id, customer_id, order_id, author_name, rating,
+                title, content, status, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved', NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
             RETURNING *
             "#,
         )
         .bind(Uuid::new_v4())
         .bind(product_id)
         .bind(customer_id)
+        .bind(order_id)
         .bind(author_name)
         .bind(rating)
         .bind(title)
         .bind(content)
+        .bind(status)
         .fetch_one(self.db.pool())
         .await?;
 
         Ok(review)
     }
 
-    /// Update an existing review (one review per customer per product)
-    pub async fn update(
+    /// Set a review's moderation status ('approved' | 'rejected' | 'pending');
+    /// returns false when no review exists for the (product, review) pair
+    pub async fn set_status(
         &self,
+        product_id: Uuid,
         review_id: Uuid,
-        rating: i32,
-        title: Option<&str>,
-        content: &str,
-    ) -> Result<ProductReview> {
+        status: &str,
+    ) -> Result<Option<ProductReview>> {
         let review = sqlx::query_as::<_, ProductReview>(
             r#"
             UPDATE product_reviews
-            SET rating = $2, title = $3, content = $4, updated_at = NOW()
-            WHERE id = $1
+            SET status = $3, updated_at = NOW()
+            WHERE id = $1 AND product_id = $2
             RETURNING *
             "#,
         )
         .bind(review_id)
-        .bind(rating)
-        .bind(title)
-        .bind(content)
-        .fetch_one(self.db.pool())
+        .bind(product_id)
+        .bind(status)
+        .fetch_optional(self.db.pool())
         .await?;
 
         Ok(review)
