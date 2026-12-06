@@ -31,9 +31,14 @@
     latency only.
   Also fixed while wiring the routes: local-storage downloads fed the signed
   URL into the filesystem reader, so every file download answered 500; the
-  route now streams the stored file. All handlers in both files answer via
-  `Error` (their real status, generic 5xx messages, details logged), and
-  webhook update failures are no longer swallowed.
+  route now streams the stored file, confined to the upload directory
+  (admin-supplied `file_url` text can no longer traverse out with `..`, an
+  absolute path, or a symlink — refused with 400). The download response no
+  longer carries an unverified "signed" URL: its `download_url` is the token
+  route itself and `expires_at` is the link's own expiry (or null). All
+  handlers in both files answer via `Error` (their real status, generic 5xx
+  messages, details logged), and webhook update failures are no longer
+  swallowed.
 
 - Admin bundle-component and license-key routes answer failures with their
   real status (redo of tranKILL's #28): all six handlers answered 200 with

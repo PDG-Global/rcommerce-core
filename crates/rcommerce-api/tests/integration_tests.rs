@@ -2596,6 +2596,85 @@ async fn test_download_without_limit_and_with_expiry() {
     app.cleanup().await.ok();
 }
 
+/// The streamed file is confined to the upload directory: `file_url` is
+/// admin-supplied text, so parent traversal, an absolute path, and a
+/// symlink resolving outside are all refused (400) and never serve the
+/// outside file's bytes.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_file_path_is_confined_to_the_upload_directory() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Path Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    // A secret outside the upload directory, plus a symlink inside pointing at it
+    let outside_dir = std::path::Path::new("./test_uploads_outside_33");
+    std::fs::create_dir_all(outside_dir).unwrap();
+    let secret_name = format!("ben-secret-{}.txt", Uuid::new_v4());
+    let secret_path = outside_dir.join(&secret_name);
+    std::fs::write(&secret_path, b"OUTSIDE-SECRET").unwrap();
+    let link_name = format!("ben-link-{}.txt", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    // Absolute target: a symlink that really resolves to the outside file
+    let secret_abs = secret_path.canonicalize().unwrap();
+    std::os::unix::fs::symlink(&secret_abs, format!("./test_uploads/{link_name}")).unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    let bad_paths = [
+        format!("../test_uploads_outside_33/{secret_name}"),
+        secret_abs.to_string_lossy().into_owned(),
+        link_name.clone(),
+    ];
+    for bad_path in bad_paths {
+        sqlx::query("UPDATE products SET product_type = 'digital', file_url = $1, file_size = 14 WHERE id = $2")
+            .bind(&bad_path)
+            .bind(product_id)
+            .execute(&app.db_pool)
+            .await
+            .unwrap();
+        let response = app
+            .http_client
+            .get(format!("{}/api/v1/downloads/{token}", app.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            400,
+            "path must be refused: {bad_path}"
+        );
+        let body = response.text().await.unwrap();
+        assert!(
+            !body.contains("OUTSIDE-SECRET"),
+            "outside bytes must never be served"
+        );
+    }
+
+    std::fs::remove_file(format!("./test_uploads/{link_name}")).ok();
+    std::fs::remove_file(&secret_path).ok();
+    std::fs::remove_dir(outside_dir).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
 /// Test-webhook refuses internal targets before connecting: a URL pointing
 /// at loopback (literal or resolved), and plain http in production mode,
 /// are 400s and the local listener never sees a connection. The old route

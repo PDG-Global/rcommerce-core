@@ -116,6 +116,10 @@ pub async fn download_file(
                     .header(header::CONTENT_LENGTH, file_data.len())
                     .body(Body::from(file_data))
                     .unwrap(),
+                Err(Error::Validation(msg)) => Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Body::from(msg))
+                    .unwrap(),
                 Err(e) => {
                     tracing::error!("Failed to read file: {}", e);
                     Response::builder()

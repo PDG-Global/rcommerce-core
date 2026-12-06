@@ -313,10 +313,30 @@ impl FileUploadService {
     }
 
     /// Get file for streaming download
+    ///
+    /// The storage path comes from admin-supplied product data, so it is
+    /// confined to the upload directory: absolute paths and `..` traversal
+    /// are refused outright, and the resolved file (symlinks included) must
+    /// canonicalize inside the resolved upload directory.
     pub async fn get_file_stream(&self, storage_path: &str) -> Result<Vec<u8>> {
         match self.backend {
             StorageBackend::Local => {
-                let full_path = self.local_path.join(storage_path);
+                let rel = Path::new(storage_path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(Error::validation("Invalid storage path"));
+                }
+                let base = fs::canonicalize(&self.local_path).map_err(|e| {
+                    Error::storage(format!("Failed to resolve storage directory: {}", e))
+                })?;
+                let full_path = fs::canonicalize(self.local_path.join(storage_path))
+                    .map_err(|e| Error::storage(format!("Failed to read file: {}", e)))?;
+                if !full_path.starts_with(&base) {
+                    return Err(Error::validation("Invalid storage path"));
+                }
                 fs::read(&full_path)
                     .map_err(|e| Error::storage(format!("Failed to read file: {}", e)))
             }

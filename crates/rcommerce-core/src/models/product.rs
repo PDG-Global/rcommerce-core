@@ -574,14 +574,17 @@ pub struct LicenseKey {
 /// Download response with URL and metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadResponse {
+    /// The token download route, relative to the API root. The token is the
+    /// credential; there is no separate signed URL.
     pub download_url: String,
-    /// Storage path of the file, for the server to stream it. Internal: the
-    /// signed URL above is what a client would use, not a filesystem path.
+    /// Storage path of the file, for the server to stream it. Internal:
+    /// clients use the token route above, never a filesystem path.
     #[serde(skip)]
     pub storage_path: String,
     pub file_name: String,
     pub file_size: i64,
-    pub expires_at: DateTime<Utc>,
+    /// The link's own expiry (None = no expiry), not a URL lifetime.
+    pub expires_at: Option<DateTime<Utc>>,
     pub download_count: i32,
     pub download_limit: Option<i32>,
 }

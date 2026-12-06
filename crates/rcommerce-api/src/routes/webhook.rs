@@ -370,6 +370,12 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
 /// every resolved address checked. Returns the host and the checked address
 /// to pin the connection to, so a second DNS answer cannot swap the target
 /// (DNS rebinding).
+///
+/// There is no real webhook-delivery engine yet (the notification
+/// `WebhookChannel` is a stub and nothing consumes the `webhooks` table for
+/// delivery). Any future delivery path MUST reuse this gate and the
+/// `test_delivery_client` policy: checked-IP connect, no redirects, short
+/// timeouts, capped read, no body echo.
 async fn resolve_webhook_target(
     url: &str,
     allow_http: bool,

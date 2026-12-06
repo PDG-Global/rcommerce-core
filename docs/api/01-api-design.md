@@ -596,7 +596,10 @@ POST   /v1/admin/orders/:id/items/:item_id/downloads       # New download link f
 The customer-facing list requires a paid, unrefunded order owned by the
 caller; anything else answers 404. The download count is incremented
 atomically, so parallel requests cannot exceed the product's download
-limit; expired and exhausted links answer 400.
+limit; expired and exhausted links answer 400. The streamed file is
+confined to the storage upload directory: a product `file_url` that
+traverses outside it (parent path, absolute path, or symlink) is refused
+with 400.
 
 **Webhook Events:**
 - `order.created` - New order placed

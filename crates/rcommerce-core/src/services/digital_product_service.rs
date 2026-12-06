@@ -147,17 +147,16 @@ impl DigitalProductService {
             .file_url
             .ok_or_else(|| Error::not_found("Product file not found"))?;
 
-        let expires_at = Utc::now() + Duration::hours(1); // URL valid for 1 hour
-        let download_url = self
-            .file_service
-            .generate_download_url(&file_url, Duration::hours(1))?;
-
+        // The download URL is the token route itself — the token is the
+        // credential. No separate "signed" URL is generated: the old local
+        // signed-URL scheme was never verified on read and pointed at a
+        // token the download table does not know.
         Ok(DownloadResponse {
-            download_url,
+            download_url: format!("/api/v1/downloads/{}", download.download_token),
             storage_path: file_url,
             file_name: product.title.clone(),
             file_size: product.file_size.unwrap_or(0),
-            expires_at,
+            expires_at: download.expires_at,
             download_count: download.download_count,
             download_limit: download.download_limit,
         })
