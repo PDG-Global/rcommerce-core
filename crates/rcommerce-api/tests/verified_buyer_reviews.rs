@@ -30,10 +30,11 @@ use rcommerce_api::server::api_routes;
 use rcommerce_api::state::{AppState, AppStateParams};
 
 use rcommerce_core::inventory::{InventoryConfig, InventoryService};
-use rcommerce_core::models::{CreateCustomerRequest, Currency, Customer, InventoryPolicy, ProductType};
+use rcommerce_core::models::{
+    CreateCustomerRequest, Currency, Customer, InventoryPolicy, ProductType,
+};
 use rcommerce_core::order::lifecycle::OrderEventDispatcher;
 use rcommerce_core::payment::agnostic::PaymentService;
-use rcommerce_core::StripeGateway;
 use rcommerce_core::repository::cart_repository::PgCartRepository;
 use rcommerce_core::repository::coupon_repository::PgCouponRepository;
 use rcommerce_core::repository::{
@@ -45,6 +46,7 @@ use rcommerce_core::services::{
 };
 use rcommerce_core::services::{CheckoutConfig, CheckoutService};
 use rcommerce_core::Config;
+use rcommerce_core::StripeGateway;
 
 #[derive(Debug, Clone)]
 pub struct TestConfig {
@@ -574,7 +576,13 @@ async fn paid_delivered_buyer_succeeds_once_and_is_held() -> anyhow::Result<()> 
     let fx = eligible_fixture(&app).await?;
 
     let (status, body) = app
-        .post_review(fx.product_id, fx.order_id, Some(&fx.customer_token), 4, "solid deck")
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            4,
+            "solid deck",
+        )
         .await?;
     assert_eq!(status, 200, "eligible review must succeed: {body}");
     assert_eq!(
@@ -594,13 +602,28 @@ async fn second_review_on_same_order_refused() -> anyhow::Result<()> {
     let app = TestApp::new().await?;
     let fx = eligible_fixture(&app).await?;
     let (status, _) = app
-        .post_review(fx.product_id, fx.order_id, Some(&fx.customer_token), 4, "first")
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            4,
+            "first",
+        )
         .await?;
     assert_eq!(status, 200);
     let (status, body) = app
-        .post_review(fx.product_id, fx.order_id, Some(&fx.customer_token), 5, "second")
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            5,
+            "second",
+        )
         .await?;
-    assert_eq!(status, 400, "second review on the same order must get 400: {body}");
+    assert_eq!(
+        status, 400,
+        "second review on the same order must get 400: {body}"
+    );
     Ok(())
 }
 
@@ -628,7 +651,9 @@ async fn markup_in_author_name_is_plain_text() -> anyhow::Result<()> {
 
     // Approve and confirm the public listing returns the same plain text
     let review_id = Uuid::parse_str(body["review"]["id"].as_str().unwrap())?;
-    let (status, _) = app.admin_moderate(product_id, review_id, "approve", &admin).await?;
+    let (status, _) = app
+        .admin_moderate(product_id, review_id, "approve", &admin)
+        .await?;
     assert_eq!(status, 200);
     let listing = app.get_reviews(product_id).await?;
     assert_eq!(listing["reviews"][0]["author_name"].as_str(), Some(evil));
@@ -642,7 +667,13 @@ async fn admin_approve_makes_visible_reject_keeps_hidden() -> anyhow::Result<()>
     let admin = app.admin_token().await?;
 
     let (status, body) = app
-        .post_review(fx.product_id, fx.order_id, Some(&fx.customer_token), 5, "moderate me")
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            5,
+            "moderate me",
+        )
         .await?;
     assert_eq!(status, 200);
     let review_id = Uuid::parse_str(body["review"]["id"].as_str().unwrap())?;
@@ -673,7 +704,10 @@ async fn admin_approve_makes_visible_reject_keeps_hidden() -> anyhow::Result<()>
     let (status, _) = app
         .admin_moderate(fx.product_id, review_id, "approve", &fx.customer_token)
         .await?;
-    assert!(status == 401 || status == 403, "non-admin must be refused, got {status}");
+    assert!(
+        status == 401 || status == 403,
+        "non-admin must be refused, got {status}"
+    );
     Ok(())
 }
 
@@ -690,7 +724,13 @@ async fn sixth_submission_in_an_hour_is_rate_limited() -> anyhow::Result<()> {
             .create_order(&customer, product_id, "paid", "delivered")
             .await?;
         let (status, body) = app
-            .post_review(product_id, order_id, Some(&token), 5, &format!("review {i}"))
+            .post_review(
+                product_id,
+                order_id,
+                Some(&token),
+                5,
+                &format!("review {i}"),
+            )
             .await?;
         assert_eq!(status, 200, "submission {} must succeed: {body}", i + 1);
     }

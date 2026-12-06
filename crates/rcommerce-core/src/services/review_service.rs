@@ -105,9 +105,7 @@ impl ReviewService {
             .await?
             .is_some()
         {
-            return Err(Error::validation(
-                "Review already submitted for this order",
-            ));
+            return Err(Error::validation("Review already submitted for this order"));
         }
 
         let rating = request.rating.clamp(1, 5);
@@ -132,11 +130,7 @@ impl ReviewService {
     }
 
     /// Set a review's moderation status to 'approved' (admin)
-    pub async fn approve_review(
-        &self,
-        product_id: Uuid,
-        review_id: Uuid,
-    ) -> Result<ProductReview> {
+    pub async fn approve_review(&self, product_id: Uuid, review_id: Uuid) -> Result<ProductReview> {
         self.set_status(product_id, review_id, "approved").await
     }
 
