@@ -245,12 +245,12 @@ pub async fn create_download(
 pub fn router() -> Router<AppState> {
     Router::new()
         // Public download endpoint (with token)
-        .route("/downloads/:token", get(download_file))
-        .route("/downloads/:token/info", get(get_download_info))
+        .route("/downloads/{token}", get(download_file))
+        .route("/downloads/{token}/info", get(get_download_info))
         // Protected endpoints (would need auth middleware)
-        .route("/orders/:order_id/downloads", get(list_order_downloads))
+        .route("/orders/{order_id}/downloads", get(list_order_downloads))
         .route(
-            "/orders/:order_id/items/:item_id/downloads",
+            "/orders/{order_id}/items/{item_id}/downloads",
             post(create_download),
         )
 }

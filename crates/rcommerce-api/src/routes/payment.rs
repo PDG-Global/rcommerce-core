@@ -1307,9 +1307,9 @@ pub fn router() -> Router<AppState> {
 pub fn payment_routes() -> Router<AppState> {
     Router::new()
         // Get payment status
-        .route("/payments/:payment_id", get(get_payment_status))
+        .route("/payments/{payment_id}", get(get_payment_status))
         // Refund a payment (admin only)
-        .route("/payments/:payment_id/refund", post(refund_payment))
+        .route("/payments/{payment_id}/refund", post(refund_payment))
 }
 
 #[cfg(test)]

@@ -33,6 +33,16 @@
   the row when a quantity update fails, instead of failing silently.
   Error messages render without the API's category prefix ("Validation
   error:", "HTTP 429 … error:") — customers see the message itself.
+- HTTP stack moved to axum 0.8 (route paths use the `{id}` syntax),
+  axum-server 0.9, tower 0.5, tower-http 0.7, reqwest 0.13 and
+  tokio-tungstenite 0.30. Outbound TLS now verifies certificates against
+  the system store (rustls-platform-verifier) instead of bundled roots —
+  runtime images need `ca-certificates` (docs/deployment already installs
+  it). The HTTP→HTTPS redirect reads only the request's `Host` header (or
+  URI authority), never `X-Forwarded-Host`, so a client cannot choose
+  where it is redirected. Guest cart creation keeps accepting no body,
+  an empty body, `null` or unreadable JSON (store currency), which
+  axum 0.8's `Option<Json<_>>` alone would reject.
 
 ## 0.2.3 — 2026-12-06
 

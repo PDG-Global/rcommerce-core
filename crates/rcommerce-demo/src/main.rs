@@ -205,7 +205,7 @@ fn load_config(path: &PathBuf) -> anyhow::Result<Config> {
 /// Create the Axum router
 fn create_router(state: AppState) -> Router {
     // API proxy routes - these go to the backend
-    let api_routes = Router::new().route("/api/*path", any(api_proxy_handler));
+    let api_routes = Router::new().route("/api/{*path}", any(api_proxy_handler));
 
     // Static file routes - serve frontend files
     let static_routes = Router::new()

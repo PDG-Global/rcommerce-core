@@ -428,25 +428,25 @@ pub fn router() -> Router<AppState> {
     Router::new()
         // Bundle management
         .route(
-            "/admin/products/:id/bundle-components",
+            "/admin/products/{id}/bundle-components",
             get(list_bundle_components),
         )
         .route(
-            "/admin/products/:id/bundle-components",
+            "/admin/products/{id}/bundle-components",
             post(add_bundle_component),
         )
         .route(
-            "/admin/products/:id/bundle-components/:component_id",
+            "/admin/products/{id}/bundle-components/{component_id}",
             put(update_bundle_component),
         )
         .route(
-            "/admin/products/:id/bundle-components/:component_id",
+            "/admin/products/{id}/bundle-components/{component_id}",
             delete(remove_bundle_component),
         )
         // License key management
-        .route("/admin/products/:id/license-keys", get(list_license_keys))
+        .route("/admin/products/{id}/license-keys", get(list_license_keys))
         .route(
-            "/admin/products/:id/license-keys",
+            "/admin/products/{id}/license-keys",
             post(generate_license_keys),
         )
 }
