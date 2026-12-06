@@ -126,7 +126,24 @@ pub async fn create_tracking(
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&chrono::Utc));
 
-    match sqlx::query_as::<_, ShipmentTracking>(
+    // One transaction: the tracking row, the shipped transition, and ending
+    // the committed reservations' claim on stock. A refund after this cannot
+    // restock goods that already shipped — mirroring persist_manual_fulfillment.
+    // The Woo/ERP tracking path used to mark orders shipped WITHOUT ending the
+    // claim; that left reserved stock high for goods that already shipped.
+    let mut tx = match state.db.pool().begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            tracing::error!("[WC] Tracking begin failed: {}", e);
+            return super::super::woocommerce_error(
+                500,
+                "internal_server_error",
+                "Failed to create tracking.",
+            );
+        }
+    };
+
+    let record = match sqlx::query_as::<_, ShipmentTracking>(
         r#"INSERT INTO shipment_tracking (id, order_id, tracking_number, tracking_provider, tracking_link, date_shipped)
            VALUES ($1, $2, $3, $4, $5, $6) RETURNING *"#,
     )
@@ -136,46 +153,109 @@ pub async fn create_tracking(
     .bind(&body.tracking_provider)
     .bind(&body.tracking_link)
     .bind(date_shipped)
-    .fetch_one(state.db.pool())
+    .fetch_one(&mut *tx)
     .await
     {
-        Ok(record) => {
-            tracing::info!("[WC] Tracking created for order {}: {}", order_id, body.tracking_number);
-
-            // The order was resolved before the INSERT (payment gate);
-            // mark it shipped and notify the customer.
-            let updated = sqlx::query(
-                "UPDATE orders SET fulfillment_status = 'shipped', updated_at = NOW() \
-                 WHERE id = $1 AND fulfillment_status IN ('pending', 'processing')",
-            )
-            .bind(order_uuid)
-            .execute(state.db.pool())
-            .await;
-            // Email only on the real transition into shipped: a repeat
-            // push (or a tracking added after the order already shipped
-            // through the status route) must not re-email the customer
-            let transitioned = matches!(updated.as_ref(), Ok(r) if r.rows_affected() > 0);
-            if let Err(e) = updated {
-                tracing::warn!("[WC] Failed to mark order {} shipped: {}", order_uuid, e);
-            }
-            if transitioned {
-                crate::routes::email_helpers::send_order_shipped_email(
-                    &state,
-                    order_uuid,
-                    &body.tracking_number,
-                    body.tracking_provider.as_deref(),
-                    body.tracking_link.as_deref(),
-                )
-                .await;
-            }
-
-            Json(record.to_wc_json()).into_response()
-        }
+        Ok(record) => record,
         Err(e) => {
             tracing::error!("[WC] Failed to create tracking: {}", e);
-            super::super::woocommerce_error(500, "internal_server_error", "Failed to create tracking.")
+            return super::super::woocommerce_error(
+                500,
+                "internal_server_error",
+                "Failed to create tracking.",
+            );
+        }
+    };
+
+    tracing::info!(
+        "[WC] Tracking created for order {}: {}",
+        order_id,
+        body.tracking_number
+    );
+
+    // Mark shipped only from pending/processing: a repeat push (or a tracking
+    // added after the order already shipped through the status route) does not
+    // re-transition, so it neither re-emails nor re-fulfils.
+    let updated = sqlx::query(
+        "UPDATE orders SET fulfillment_status = 'shipped', updated_at = NOW() \
+         WHERE id = $1 AND fulfillment_status IN ('pending', 'processing')",
+    )
+    .bind(order_uuid)
+    .execute(&mut *tx)
+    .await;
+    let transitioned = match updated {
+        Ok(r) => r.rows_affected() > 0,
+        Err(e) => {
+            tracing::error!("[WC] Failed to mark order {} shipped: {}", order_uuid, e);
+            return super::super::woocommerce_error(
+                500,
+                "internal_server_error",
+                "Failed to create tracking.",
+            );
+        }
+    };
+
+    // On the real transition into shipped, end the committed reservations'
+    // claim in this same transaction. fulfill_reservation_on is guarded on
+    // committed + FOR UPDATE so it fires once. A partly-shipped order never
+    // reaches here: the UPDATE only matches pending/processing.
+    if transitioned {
+        let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+        )
+        .bind(order_uuid)
+        .fetch_all(&mut *tx)
+        .await;
+        let reservations = match reservations {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("[WC] Tracking read reservations: {}", e);
+                return super::super::woocommerce_error(
+                    500,
+                    "internal_server_error",
+                    "Failed to create tracking.",
+                );
+            }
+        };
+        for reservation in reservations {
+            if let Err(e) = state
+                .inventory_service
+                .fulfill_reservation_on(reservation.id, reservation.quantity, &mut tx)
+                .await
+            {
+                tracing::error!("[WC] Tracking fulfil reservation: {}", e);
+                return super::super::woocommerce_error(
+                    500,
+                    "internal_server_error",
+                    "Failed to create tracking.",
+                );
+            }
         }
     }
+
+    if let Err(e) = tx.commit().await {
+        tracing::error!("[WC] Tracking commit failed: {}", e);
+        return super::super::woocommerce_error(
+            500,
+            "internal_server_error",
+            "Failed to create tracking.",
+        );
+    }
+
+    // Email only on the real transition, AFTER commit: a rolled-back shipment
+    // must not email the customer.
+    if transitioned {
+        crate::routes::email_helpers::send_order_shipped_email(
+            &state,
+            order_uuid,
+            &body.tracking_number,
+            body.tracking_provider.as_deref(),
+            body.tracking_link.as_deref(),
+        )
+        .await;
+    }
+
+    Json(record.to_wc_json()).into_response()
 }
 
 /// GET /wp-json/wc/v3/orders/:order_id/shipment-trackings

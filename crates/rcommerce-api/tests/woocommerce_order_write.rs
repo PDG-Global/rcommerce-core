@@ -664,6 +664,93 @@ impl TestApp {
             .await?;
         Ok(status)
     }
+
+    /// Seed an inventory level + a COMMITTED reservation for an order's product,
+    /// the way checkout + successful payment leave them: available already
+    /// decremented at commit, reserved holding the claim. Returns
+    /// (reservation_id, location_id). The level starts with available 100 and
+    /// reserved = quantity.
+    pub async fn seed_committed_reservation(
+        &self,
+        order_id: Uuid,
+        product_id: Uuid,
+        quantity: i32,
+    ) -> anyhow::Result<(Uuid, Uuid)> {
+        let location_id = Uuid::new_v4();
+        let tag = &location_id.to_string()[..8];
+        sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, $2, $3)")
+            .bind(location_id)
+            .bind(format!("Loc {tag}"))
+            .bind(format!("L{tag}"))
+            .execute(&self.db_pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO inventory_levels (product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+             VALUES ($1, NULL, $2, 100, $3)",
+        )
+        .bind(product_id)
+        .bind(location_id)
+        .bind(quantity)
+        .execute(&self.db_pool)
+        .await?;
+        let reservation_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) \
+             VALUES ($1, $2, NULL, $3, $4, $5, 'committed', NOW() + INTERVAL '1 day')",
+        )
+        .bind(reservation_id)
+        .bind(product_id)
+        .bind(location_id)
+        .bind(order_id)
+        .bind(quantity)
+        .execute(&self.db_pool)
+        .await?;
+        Ok((reservation_id, location_id))
+    }
+
+    /// Reservation status straight from the DB
+    pub async fn reservation_status(&self, reservation_id: Uuid) -> anyhow::Result<String> {
+        let s: String =
+            sqlx::query_scalar("SELECT status::text FROM stock_reservations WHERE id = $1")
+                .bind(reservation_id)
+                .fetch_one(&self.db_pool)
+                .await?;
+        Ok(s)
+    }
+
+    /// reserved_quantity for a product's no-variant level at a location
+    pub async fn reserved_quantity(
+        &self,
+        product_id: Uuid,
+        location_id: Uuid,
+    ) -> anyhow::Result<i32> {
+        let q: i32 = sqlx::query_scalar(
+            "SELECT reserved_quantity FROM inventory_levels \
+             WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL",
+        )
+        .bind(product_id)
+        .bind(location_id)
+        .fetch_one(&self.db_pool)
+        .await?;
+        Ok(q)
+    }
+
+    /// available_quantity for a product's no-variant level at a location
+    pub async fn available_quantity(
+        &self,
+        product_id: Uuid,
+        location_id: Uuid,
+    ) -> anyhow::Result<i32> {
+        let q: i32 = sqlx::query_scalar(
+            "SELECT available_quantity FROM inventory_levels \
+             WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL",
+        )
+        .bind(product_id)
+        .bind(location_id)
+        .fetch_one(&self.db_pool)
+        .await?;
+        Ok(q)
+    }
 }
 
 /// A paid order being prepared (rcommerce 'confirmed' = Woo 'processing')
@@ -1143,5 +1230,203 @@ async fn tracking_push_for_an_unknown_order_404s_without_writing() -> anyhow::Re
         count.0, 0,
         "no tracking row is written for an unknown order"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Woo/ERP shipment ends the committed stock claim (reserved-stock drift fix).
+// Only the manual-fulfillment route used to do this; the Woo status + tracking
+// routes marked orders shipped without ending the claim, so reserved_quantity
+// stayed high for goods that already left. Each test seeds a committed
+// reservation the way checkout + payment leave one and asserts the claim ends.
+// Run with --test-threads=1 (the harness resets the schema per test).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn woo_completed_ends_committed_claim() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    // paid order being prepared (rcommerce confirmed = Woo processing)
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+    let (reservation_id, location_id) = app
+        .seed_committed_reservation(order_id, product_id, 12)
+        .await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 12);
+    let (status, body) = app
+        .wc_update_order_status(order_id, &erp, "completed")
+        .await?;
+    assert_eq!(status, 200, "processing -> completed must work: {body}");
+    assert_eq!(app.order_status(order_id).await?, "completed");
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("shipped")
+    );
+    // The claim ended: reservation fulfilled, reserved dropped by the units,
+    // available unchanged (it was already decremented at commit).
+    assert_eq!(app.reservation_status(reservation_id).await?, "fulfilled");
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.available_quantity(product_id, location_id).await?, 100);
+    Ok(())
+}
+
+#[tokio::test]
+async fn woo_tracking_ends_committed_claim() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+    let (reservation_id, location_id) = app
+        .seed_committed_reservation(order_id, product_id, 7)
+        .await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    let (status, body) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(
+        status == 200 || status == 201,
+        "ERP tracking push must work: {body}"
+    );
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("shipped")
+    );
+    assert_eq!(app.reservation_status(reservation_id).await?, "fulfilled");
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.available_quantity(product_id, location_id).await?, 100);
+    Ok(())
+}
+
+#[tokio::test]
+async fn woo_ship_idempotent_status_then_tracking() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+    let (reservation_id, location_id) = app
+        .seed_committed_reservation(order_id, product_id, 12)
+        .await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    // status -> completed fulfils the claim once
+    let (status, _) = app
+        .wc_update_order_status(order_id, &erp, "completed")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.reservation_status(reservation_id).await?, "fulfilled");
+
+    // a later tracking push must not decrement again: the order is already
+    // shipped (no re-transition) and no committed claim is left
+    let (status, _) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(status == 200 || status == 201);
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.available_quantity(product_id, location_id).await?, 100);
+
+    // a re-sent completed status is a no-op on stock too
+    let (status, _) = app
+        .wc_update_order_status(order_id, &erp, "completed")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.reservation_status(reservation_id).await?, "fulfilled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn woo_ship_idempotent_tracking_then_status() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+    let (reservation_id, location_id) = app
+        .seed_committed_reservation(order_id, product_id, 9)
+        .await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    // tracking ships + fulfils first
+    let (status, _) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(status == 200 || status == 201);
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.reservation_status(reservation_id).await?, "fulfilled");
+
+    // a later completed status must not decrement again (already shipped, no
+    // committed claim left)
+    let (status, _) = app
+        .wc_update_order_status(order_id, &erp, "completed")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(app.order_status(order_id).await?, "completed");
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    assert_eq!(app.available_quantity(product_id, location_id).await?, 100);
+
+    // a re-sent tracking push is a no-op on stock
+    let (status, _) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(status == 200 || status == 201);
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn woo_partly_shipped_order_left_alone() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    // a partly-shipped order: fulfillment_status 'partial', paid, confirmed
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "partial")
+        .await?;
+    let (reservation_id, location_id) = app
+        .seed_committed_reservation(order_id, product_id, 5)
+        .await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    // A tracking push on a partly-shipped order does not transition it (the
+    // UPDATE only matches pending/processing) and must not fulfil the claim.
+    let (status, _) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(status == 200 || status == 201);
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("partial"),
+        "tracking must not transition a partly-shipped order"
+    );
+    assert_eq!(app.reservation_status(reservation_id).await?, "committed");
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 5);
+
+    // A completed status on a partly-shipped order must NOT end the remaining
+    // committed claim — the unshipped units are still reserved.
+    let (status, _) = app
+        .wc_update_order_status(order_id, &erp, "completed")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        app.reservation_status(reservation_id).await?,
+        "committed",
+        "partly-shipped claim must stay committed"
+    );
+    assert_eq!(app.reserved_quantity(product_id, location_id).await?, 5);
     Ok(())
 }
