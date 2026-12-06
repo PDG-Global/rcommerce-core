@@ -17,7 +17,8 @@ impl Default for ResourceMonitor {
         let pid = sysinfo::get_current_pid()
             .map(|p| p.as_u32() as usize)
             .unwrap_or(0);
-        let mut system = System::new_all();
+        // sysinfo answers an error only where it does not support the platform
+        let mut system = System::new_all().expect("system information is unavailable here");
         system.refresh_all();
 
         Self { system, pid }

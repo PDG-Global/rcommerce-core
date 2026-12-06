@@ -56,11 +56,11 @@ anyhow = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
 
 # Colors for terminal output
-console = "0.15"
-colored = "2.0"
+console = "0.16"
+colored = "3"
 
 # Terminal interaction
-dialoguer = "0.11"
+dialoguer = "0.12"
 
 # Table output
 prettytable-rs = "0.10"
@@ -69,7 +69,7 @@ prettytable-rs = "0.10"
 walkdir = "2.4"
 
 # Process management
-sysinfo = "0.31"
+sysinfo = "0.40"
 
 # Networking
 reqwest = { workspace = true }
@@ -87,7 +87,7 @@ rust_decimal = { workspace = true }
 libc = "0.2"
 
 # Markdown rendering for help
-comrak = "0.26"
+comrak = "1"
 [dev-dependencies]
 # E2E tests mount the real API routers in-process
 axum = { workspace = true }
