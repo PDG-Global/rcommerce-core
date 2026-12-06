@@ -5,7 +5,9 @@
 -- keep NULL order_id; their approval semantics are unchanged.
 --
 -- Moderation: new storefront submissions are inserted with status 'pending'
--- (moderation default-on). The table default stays 'approved' so existing
+-- (moderation default-on), and the column default flips to 'pending' so a
+-- bare SQL insert can never auto-publish. The WooCommerce importer sets its
+-- status explicitly and is unaffected. Existing
 -- import paths do not silently change behaviour; the application inserts
 -- 'pending' explicitly.
 
@@ -17,3 +19,7 @@ ALTER TABLE product_reviews
 CREATE UNIQUE INDEX IF NOT EXISTS product_reviews_order_product_unique
     ON product_reviews (product_id, order_id)
     WHERE order_id IS NOT NULL;
+
+-- Moderation default-on at the schema level: a row inserted without an
+-- explicit status is held for moderation, never auto-published
+ALTER TABLE product_reviews ALTER COLUMN status SET DEFAULT 'pending';

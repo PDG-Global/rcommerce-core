@@ -129,6 +129,31 @@ pub async fn create_product_review(
     })))
 }
 
+/// GET /api/v1/products/:id/reviewable-orders - The caller's orders eligible
+/// to review this product (paid, shipped or delivered, containing the
+/// product, not already reviewed). The storefront uses this to offer the
+/// order picker on the review form.
+pub async fn list_reviewable_orders(
+    State(state): State<AppState>,
+    Extension(auth): Extension<JwtAuth>,
+    Path(product_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let product_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE id = $1)")
+            .bind(product_id)
+            .fetch_one(state.db.pool())
+            .await?;
+    if !product_exists {
+        return Err(Error::not_found("Product not found"));
+    }
+
+    let order_ids = review_service(&state)
+        .list_reviewable_orders(product_id, auth.customer_id)
+        .await?;
+
+    Ok(Json(serde_json::json!({ "order_ids": order_ids })))
+}
+
 /// POST /api/v1/admin/products/:id/reviews/:review_id/approve - Approve a review
 pub async fn approve_product_review(
     State(state): State<AppState>,
@@ -175,7 +200,12 @@ pub fn public_router() -> Router<AppState> {
 
 /// Router for review routes requiring JWT authentication
 pub fn protected_router() -> Router<AppState> {
-    Router::new().route("/products/{id}/reviews", post(create_product_review))
+    Router::new()
+        .route("/products/{id}/reviews", post(create_product_review))
+        .route(
+            "/products/{id}/reviewable-orders",
+            get(list_reviewable_orders),
+        )
 }
 
 /// Router for admin review routes (mounted under the admin middleware layer)

@@ -4,7 +4,7 @@ use validator::Validate;
 use crate::{
     middleware::rate_limit::RateLimitError,
     models::{CreateProductReviewRequest, ProductReview, ProductReviewSummary},
-    repository::PostgresProductReviewRepository,
+    repository::{postgres::review_repository::NewProductReview, PostgresProductReviewRepository},
     Error, Result,
 };
 
@@ -82,12 +82,18 @@ impl ReviewService {
             .find_review_order(request.order_id)
             .await?
             .ok_or_else(|| Error::not_found("Order not found"))?;
-        if order.customer_id != customer_id {
+        if order.customer_id != Some(customer_id) {
             return Err(Error::not_found("Order not found"));
         }
 
-        // Verified purchase: paid + delivered, and the order contains the product
-        if order.payment_status != "paid" || order.fulfillment_status != "delivered" {
+        // Verified purchase: paid, and shipped or delivered (live orders
+        // reach 'shipped' via the fulfilment route; 'delivered' is kept for
+        // carriers/webhooks that report it), and the order contains the product
+        let fulfilled = matches!(
+            order.fulfillment_status.as_deref(),
+            Some("shipped") | Some("delivered")
+        );
+        if order.payment_status != "paid" || !fulfilled {
             return Err(Error::forbidden("Order is not eligible for review"));
         }
         if !self
@@ -116,16 +122,28 @@ impl ReviewService {
             .filter(|t| !t.is_empty());
 
         self.repository
-            .create(
+            .create(NewProductReview {
                 product_id,
-                Some(customer_id),
-                Some(request.order_id),
+                customer_id: Some(customer_id),
+                order_id: Some(request.order_id),
                 author_name,
                 rating,
                 title,
-                request.content.trim(),
-                "pending",
-            )
+                content: request.content.trim(),
+                status: "pending",
+            })
+            .await
+    }
+
+    /// The caller's orders eligible to review this product (paid, shipped or
+    /// delivered, containing the product, not already reviewed)
+    pub async fn list_reviewable_orders(
+        &self,
+        product_id: Uuid,
+        customer_id: Uuid,
+    ) -> Result<Vec<Uuid>> {
+        self.repository
+            .find_reviewable_orders(customer_id, product_id)
             .await
     }
 

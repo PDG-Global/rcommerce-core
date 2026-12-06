@@ -11,10 +11,24 @@ use crate::{
 
 /// Order facts needed for verified-buyer eligibility checks
 #[derive(Debug, Clone)]
+/// Fields for a new review row (groups `create`'s parameters)
+pub struct NewProductReview<'a> {
+    pub product_id: Uuid,
+    pub customer_id: Option<Uuid>,
+    pub order_id: Option<Uuid>,
+    pub author_name: &'a str,
+    pub rating: i32,
+    pub title: Option<&'a str>,
+    pub content: &'a str,
+    pub status: &'a str,
+}
+
 pub struct ReviewOrderFacts {
-    pub customer_id: Uuid,
+    /// NULL for guest orders, which no account may review
+    pub customer_id: Option<Uuid>,
     pub payment_status: String,
-    pub fulfillment_status: String,
+    /// NULL until the order reaches a fulfilment state
+    pub fulfillment_status: Option<String>,
 }
 
 /// PostgreSQL product review repository
@@ -118,10 +132,43 @@ impl PostgresProductReviewRepository {
         .await?;
 
         Ok(row.map(|r| ReviewOrderFacts {
-            customer_id: r.get("customer_id"),
+            // try_get: guest orders carry NULL customer_id, and
+            // fulfillment_status is nullable — a plain `get` would panic
+            customer_id: Some(r.get("customer_id")),
             payment_status: r.get("payment_status"),
-            fulfillment_status: r.get("fulfillment_status"),
+            fulfillment_status: r.try_get("fulfillment_status").ok().flatten(),
         }))
+    }
+
+    /// Orders of `customer_id` eligible to review `product_id`: paid, shipped
+    /// or delivered, containing the product, with no review yet for that pair
+    pub async fn find_reviewable_orders(
+        &self,
+        customer_id: Uuid,
+        product_id: Uuid,
+    ) -> Result<Vec<Uuid>> {
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT o.id FROM orders o
+            WHERE o.customer_id = $1
+              AND o.payment_status = 'paid'
+              AND o.fulfillment_status IN ('shipped', 'delivered')
+              AND EXISTS (
+                  SELECT 1 FROM order_items oi
+                  WHERE oi.order_id = o.id AND oi.product_id = $2
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM product_reviews pr
+                  WHERE pr.order_id = o.id AND pr.product_id = $2
+              )
+            ORDER BY o.created_at DESC
+            "#,
+        )
+        .bind(customer_id)
+        .bind(product_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(ids)
     }
 
     /// Whether the order contains the product among its items
@@ -139,17 +186,7 @@ impl PostgresProductReviewRepository {
 
     /// Create a new review. `status` is explicit: storefront submissions pass
     /// 'pending' (moderation default-on); importers pass their own semantics.
-    pub async fn create(
-        &self,
-        product_id: Uuid,
-        customer_id: Option<Uuid>,
-        order_id: Option<Uuid>,
-        author_name: &str,
-        rating: i32,
-        title: Option<&str>,
-        content: &str,
-        status: &str,
-    ) -> Result<ProductReview> {
+    pub async fn create(&self, review: NewProductReview<'_>) -> Result<ProductReview> {
         let review = sqlx::query_as::<_, ProductReview>(
             r#"
             INSERT INTO product_reviews (
@@ -161,14 +198,14 @@ impl PostgresProductReviewRepository {
             "#,
         )
         .bind(Uuid::new_v4())
-        .bind(product_id)
-        .bind(customer_id)
-        .bind(order_id)
-        .bind(author_name)
-        .bind(rating)
-        .bind(title)
-        .bind(content)
-        .bind(status)
+        .bind(review.product_id)
+        .bind(review.customer_id)
+        .bind(review.order_id)
+        .bind(review.author_name)
+        .bind(review.rating)
+        .bind(review.title)
+        .bind(review.content)
+        .bind(review.status)
         .fetch_one(self.db.pool())
         .await
         .map_err(|e| {

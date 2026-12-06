@@ -367,20 +367,44 @@ impl TestApp {
         payment_status: &str,
         fulfillment_status: &str,
     ) -> anyhow::Result<Uuid> {
+        self.create_order_full(
+            Some(customer),
+            product_id,
+            "completed",
+            payment_status,
+            fulfillment_status,
+        )
+        .await
+    }
+
+    /// Create an order with full control over its statuses; `None` customer
+    /// makes a guest order (no account attached)
+    pub async fn create_order_full(
+        &self,
+        customer: Option<&Customer>,
+        product_id: Uuid,
+        order_status: &str,
+        payment_status: &str,
+        fulfillment_status: &str,
+    ) -> anyhow::Result<Uuid> {
         let order_id = Uuid::new_v4();
+        let email = customer
+            .map(|c| c.email.clone())
+            .unwrap_or_else(|| format!("guest_{}@example.com", Uuid::new_v4()));
         sqlx::query(
             r#"
             INSERT INTO orders (
                 id, order_number, customer_id, customer_email, currency, status,
                 payment_status, fulfillment_status, draft, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, 'USD', 'completed', $5::payment_status,
-                      $6::fulfillment_status, false, NOW(), NOW())
+            ) VALUES ($1, $2, $3, $4, 'USD', $5::order_status, $6::payment_status,
+                      $7::fulfillment_status, false, NOW(), NOW())
             "#,
         )
         .bind(order_id)
         .bind(format!("T-{}", Uuid::new_v4()))
-        .bind(customer.id)
-        .bind(&customer.email)
+        .bind(customer.map(|c| c.id))
+        .bind(&email)
+        .bind(order_status)
         .bind(payment_status)
         .bind(fulfillment_status)
         .execute(&self.db_pool)
@@ -432,6 +456,34 @@ impl TestApp {
         let status = response.status().as_u16();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
         Ok((status, body))
+    }
+
+    /// GET the caller's reviewable orders for a product
+    pub async fn get_reviewable_orders(
+        &self,
+        product_id: Uuid,
+        token: &str,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let response = self
+            .http_client
+            .get(format!(
+                "{}/api/v1/products/{}/reviewable-orders",
+                self.base_url(),
+                product_id
+            ))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let body: serde_json::Value = response.json().await?;
+        Ok(body["order_ids"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .filter_map(|v| Uuid::parse_str(v).ok())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// GET the public review listing for a product
@@ -850,14 +902,16 @@ async fn racing_duplicate_maps_to_400() -> anyhow::Result<()> {
     );
     let err = repo
         .create(
-            fx.product_id,
-            None,
-            Some(fx.order_id),
-            "Loser",
-            5,
-            None,
-            "lost the race",
-            "pending",
+            rcommerce_core::repository::postgres::review_repository::NewProductReview {
+                product_id: fx.product_id,
+                customer_id: None,
+                order_id: Some(fx.order_id),
+                author_name: "Loser",
+                rating: 5,
+                title: None,
+                content: "lost the race",
+                status: "pending",
+            },
         )
         .await
         .expect_err("second insert must fail");
@@ -865,6 +919,179 @@ async fn racing_duplicate_maps_to_400() -> anyhow::Result<()> {
         matches!(err, rcommerce_core::Error::Validation(_)),
         "unique violation must map to a validation error, got: {err:?}"
     );
+    Ok(())
+}
+
+/// End to end through the real fulfilment route: a confirmed, paid order is
+/// marked shipped by an admin, and the buyer can then review it. Nothing
+/// live writes 'delivered'; 'shipped' is the state real orders reach.
+#[tokio::test]
+async fn shipped_order_via_fulfilment_route_is_reviewable() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, password) = app.create_test_customer().await?;
+    let token = app.login(&customer.email, &password).await?;
+    let admin = app.admin_token().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+
+    // Admin ships the order through the real fulfilment route
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/orders/{}/fulfillments",
+            app.base_url(),
+            order_id
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "carrier": "dhl",
+            "tracking_number": "TRACK-123",
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status().as_u16(),
+        201,
+        "fulfilment route must ship the order: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT fulfillment_status::text FROM orders WHERE id = $1")
+            .bind(order_id)
+            .fetch_one(&app.db_pool)
+            .await?;
+    assert_eq!(status, "shipped");
+
+    // The buyer can now review
+    let (status, body) = app
+        .post_review(product_id, order_id, Some(&token), 5, "arrived safe")
+        .await?;
+    assert_eq!(status, 200, "shipped order must be reviewable: {body}");
+    Ok(())
+}
+
+/// A guest order has no account; whoever posts its id gets the same 404 as
+/// a foreign order, and the handler must not panic on the NULL customer_id.
+#[tokio::test]
+async fn guest_order_refused_404() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, password) = app.create_test_customer().await?;
+    let token = app.login(&customer.email, &password).await?;
+    let product_id = app.create_test_product("P").await?;
+    let guest_order = app
+        .create_order_full(None, product_id, "completed", "paid", "shipped")
+        .await?;
+
+    let (status, _) = app
+        .post_review(product_id, guest_order, Some(&token), 5, "not mine")
+        .await?;
+    assert_eq!(status, 404, "guest order must get the ownership 404");
+    Ok(())
+}
+
+/// Another customer's order is refused with the same 404 as an unknown one.
+#[tokio::test]
+async fn foreign_customer_order_refused() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (buyer, _) = app.create_test_customer().await?;
+    let (stranger, password) = app.create_test_customer().await?;
+    let stranger_token = app.login(&stranger.email, &password).await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order(&buyer, product_id, "paid", "delivered")
+        .await?;
+
+    let (status, _) = app
+        .post_review(product_id, order_id, Some(&stranger_token), 5, "not mine")
+        .await?;
+    assert_eq!(status, 404, "a foreign order must get the ownership 404");
+    Ok(())
+}
+
+/// A refunded order is no longer a verified purchase.
+#[tokio::test]
+async fn refunded_order_refused() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, password) = app.create_test_customer().await?;
+    let token = app.login(&customer.email, &password).await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order(&customer, product_id, "refunded", "delivered")
+        .await?;
+
+    let (status, _) = app
+        .post_review(product_id, order_id, Some(&token), 5, "refunded")
+        .await?;
+    assert_eq!(status, 403, "refunded order must get 403");
+    Ok(())
+}
+
+/// The reviewable-orders endpoint lists exactly the caller's eligible,
+/// not-yet-reviewed orders for the product.
+#[tokio::test]
+async fn reviewable_orders_endpoint_lists_eligible_only() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, password) = app.create_test_customer().await?;
+    let token = app.login(&customer.email, &password).await?;
+    let product_id = app.create_test_product("P").await?;
+
+    let eligible = app
+        .create_order(&customer, product_id, "paid", "shipped")
+        .await?;
+    let _unpaid = app
+        .create_order(&customer, product_id, "pending", "shipped")
+        .await?;
+    let _unshipped = app
+        .create_order(&customer, product_id, "paid", "pending")
+        .await?;
+    let other_product = app.create_test_product("Q").await?;
+    let _other_product_order = app
+        .create_order(&customer, other_product, "paid", "shipped")
+        .await?;
+
+    let ids = app.get_reviewable_orders(product_id, &token).await?;
+    assert_eq!(ids, vec![eligible], "only the eligible order is listed");
+
+    // After reviewing, the order drops off the list
+    let (status, _) = app
+        .post_review(product_id, eligible, Some(&token), 5, "done")
+        .await?;
+    assert_eq!(status, 200);
+    let ids = app.get_reviewable_orders(product_id, &token).await?;
+    assert!(ids.is_empty(), "a reviewed order is no longer listed");
+    Ok(())
+}
+
+/// The schema default for status is 'pending': a row inserted without an
+/// explicit status (a bare SQL insert, an importer path that forgot) is held
+/// for moderation, never auto-published.
+#[tokio::test]
+async fn status_column_defaults_to_pending() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let product_id = app.create_test_product("P").await?;
+    let review_id = Uuid::new_v4();
+    sqlx::query(
+        r#"
+        INSERT INTO product_reviews (
+            id, product_id, author_name, rating, content, created_at, updated_at
+        ) VALUES ($1, $2, 'Bare insert', 4, 'no explicit status', NOW(), NOW())
+        "#,
+    )
+    .bind(review_id)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM product_reviews WHERE id = $1")
+        .bind(review_id)
+        .fetch_one(&app.db_pool)
+        .await?;
+    assert_eq!(status, "pending", "schema default must hold reviews");
+
+    // And it is not publicly visible
+    let listing = app.get_reviews(product_id).await?;
+    assert_eq!(listing["total_reviews"].as_i64(), Some(0));
     Ok(())
 }
 
