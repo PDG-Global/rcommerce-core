@@ -551,9 +551,10 @@ impl OrderService {
             query_builder = query_builder.bind(customer_id);
         }
         if let Some(status) = filter.status {
-            // Use the database enum label; the lifecycle enum's Debug spelling
-            // ("canceled") does not match the Postgres value ("cancelled").
-            query_builder = query_builder.bind(status_db_label(status));
+            // Typed bind: sqlx::Type maps the lifecycle enum to the database
+            // labels (its Debug spelling "canceled" is NOT the Postgres
+            // value "cancelled").
+            query_builder = query_builder.bind(status);
         }
 
         let orders = query_builder.fetch_all(self.db.pool()).await?;
@@ -585,7 +586,7 @@ impl OrderService {
         let updated_order = sqlx::query_as::<_, Order>(
             "UPDATE orders SET status = $1::order_status, updated_at = NOW() WHERE id = $2 RETURNING *",
         )
-        .bind(status_db_label(new_status))
+        .bind(new_status)
         .bind(order_id)
         .fetch_one(self.db.pool())
         .await?;
@@ -629,7 +630,7 @@ impl OrderService {
         };
 
         sqlx::query("UPDATE orders SET payment_status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(format!("{:?}", new_payment_status).to_lowercase())
+            .bind(new_payment_status)
             .bind(order_id)
             .execute(self.db.pool())
             .await?;
@@ -1568,22 +1569,6 @@ struct RefundablePaymentRow {
 /// The lifecycle enum uses American spelling (`Canceled`) while the Postgres
 /// `order_status` enum uses British spelling (`cancelled`); always persist the
 /// database label.
-fn status_db_label(status: OrderStatus) -> &'static str {
-    use OrderStatus::*;
-
-    match status {
-        Pending => "pending",
-        Confirmed => "confirmed",
-        Processing => "processing",
-        OnHold => "on_hold",
-        Shipped => "shipped",
-        Delivered => "delivered",
-        Completed => "completed",
-        Canceled => "cancelled",
-        Refunded => "refunded",
-    }
-}
-
 #[async_trait::async_trait]
 impl crate::services::Service for OrderService {
     async fn health_check(&self) -> Result<()> {

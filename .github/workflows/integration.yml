@@ -142,6 +142,7 @@ jobs:
           --test cart_concurrency
           --test coupon_delete
           --test crypto_upgrade_compat
+          --test enum_binds
           --no-fail-fast
           -- --test-threads=1
 

@@ -232,7 +232,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         .bind(reservation.location_id)
         .bind(reservation.order_id)
         .bind(reservation.quantity)
-        .bind(format!("{:?}", reservation.status).to_lowercase())
+        .bind(reservation.status)
         .bind(reservation.expires_at)
         .fetch_one(&self.db)
         .await
@@ -272,7 +272,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         let reservation = sqlx::query_as::<_, StockReservation>(
             "UPDATE stock_reservations SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *"
         )
-        .bind(format!("{:?}", status).to_lowercase())
+        .bind(status)
         .bind(id)
         .fetch_one(&self.db)
         .await
@@ -321,7 +321,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         .bind(movement.variant_id)
         .bind(movement.location_id)
         .bind(movement.quantity)
-        .bind(format!("{:?}", movement.movement_type).to_lowercase())
+        .bind(movement.movement_type)
         .bind(movement.cost_per_unit)
         .bind(&movement.reference)
         .bind(movement.notes.as_ref())
