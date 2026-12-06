@@ -232,7 +232,9 @@ impl CouponRepository for PgCouponRepository {
     }
 
     async fn get_usage_count(&self, coupon_id: Uuid) -> Result<i32> {
-        let count: i32 = sqlx::query_scalar(
+        // SUM() returns bigint; decoding it straight into i32 fails with a
+        // type mismatch (this made DELETE /coupons/:id a 500)
+        let count: i64 = sqlx::query_scalar(
             r#"
             SELECT COALESCE(SUM(usage_count), 0) FROM coupons WHERE id = $1
             "#,
@@ -242,7 +244,7 @@ impl CouponRepository for PgCouponRepository {
         .await
         .map_err(Error::Database)?;
 
-        Ok(count)
+        Ok(i32::try_from(count).unwrap_or(i32::MAX))
     }
 
     async fn get_customer_usage_count(&self, coupon_id: Uuid, customer_id: Uuid) -> Result<i32> {
