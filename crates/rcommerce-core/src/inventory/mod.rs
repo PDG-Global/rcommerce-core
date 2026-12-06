@@ -9,7 +9,7 @@ use uuid::Uuid;
 // Re-export types from submodules
 pub use notification::LowStockAlert;
 pub use reservation::{ReservationStatus, StockReservation};
-pub use service::{InventoryService, StockAlertLevel};
+pub use service::{InventoryService, ReleaseOutcome, StockAlertLevel};
 pub use tracking::{InventoryLevel, StockMovement, StockStatus};
 
 /// Inventory configuration
