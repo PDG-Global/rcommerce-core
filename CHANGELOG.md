@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Admin bundle-component and license-key routes answer failures with their
+  real status (redo of tranKILL's #28): all six handlers answered 200 with
+  {"error": "..."} for every failure, including database errors with their
+  text. They now return Result<Json, Error>, so invalid input is 400, a
+  missing product or component 404, and server failures 5xx with a generic
+  message (details logged). Also enforced: component quantity >= 1 on create
+  and update (the declared validation was never called), license-key count
+  bounded to 1..=1000, and a failed product lookup is no longer reported as
+  "Product not found". The error_leak_guard exemption for admin/products.rs
+  is removed — the scan now covers every route.
+
 - Hide server error details in every hand-built error response (redo of
   tranKILL's #23): checkout (initiate, shipping, complete, confirm, cart
   access) and saved-card consents answered `{"error": e.to_string()}` for
@@ -17,7 +28,7 @@
   the gateway's own message — Airwallex includes the raw upstream body — as
   before; only server failures (5xx, e.g. network errors) are hidden. Whether
   customers should see gateway text on payment failures is a separate
-  separate maintainer decision; #23 does not close that question.
+  maintainer decision; #23 does not close that question.
 
 - CORS configuration fixes (redo of the CORS half of tranKILL's #34; the
   cost_price half already landed): a `[server.cors]` section that sets
