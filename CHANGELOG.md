@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Sign-ups racing for one e-mail no longer end in a server error: the
+  customer repository matches the e-mail unique constraint by name and
+  returns the same "Email already exists" client error (400) the service's
+  existence check gives. Other unique violations stay database errors.
+
 - Public product responses no longer expose exact stock counts: the list,
   detail, variant and pack-option JSON carry an `in_stock` flag derived
   from `inventory_levels` — the same source the cart gate uses — instead
