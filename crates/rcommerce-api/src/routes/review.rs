@@ -103,13 +103,21 @@ pub async fn create_product_review(
     .await?
     .ok_or_else(|| Error::not_found("Customer not found"))?;
 
-    let author_name = format!("{} {}", customer.first_name, customer.last_name)
+    // Public display name: "First L." — the surname is abbreviated to its
+    // initial. When the customer has no name at all, a neutral label is used
+    // instead of falling back to their email address.
+    let first = customer.first_name.trim();
+    let last_initial = customer
+        .last_name
         .trim()
-        .to_string();
-    let author_name = if author_name.is_empty() {
-        customer.email.clone()
-    } else {
-        author_name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().next().unwrap_or(c));
+    let author_name = match (first.is_empty(), last_initial) {
+        (true, None) => "Verified buyer".to_string(),
+        (true, Some(initial)) => format!("{}.", initial),
+        (false, None) => first.to_string(),
+        (false, Some(initial)) => format!("{} {}.", first, initial),
     };
 
     let review = service

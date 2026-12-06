@@ -711,6 +711,163 @@ async fn admin_approve_makes_visible_reject_keeps_hidden() -> anyhow::Result<()>
     Ok(())
 }
 
+/// The public listing must carry only the public shape: no customer_id,
+/// no order_id, no status.
+#[tokio::test]
+async fn public_listing_shape_has_no_ids() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let fx = eligible_fixture(&app).await?;
+    let admin = app.admin_token().await?;
+
+    let (status, body) = app
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            5,
+            "shape",
+        )
+        .await?;
+    assert_eq!(status, 200);
+    let review_id = Uuid::parse_str(body["review"]["id"].as_str().unwrap())?;
+    let (status, _) = app
+        .admin_moderate(fx.product_id, review_id, "approve", &admin)
+        .await?;
+    assert_eq!(status, 200);
+
+    let listing = app.get_reviews(fx.product_id).await?;
+    let review = &listing["reviews"][0];
+    let object = review.as_object().expect("review is an object");
+    let mut keys: Vec<&str> = object.keys().map(|k| k.as_str()).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "author_name",
+            "content",
+            "created_at",
+            "id",
+            "rating",
+            "title"
+        ],
+        "public review shape must be exactly the public fields"
+    );
+    Ok(())
+}
+
+/// A customer with no usable name is labelled neutrally, never by email.
+#[tokio::test]
+async fn nameless_customer_labelled_verified_buyer() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    // Whitespace-only names pass the account minimum but trim to nothing
+    let (customer, password) = app.create_named_customer(" ", " ").await?;
+    let token = app.login(&customer.email, &password).await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order(&customer, product_id, "paid", "delivered")
+        .await?;
+
+    let (status, body) = app
+        .post_review(product_id, order_id, Some(&token), 5, "anon")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["review"]["author_name"].as_str(),
+        Some("Verified buyer"),
+        "nameless customer must get the neutral label, not their email"
+    );
+    assert!(!body["review"]["author_name"]
+        .as_str()
+        .unwrap()
+        .contains('@'));
+    Ok(())
+}
+
+/// The surname is abbreviated to its initial in the public display name.
+#[tokio::test]
+async fn surname_abbreviated_to_initial() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, password) = app.create_named_customer("Ada", "Lovelace").await?;
+    let token = app.login(&customer.email, &password).await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order(&customer, product_id, "paid", "delivered")
+        .await?;
+
+    let (status, body) = app
+        .post_review(product_id, order_id, Some(&token), 5, "initials")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(body["review"]["author_name"].as_str(), Some("Ada L."));
+    Ok(())
+}
+
+/// Content over the 5,000-character maximum is refused with 400.
+#[tokio::test]
+async fn oversized_content_refused() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let fx = eligible_fixture(&app).await?;
+    let long = "x".repeat(5001);
+    let (status, _) = app
+        .post_review(
+            fx.product_id,
+            fx.order_id,
+            Some(&fx.customer_token),
+            5,
+            &long,
+        )
+        .await?;
+    assert_eq!(status, 400, "oversized content must be refused with 400");
+    Ok(())
+}
+
+/// A submission racing the pre-check lands on the unique index; the API must
+/// answer with the same 400 refusal, not a 500.
+#[tokio::test]
+async fn racing_duplicate_maps_to_400() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let fx = eligible_fixture(&app).await?;
+
+    // Simulate the race winner: a row already exists for (product, order)
+    sqlx::query(
+        r#"
+        INSERT INTO product_reviews (
+            id, product_id, customer_id, order_id, author_name, rating,
+            content, status, created_at, updated_at
+        ) VALUES ($1, $2, NULL, $3, 'Racer', 5, 'won the race', 'pending', NOW(), NOW())
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(fx.product_id)
+    .bind(fx.order_id)
+    .execute(&app.db_pool)
+    .await?;
+
+    // The pre-check would refuse a second POST for this pair, so drive the
+    // INSERT path directly: this is what the loser of the race hits.
+    let repo = rcommerce_core::repository::postgres::review_repository::PostgresProductReviewRepository::new(
+        app.app_state.db.clone(),
+    );
+    let err = repo
+        .create(
+            fx.product_id,
+            None,
+            Some(fx.order_id),
+            "Loser",
+            5,
+            None,
+            "lost the race",
+            "pending",
+        )
+        .await
+        .expect_err("second insert must fail");
+    assert!(
+        matches!(err, rcommerce_core::Error::Validation(_)),
+        "unique violation must map to a validation error, got: {err:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn sixth_submission_in_an_hour_is_rate_limited() -> anyhow::Result<()> {
     let app = TestApp::new().await?;

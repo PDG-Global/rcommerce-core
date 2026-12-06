@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::PostgresDb;
 use crate::{
     models::{ProductReview, ProductReviewSummary},
-    Result,
+    Error, Result,
 };
 
 /// Order facts needed for verified-buyer eligibility checks
@@ -170,7 +170,18 @@ impl PostgresProductReviewRepository {
         .bind(content)
         .bind(status)
         .fetch_one(self.db.pool())
-        .await?;
+        .await
+        .map_err(|e| {
+            // A submission that races the application-level check lands on the
+            // unique index on (product_id, order_id): answer it with the same
+            // refusal as the check, not a 500.
+            if let sqlx::Error::Database(db_err) = &e {
+                if db_err.code().as_deref() == Some("23505") {
+                    return Error::validation("Review already submitted for this order");
+                }
+            }
+            Error::Database(e)
+        })?;
 
         Ok(review)
     }

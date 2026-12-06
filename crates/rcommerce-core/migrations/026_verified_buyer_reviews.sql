@@ -1,4 +1,4 @@
--- Migration 025: Verified-buyer reviews
+-- Migration 026: Verified-buyer reviews
 --
 -- Ties each storefront-submitted review to the order that qualifies it and
 -- enforces one review per (product, order). Reviews imported from WooCommerce

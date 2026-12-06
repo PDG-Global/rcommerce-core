@@ -38,7 +38,7 @@ pub struct CreateProductReviewRequest {
     #[validate(length(max = 500))]
     pub title: Option<String>,
 
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1, max = 5000))]
     pub content: String,
 }
 
