@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Review, ReviewSummary, ReviewableOrder, ReviewableOrdersResponse } from '../lib/types';
-import { apiFetch, apiFetchAuthenticated } from '../lib/api';
+import { apiFetch, apiFetchAuthenticated, ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { formatDate } from '../lib/date';
 
@@ -44,6 +44,7 @@ export default function ProductReviews({ productId }: { productId: string }) {
   const { isAuthenticated: authed, loading: authLoading } = useAuth();
   const [summary, setSummary] = useState<ReviewSummary | null>(null);
   const [eligibleOrders, setEligibleOrders] = useState<ReviewableOrder[] | null>(null);
+  const [eligibleLoadFailed, setEligibleLoadFailed] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [rating, setRating] = useState(0);
@@ -71,9 +72,16 @@ export default function ProductReviews({ productId }: { productId: string }) {
       const data = await apiFetchAuthenticated<ReviewableOrdersResponse>(
         `/products/${productId}/reviewable-orders`,
       );
+      setEligibleLoadFailed(false);
       setEligibleOrders(data.orders);
-      if (data.orders.length === 1) setSelectedOrderId(data.orders[0].id);
+      if (data.orders.length >= 1) {
+        const newest = data.orders.reduce((a, b) => (a.created_at >= b.created_at ? a : b));
+        setSelectedOrderId(newest.id);
+      } else {
+        setSelectedOrderId('');
+      }
     } catch {
+      setEligibleLoadFailed(true);
       setEligibleOrders([]);
     }
   }
@@ -125,7 +133,16 @@ export default function ProductReviews({ productId }: { productId: string }) {
       setSelectedOrderId('');
       await refreshEligible();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit review');
+      if (err instanceof ApiError && err.status === 429) {
+        setError("You've sent several reviews just now. Please try again in an hour.");
+      } else if (
+        err instanceof ApiError &&
+        (err.status === 403 || /already/i.test(err.message))
+      ) {
+        setError("This order can't be reviewed any more. Refresh the page to see your orders.");
+      } else {
+        setError('Something went wrong. Please try again.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -171,31 +188,47 @@ export default function ProductReviews({ productId }: { productId: string }) {
                 href="/account/login"
                 class="mt-3 block text-center bg-[var(--color-primary)] text-[var(--color-on-primary)] rounded-[var(--radius)] px-4 py-2 text-sm font-semibold hover:opacity-90 transition-opacity"
               >
-                Log in to see your orders
+                Log in to write a review
               </a>
             </div>
           ) : eligibleOrders === null ? (
             <p class="text-sm text-[var(--color-secondary)]">Loading...</p>
+          ) : eligibleLoadFailed ? (
+            <p class="text-sm text-[var(--color-secondary)]">
+              Couldn't load your orders, try again.
+            </p>
           ) : (
             <div>
               {success && (
-                <p class="text-sm text-[var(--color-primary)] mb-4">{success}</p>
+                <div class="border-l-4 border-green-600 bg-white rounded-[var(--radius)] p-3 mb-4">
+                  <p class="text-sm">{success}</p>
+                  {eligibleOrders.length > 0 && (
+                    <p class="text-sm text-[var(--color-secondary)] mt-1">
+                      Have another order with this product? You can review that one too.
+                    </p>
+                  )}
+                </div>
               )}
-              {eligibleOrders.length === 0 ? (
-                <p class="text-sm text-[var(--color-secondary)]">
-                  You can review this product once an order with it has shipped.
-                </p>
-              ) : (
+              {eligibleOrders.length === 0 && !success ? (
+                <div>
+                  <p class="text-sm text-[var(--color-secondary)]">
+                    You can review this product once an order with it has shipped.
+                  </p>
+                  <p class="text-sm text-[var(--color-secondary)] mt-2">
+                    Already reviewed it? Each order can be reviewed once.
+                  </p>
+                </div>
+              ) : eligibleOrders.length > 0 ? (
                 <form onSubmit={handleSubmit} class="space-y-4">
-                  <h3 class="font-semibold text-base">Write a review</h3>
-
                   {eligibleOrders.length === 1 ? (
                     <p class="text-sm text-[var(--color-secondary)]">
-                      Your order {eligibleOrders[0].order_number} from {formatDate(eligibleOrders[0].created_at)}
+                      Reviewing order {eligibleOrders[0].order_number}, ordered {formatDate(eligibleOrders[0].created_at)}
                     </p>
                   ) : (
                     <div>
-                      <label class="block text-sm font-medium mb-1" htmlFor="review-order">Order</label>
+                      <label class="block text-sm font-medium mb-1" htmlFor="review-order">
+                        Which order? <span class="text-red-600">*</span>
+                      </label>
                       <select
                         id="review-order"
                         value={selectedOrderId}
@@ -203,10 +236,9 @@ export default function ProductReviews({ productId }: { productId: string }) {
                         class="w-full border border-[var(--color-border)] rounded-[var(--radius)] px-3 py-2 text-sm bg-[var(--color-surface)]"
                         required
                       >
-                        <option value="">Choose an order...</option>
                         {eligibleOrders.map((o) => (
                           <option key={o.id} value={o.id}>
-                            {o.order_number} — {formatDate(o.created_at)}
+                            {o.order_number} · ordered {formatDate(o.created_at)}
                           </option>
                         ))}
                       </select>
@@ -214,30 +246,36 @@ export default function ProductReviews({ productId }: { productId: string }) {
                   )}
 
                   <div>
-                    <label class="block text-sm font-medium mb-1">Rating</label>
+                    <label class="block text-sm font-medium mb-1">
+                      Your rating <span class="text-red-600">*</span>
+                    </label>
                     <Stars value={rating} onChange={setRating} />
                   </div>
 
                   <div>
-                    <label class="block text-sm font-medium mb-1" htmlFor="review-title">Title (optional)</label>
+                    <label class="block text-sm font-medium mb-1" htmlFor="review-title">Review title (optional)</label>
                     <input
                       id="review-title"
                       type="text"
                       value={title}
                       onInput={(e) => setTitle((e.target as HTMLInputElement).value)}
                       maxLength={200}
+                      placeholder="Sum it up"
                       class="w-full border border-[var(--color-border)] rounded-[var(--radius)] px-3 py-2 text-sm"
                     />
                   </div>
 
                   <div>
-                    <label class="block text-sm font-medium mb-1" htmlFor="review-content">Review</label>
+                    <label class="block text-sm font-medium mb-1" htmlFor="review-content">
+                      Your review <span class="text-red-600">*</span>
+                    </label>
                     <textarea
                       id="review-content"
                       value={content}
                       onInput={(e) => setContent((e.target as HTMLTextAreaElement).value)}
                       rows={4}
                       maxLength={5000}
+                      placeholder="What do you like about it?"
                       class="w-full border border-[var(--color-border)] rounded-[var(--radius)] px-3 py-2 text-sm resize-y"
                       required
                     />
@@ -256,7 +294,7 @@ export default function ProductReviews({ productId }: { productId: string }) {
                     Reviews are checked before they appear.
                   </p>
                 </form>
-              )}
+              ) : null}
             </div>
           )}
         </div>
