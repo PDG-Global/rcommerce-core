@@ -54,6 +54,9 @@ pub struct AppStateParams {
     /// Rate limiting / client-IP configuration used for the AppState-owned
     /// limiters. Defaults apply unless overridden via `with_rate_limiting`.
     pub rate_limiting: rcommerce_core::config::RateLimitConfig,
+    /// `payment.test_mode`: true only on test/dev configurations. Outgoing
+    /// webhook tests may use plain http only when this is true.
+    pub payment_test_mode: bool,
 }
 
 impl AppStateParams {
@@ -61,6 +64,13 @@ impl AppStateParams {
     /// tests get the defaults from `new`).
     pub fn with_rate_limiting(mut self, config: rcommerce_core::config::RateLimitConfig) -> Self {
         self.rate_limiting = config;
+        self
+    }
+
+    /// Set `payment.test_mode` (used by the real servers; tests get false,
+    /// the production default, from `new`).
+    pub fn with_payment_test_mode(mut self, test_mode: bool) -> Self {
+        self.payment_test_mode = test_mode;
         self
     }
 }
@@ -120,6 +130,7 @@ impl AppStateParams {
             default_currency,
             airwallex_config,
             rate_limiting: rcommerce_core::config::RateLimitConfig::default(),
+            payment_test_mode: false,
         }
     }
 }
@@ -175,6 +186,9 @@ pub struct AppState {
     pub accounting: rcommerce_core::config::AccountingConfig,
     /// Store base currency for new carts (ISO code, e.g. "USD", "AUD")
     pub default_currency: String,
+    /// `payment.test_mode`: outgoing webhook tests may use plain http only
+    /// when this is true (production configurations set false).
+    pub payment_test_mode: bool,
     /// Airwallex settlement reconciliation client (None when unconfigured)
     pub settlement_sync: Option<Arc<rcommerce_core::accounting::SettlementSync>>,
 }
@@ -339,6 +353,7 @@ impl AppState {
             branding,
             accounting: params.accounting,
             default_currency: params.default_currency,
+            payment_test_mode: params.payment_test_mode,
             settlement_sync,
         }
     }

@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- Mount the digital-download and webhook-management routes with their auth
+  (redo of tranKILL's #33): the handlers existed but were never mounted.
+  Downloads: `GET /downloads/{token}` and `GET /downloads/{token}/info` stay
+  public (the 256-bit random token is the credential);
+  `GET /orders/{id}/downloads` requires the order's customer (or an admin)
+  and a paid, unrefunded order — every other case answers 404, so a guessed
+  id reveals nothing about whether it exists or who owns it;
+  `POST /admin/orders/{id}/items/{item_id}/downloads` is admin-only and now
+  records the order's customer on the download (it was left NULL).
+  Webhook management moves under `/admin/webhooks` behind admin auth
+  (`/webhooks/{gateway}` still receives payment-provider webhooks).
+  Two security fixes land with the mounting:
+  - Download-limit race: the count was read, checked in Rust and written
+    back, so parallel requests all passed the limit. One atomic UPDATE now
+    increments only while under the limit, unexpired, and on a paid,
+    unrefunded order — before any bytes or a signed URL are served. Pinned
+    with 8 parallel requests at limit 3: exactly 3 served, 5 refused.
+  - Test-webhook SSRF: the test delivery fetched any stored URL (plain http
+    included), followed redirects, and echoed the response body to the
+    caller. It now requires https (http only when `payment.test_mode` is on),
+    resolves the host itself and refuses loopback, private, link-local
+    (including the cloud metadata address), CGNAT, ULA, multicast,
+    unspecified, reserved 240/4, 192.0.0/24, 198.18/15, the documentation
+    ranges, and IPv4-mapped addresses; transition mechanisms (NAT64, 6to4,
+    Teredo) are judged by their embedded IPv4. IP literals — IPv6 included —
+    are checked directly. The same gate runs at webhook create and update,
+    so an internal target can never be stored for a future dispatcher.
+    Delivery connects only to an address it checked (a second DNS answer
+    cannot swap the target), follows no redirects, uses short timeouts,
+    reads at most 64 KiB of the response, and never stores or echoes the
+    body — the answer is the status code and latency only.
+  Also fixed while wiring the routes: local-storage downloads fed the signed
+  URL into the filesystem reader, so every file download answered 500; the
+  route now streams the stored file, confined to the upload directory
+  (admin-supplied `file_url` text can no longer traverse out with `..`, an
+  absolute path, or a symlink — refused with 400). The download response no
+  longer carries an unverified "signed" URL: its `download_url` is the token
+  route itself and `expires_at` is the link's own expiry (or null). The
+  `Content-Disposition` filename is sanitized to safe ASCII and the full
+  title is carried percent-encoded as `filename*=UTF-8''…` — a quote can no
+  longer break out of the quoted filename and CR/LF in a title can no
+  longer panic the handler. All
+  handlers in both files answer via `Error` (their real status, generic 5xx
+  messages, details logged), and webhook update failures are no longer
+  swallowed.
+
 - Admin bundle-component and license-key routes answer failures with their
   real status (redo of tranKILL's #28): all six handlers answered 200 with
   {"error": "..."} for every failure, including database errors with their
@@ -12,6 +58,11 @@
   bounded to 1..=1000, and a failed product lookup is no longer reported as
   "Product not found". The error_leak_guard exemption for admin/products.rs
   is removed — the scan now covers every route.
+  Note: the error BODY SHAPE on these admin routes changed from the flat
+  {"error": "text"} to the structured Error::into_response body
+  {"error": {"message", "code", "category"}}. These routes were not mounted
+  before, so no live client parses the old shape; any admin tooling written
+  against the flat form must read the structured one.
 
 - Hide server error details in every hand-built error response (redo of
   tranKILL's #23): checkout (initiate, shipping, complete, confirm, cart

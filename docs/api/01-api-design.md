@@ -564,16 +564,50 @@ and production uses `test_mode = false`.
 ### Webhook Management ✅ Fully Implemented
 
 Manage outgoing webhooks for event notifications to external systems.
+Admin only; `/v1/webhooks/:gateway` stays the endpoint that receives payment
+provider webhooks.
 
 ```
-GET    /v1/webhooks                 # List all webhooks
-POST   /v1/webhooks                 # Create new webhook
-GET    /v1/webhooks/:id             # Get webhook details
-PUT    /v1/webhooks/:id             # Update webhook
-DELETE /v1/webhooks/:id             # Delete webhook
-POST   /v1/webhooks/:id/test        # Test webhook delivery
-GET    /v1/webhooks/:id/deliveries  # Get delivery history
+GET    /v1/admin/webhooks                 # List all webhooks
+POST   /v1/admin/webhooks                 # Create new webhook
+GET    /v1/admin/webhooks/:id             # Get webhook details
+PUT    /v1/admin/webhooks/:id             # Update webhook
+DELETE /v1/admin/webhooks/:id             # Delete webhook
+POST   /v1/admin/webhooks/:id/test        # Test webhook delivery
+GET    /v1/admin/webhooks/:id/deliveries  # Get delivery history
 ```
+
+Webhook URLs pass the same SSRF gate at create and update time, so an
+internal target can never be stored for a future dispatcher. Test
+deliveries are SSRF-hardened: https only (http only when
+`payment.test_mode` is on), internal addresses (loopback, private,
+link-local, CGNAT, ULA, multicast, unspecified, reserved 240/4,
+192.0.0/24, 198.18/15, documentation ranges, IPv4-mapped, and transition
+mechanisms — NAT64, 6to4, Teredo — judged by their embedded IPv4) are
+refused before connecting, the connection is pinned to the checked
+address, no redirects are followed, and the answer carries only the
+status code and latency — never the response body.
+
+### Digital Downloads
+
+```
+GET    /v1/downloads/:token                                # Download the file (the token is the credential)
+GET    /v1/downloads/:token/info                           # Count, limit and expiry of a download
+GET    /v1/orders/:id/downloads                            # An order's downloads (its customer, or an admin)
+POST   /v1/admin/orders/:id/items/:item_id/downloads       # New download link for an order item (admin)
+```
+
+The customer-facing list requires a paid, unrefunded order owned by the
+caller; anything else answers 404. The download count is incremented
+atomically, so parallel requests cannot exceed the product's download
+limit; expired and exhausted links answer 400. The count is consumed even
+if reading the file afterwards fails (for example an admin misconfigured
+the product's file path). The streamed file is confined to the storage
+upload directory: a product `file_url` that traverses outside it (parent
+path, absolute path, or symlink) is refused with 400. The
+`Content-Disposition` filename is sanitized (ASCII, no quotes or control
+characters) and the full product title is carried percent-encoded as
+`filename*=UTF-8''…`.
 
 **Webhook Events:**
 - `order.created` - New order placed
