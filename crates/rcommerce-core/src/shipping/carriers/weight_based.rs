@@ -251,8 +251,8 @@ fn zone(
     }
 }
 
-/// Built-in default zones (88wheels' WooCommerce rate card). Used when the
-/// configuration does not define `[shipping.weight_based] zones`.
+/// Built-in default zones, used when no `[[shipping.weight_based.zones]]`
+/// are configured. Configure your own zones for real rates.
 fn default_zones() -> Vec<ShippingZone> {
     vec![
         // United States: base $5 + $5/0.5kg
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_macau_not_shippable() {
-        // MO was dropped from the $2.5 zone and is not in the allowlist
+        // MO is not in any default zone
         assert_eq!(cost("1.0", "MO"), None);
     }
 

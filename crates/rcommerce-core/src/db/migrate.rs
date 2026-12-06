@@ -472,3 +472,17 @@ pub async fn ensure_test_migrations(pool: &PgPool) -> Result<()> {
     done.insert(key);
     Ok(())
 }
+
+/// Called by a DB-backed test that found no usable database.
+///
+/// Locally this prints the reason and returns, so the test skips and
+/// `cargo test` passes on machines without PostgreSQL. In CI (the `CI`
+/// environment variable is set, as GitHub Actions does) a missing database
+/// would silently turn the whole suite into a no-op, so this panics instead
+/// and the test fails loudly.
+pub fn skip_db_test(reason: impl std::fmt::Display) {
+    if std::env::var_os("CI").is_some() {
+        panic!("TEST_DATABASE_URL required in CI; refusing to skip DB test: {reason}");
+    }
+    eprintln!("Skipping DB test: {reason}");
+}

@@ -43,6 +43,19 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # The core lib tests for cache::rate_limit, cache::pubsub and
+      # jobs::queue talk to Redis at the default redis://127.0.0.1:6379/0.
+      # Opening the client never fails, so without a server they panic on
+      # the first command rather than skipping.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - uses: actions/checkout@v4
@@ -103,6 +116,21 @@ jobs:
           --test payment_authorization
           --no-fail-fast
           -- --ignored --test-threads=1
+
+      # Core lib tests plus the Postgres-backed core suites. None of these are
+      # #[ignore]d: without a database they skip locally, but with CI=true
+      # (set by GitHub Actions) a missing TEST_DATABASE_URL fails them (see
+      # rcommerce_core::skip_db_test). They run migrations, so they stay in
+      # phase 1, before the live server starts.
+      - name: Phase 1 — core lib and Postgres-backed core suites
+        run: >-
+          cargo test -p rcommerce-core
+          --lib
+          --test order_stock_drift
+          --test order_refunds
+          --test inventory_variants
+          --no-fail-fast
+          -- --test-threads=1
 
       - name: Start the API server (runs migrations)
         run: |

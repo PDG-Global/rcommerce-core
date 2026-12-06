@@ -94,12 +94,14 @@ async fn setup() -> Option<(PgPool, OrderService, Arc<Mutex<Vec<String>>>)> {
     {
         Ok(pool) => pool,
         Err(error) => {
-            eprintln!("Skipping order refund tests: cannot connect to {url}: {error}");
+            rcommerce_core::skip_db_test(format!(
+                "order refund tests: cannot connect to {url}: {error}"
+            ));
             return None;
         }
     };
     if let Err(error) = rcommerce_core::ensure_test_migrations(&pool).await {
-        eprintln!("Skipping order refund tests: migration failed: {error}");
+        rcommerce_core::skip_db_test(format!("order refund tests: migration failed: {error}"));
         return None;
     }
 
