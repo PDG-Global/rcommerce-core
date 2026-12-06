@@ -133,21 +133,26 @@ RCOMMERCE_ENV=development
 
 ### Compile and Run
 
+The development configuration above sets `payment.test_mode = true`, which
+registers the mock payment gateway. The mock gateway is compiled only with the
+`mock-gateway` cargo feature, so build and run the server with it; a default
+build refuses to start with `test_mode = true`.
+
 ```bash
 # Build debug version
-cargo build
+cargo build -p rcommerce-cli --features mock-gateway
 
 # Run with automatic restart on changes (using cargo-watch)
-cargo watch -x run
+cargo watch -x "run -p rcommerce-cli --features mock-gateway -- server"
 
 # Or manually run after changes
-cargo run
+cargo run -p rcommerce-cli --features mock-gateway -- server
 
 # Run with specific config
-cargo run -- --config config/development.toml
+cargo run -p rcommerce-cli --features mock-gateway -- --config config/development.toml server
 
 # Run with environment variables
-RUST_LOG=debug cargo run
+RUST_LOG=debug cargo run -p rcommerce-cli --features mock-gateway -- server
 ```
 
 ### Build Release Version

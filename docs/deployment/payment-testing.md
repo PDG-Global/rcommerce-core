@@ -187,7 +187,7 @@ webhook_secret = "${AIRWALLEX_WEBHOOK_SECRET}"
 ```
 
 The mock gateway is compiled only with the `mock-gateway` cargo feature
-(`cargo run -p rcommerce-cli --features rcommerce-api/mock-gateway`); the test
+(`cargo run -p rcommerce-cli --features mock-gateway`); the test
 suites enable it automatically. A release build with default features does not
 contain it and refuses to start with `test_mode = true` or
 `default_gateway = "mock"`. Mock is not registered when `test_mode = false`.
