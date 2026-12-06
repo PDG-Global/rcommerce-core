@@ -17,7 +17,7 @@ const { id } = Astro.params;
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
         Back to account
       </a>
-      <div id="order-detail" data-order-id={id} data-support-email={content.checkoutSupportEmail}>
+      <div id="order-detail" data-order-id={id} data-api-base={API_BASE} data-support-email={content.checkoutSupportEmail}>
         <div class="animate-pulse space-y-6">
           <div class="h-8 bg-rcommerce-200 rounded w-48"></div>
           <div class="h-64 bg-rcommerce-200 rounded"></div>
@@ -29,9 +29,13 @@ const { id } = Astro.params;
 
   <script>
     import html2pdf from 'html2pdf.js';
+    import { isBundleComponent } from '../../lib/bundles';
 
-    const container = document.getElementById('order-detail');
+    // Frontmatter imports aren't visible in this client script, so the API
+    // base comes in on the container like the order id.
+    const container = document.getElementById('order-detail') as HTMLElement;
     const orderId = container?.dataset.orderId;
+    const API_BASE = container?.dataset.apiBase ?? '';
     const supportEmail = container?.dataset.supportEmail || 'support@example.com';
     const token = localStorage.getItem('rcommerce_token');
 
@@ -89,8 +93,7 @@ const { id } = Astro.params;
       `;
     }
 
-    // Expose fetchInvoice globally for inline onclick
-    (globalThis as any).fetchInvoice = function(orderId: string, token: string) {
+    function fetchInvoice(orderId: string, token: string) {
       fetch(`${API_BASE}/orders/${orderId}/invoice`, {
         headers: { authorization: `Bearer ${token}` }
       })
@@ -117,10 +120,10 @@ const { id } = Astro.params;
       .catch((e: Error) => {
         alert('Failed to load invoice: ' + e.message);
       });
-    };
+    }
 
     // Render the invoice HTML into a hidden iframe and export a true A4 PDF
-    (globalThis as any).downloadInvoicePdf = async function(orderId: string, orderNumber: string, token: string, btn: HTMLButtonElement) {
+    async function downloadInvoicePdf(orderId: string, orderNumber: string, token: string, btn: HTMLButtonElement) {
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = 'Preparing PDF…';
@@ -132,6 +135,9 @@ const { id } = Astro.params;
         if (!res.ok) throw new Error('Failed to load invoice');
         const html = await res.text();
 
+        // Same-origin so html2pdf can read the DOM; no allow-scripts, so
+        // nothing in the invoice HTML runs next to the customer's token.
+        iframe.setAttribute('sandbox', 'allow-same-origin');
         iframe.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden;';
         document.body.appendChild(iframe);
         await new Promise<void>((resolve, reject) => {
@@ -162,7 +168,7 @@ const { id } = Astro.params;
         btn.disabled = false;
         btn.textContent = original;
       }
-    };
+    }
 
     if (!orderId || !token) {
       window.location.href = '/account/login?redirect=' + encodeURIComponent(window.location.pathname);
@@ -290,13 +296,13 @@ const { id } = Astro.params;
 
           // Wire invoice buttons without inline handlers; the token stays in
           // localStorage and is read here, never embedded in markup.
-          const liveToken = localStorage.getItem('rcommerce_token');
-          container.querySelector('[data-invoice-pdf]')?.addEventListener('click', (ev) => {
-            const btn = ev.currentTarget;
-            downloadInvoicePdf(btn.dataset.orderId, btn.dataset.orderNumber, liveToken, btn);
+          const liveToken = localStorage.getItem('rcommerce_token') ?? '';
+          container.querySelector<HTMLButtonElement>('[data-invoice-pdf]')?.addEventListener('click', (ev) => {
+            const btn = ev.currentTarget as HTMLButtonElement;
+            downloadInvoicePdf(btn.dataset.orderId ?? '', btn.dataset.orderNumber ?? '', liveToken, btn);
           });
-          container.querySelector('[data-invoice-view]')?.addEventListener('click', (ev) => {
-            fetchInvoice(ev.currentTarget.dataset.orderId, liveToken);
+          container.querySelector<HTMLButtonElement>('[data-invoice-view]')?.addEventListener('click', (ev) => {
+            fetchInvoice((ev.currentTarget as HTMLButtonElement).dataset.orderId ?? '', liveToken);
           });
         })
         .catch((e) => {
