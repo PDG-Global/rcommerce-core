@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    models::{Address, Cart, CartItem, Currency},
+    models::{cart_line_cap_message, Address, Cart, CartItem, Currency, MAX_CART_LINE_QUANTITY},
     order::service::OrderDetail,
     order::{CreateOrderItem, CreateOrderRequest, OrderService},
     payment::{CreatePaymentRequest, PaymentGateway, PaymentMethod},
@@ -1141,6 +1141,17 @@ impl CheckoutService {
 
         if items.is_empty() {
             return Err(Error::validation("Cart is empty"));
+        }
+
+        // Backstop for the per-line order cap: cart add/update/merge enforce
+        // it, but a line forced past it (legacy data, direct writes) must not
+        // reach checkout — otherwise the stock yes/no here becomes the probe
+        // oracle above the cap again. Bundle component lines count units of
+        // an exempt bundle and are not capped.
+        for item in items {
+            if !is_bundle_component(item) && item.quantity > MAX_CART_LINE_QUANTITY {
+                return Err(Error::validation(cart_line_cap_message(&item.title)));
+            }
         }
 
         if cart.expires_at.map(|exp| exp < Utc::now()).unwrap_or(false) {

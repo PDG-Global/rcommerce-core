@@ -104,6 +104,12 @@ pub struct CartItem {
 /// rate limit makes that expensive rather than impossible.
 pub const MAX_CART_LINE_QUANTITY: i32 = 50;
 
+/// The fixed cap refusal, shared by cart add/update, cart merge and the
+/// checkout backstop so every surface says exactly the same thing.
+pub fn cart_line_cap_message(title: &str) -> String {
+    format!("You can order up to {MAX_CART_LINE_QUANTITY} of '{title}' at a time")
+}
+
 /// Input for adding an item to cart
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 pub struct AddToCartInput {

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     models::{
         AddToCartInput, Address, ApplyCouponInput, Cart, CartIdentifier, CartItem, CartWithItems,
-        UpdateCartItemInput,
+        UpdateCartItemInput, MAX_CART_LINE_QUANTITY,
     },
     repository::{CartRepository, CouponRepository, Database},
     services::{BundleService, CouponService},
@@ -1011,33 +1011,14 @@ impl CartService {
 
         match (guest_cart, customer_cart) {
             (Some(guest), Some(customer)) => {
-                // Merge items from guest cart into customer cart
-                let guest_items = self.cart_repo.get_items(guest.id).await?;
-
-                for item in guest_items {
-                    // Add item to customer cart
-                    let new_item = CartItem {
-                        id: Uuid::new_v4(),
-                        cart_id: customer.id,
-                        product_id: item.product_id,
-                        variant_id: item.variant_id,
-                        quantity: item.quantity,
-                        unit_price: item.unit_price,
-                        original_price: item.original_price,
-                        subtotal: item.subtotal,
-                        discount_amount: item.discount_amount,
-                        total: item.total,
-                        sku: item.sku,
-                        title: item.title,
-                        variant_title: item.variant_title,
-                        image_url: item.image_url,
-                        requires_shipping: item.requires_shipping,
-                        is_gift_card: item.is_gift_card,
-                        custom_attributes: item.custom_attributes,
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
-                    self.cart_repo.add_item(&new_item).await?;
+                // Merge guest lines into the customer cart under the per-line
+                // cap: matching lines combine (clamped at the cap), bundle
+                // children regenerate from the merged parent, no duplicate
+                // lines. Repeated merges can never accumulate past the cap.
+                if let Some(mutation) = self.postgres_mutation() {
+                    mutation.merge_items(guest.id, customer.id).await?;
+                } else {
+                    self.merge_items_legacy(guest.id, customer.id).await?;
                 }
 
                 // Mark guest cart as converted
@@ -1077,6 +1058,158 @@ impl CartService {
                     .await
             }
         }
+    }
+
+    /// In-memory-repository version of the capped merge: same semantics as
+    /// PostgresCartMutation::merge_items (combine matching lines clamped at
+    /// the cap, regenerate bundle children from the merged parent, refuse
+    /// bundle conflicts), without row locks.
+    async fn merge_items_legacy(&self, from_cart_id: Uuid, to_cart_id: Uuid) -> Result<()> {
+        fn flag(item: &CartItem, key: &str) -> bool {
+            item.custom_attributes
+                .as_ref()
+                .and_then(|a| a.get(key))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        }
+        fn meta_id(item: &CartItem, key: &str) -> Option<Uuid> {
+            item.custom_attributes
+                .as_ref()
+                .and_then(|a| a.get(key))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        }
+
+        let guest_items = self.cart_repo.get_items(from_cart_id).await?;
+        let items = self.cart_repo.get_items(to_cart_id).await?;
+
+        for guest in &guest_items {
+            if guest.quantity <= 0 || flag(guest, "is_bundle_component") {
+                continue;
+            }
+            if flag(guest, "is_bundle_parent") {
+                let bundle_id = meta_id(guest, "bundle_product_id")
+                    .ok_or_else(|| Error::internal("Bundle parent metadata is missing"))?;
+                let parent = items
+                    .iter()
+                    .find(|i| i.product_id == guest.product_id && i.variant_id.is_none());
+                if let Some(p) = parent {
+                    if !flag(p, "is_bundle_parent")
+                        || meta_id(p, "bundle_product_id") != Some(bundle_id)
+                    {
+                        return Err(Error::validation(
+                            "The bundle conflicts with an existing cart item",
+                        ));
+                    }
+                    if p.quantity <= 0 {
+                        return Err(Error::internal("Bundle parent has an invalid quantity"));
+                    }
+                }
+                let merged = parent
+                    .map_or(0, |p| p.quantity)
+                    .checked_add(guest.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?
+                    .min(MAX_CART_LINE_QUANTITY);
+
+                let mut multipliers: Vec<(Uuid, i32, &CartItem)> = Vec::new();
+                for child in items.iter().filter(|c| {
+                    flag(c, "is_bundle_component")
+                        && meta_id(c, "bundle_parent_id") == Some(bundle_id)
+                }) {
+                    let pq = parent.map_or(guest.quantity, |p| p.quantity);
+                    if child.quantity % pq != 0 {
+                        return Err(Error::internal("Bundle component quantity is inconsistent"));
+                    }
+                    multipliers.push((child.product_id, child.quantity / pq, child));
+                }
+                let guest_only: Vec<&CartItem> = guest_items
+                    .iter()
+                    .filter(|c| {
+                        flag(c, "is_bundle_component")
+                            && meta_id(c, "bundle_parent_id") == Some(bundle_id)
+                            && !multipliers.iter().any(|(id, _, _)| *id == c.product_id)
+                    })
+                    .collect();
+                for child in guest_only {
+                    if child.quantity % guest.quantity != 0 {
+                        return Err(Error::internal("Bundle component quantity is inconsistent"));
+                    }
+                    multipliers.push((child.product_id, child.quantity / guest.quantity, child));
+                }
+
+                if let Some(p) = parent {
+                    let mut p = p.clone();
+                    p.quantity = merged;
+                    p.calculate_totals();
+                    self.cart_repo.update_item(&p).await?;
+                } else {
+                    let mut p = guest.clone();
+                    p.id = Uuid::new_v4();
+                    p.cart_id = to_cart_id;
+                    p.quantity = merged;
+                    p.calculate_totals();
+                    self.cart_repo.add_item(&p).await?;
+                }
+                for (product_id, multiplier, source) in multipliers {
+                    let requested = multiplier.checked_mul(merged).ok_or_else(|| {
+                        Error::validation("Bundle component quantity is too large")
+                    })?;
+                    let existing = items
+                        .iter()
+                        .find(|i| i.product_id == product_id && i.variant_id.is_none());
+                    if let Some(e) = existing {
+                        if !flag(e, "is_bundle_component")
+                            || meta_id(e, "bundle_parent_id") != Some(bundle_id)
+                        {
+                            return Err(Error::validation(
+                                "A bundle component conflicts with an existing cart item",
+                            ));
+                        }
+                        let mut e = e.clone();
+                        e.quantity = requested;
+                        e.calculate_totals();
+                        self.cart_repo.update_item(&e).await?;
+                    } else {
+                        let mut c = source.clone();
+                        c.id = Uuid::new_v4();
+                        c.cart_id = to_cart_id;
+                        c.quantity = requested;
+                        c.calculate_totals();
+                        self.cart_repo.add_item(&c).await?;
+                    }
+                }
+            } else {
+                let existing = items
+                    .iter()
+                    .find(|i| i.product_id == guest.product_id && i.variant_id == guest.variant_id);
+                if let Some(e) = existing {
+                    if flag(e, "is_bundle_parent") || flag(e, "is_bundle_component") {
+                        return Err(Error::validation(
+                            "This product already belongs to a bundle in the cart",
+                        ));
+                    }
+                }
+                let merged = existing
+                    .map_or(0, |e| e.quantity)
+                    .checked_add(guest.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?
+                    .min(MAX_CART_LINE_QUANTITY);
+                if let Some(e) = existing {
+                    let mut e = e.clone();
+                    e.quantity = merged;
+                    e.calculate_totals();
+                    self.cart_repo.update_item(&e).await?;
+                } else {
+                    let mut n = guest.clone();
+                    n.id = Uuid::new_v4();
+                    n.cart_id = to_cart_id;
+                    n.quantity = merged;
+                    n.calculate_totals();
+                    self.cart_repo.add_item(&n).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Clear cart (remove all items)

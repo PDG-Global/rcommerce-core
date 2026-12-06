@@ -8,6 +8,11 @@
 //!
 //! - Cap counts WHAT THE CUSTOMER ORDERS: packs count as packs, bundles as
 //!   bundles ordered — component units a bundle expands to are exempt.
+//! - Cart merge combines matching lines clamped at the cap (no duplicate
+//!   lines, repeated merges cannot accumulate past 50); bundle children
+//!   regenerate from the merged parent; bundle conflicts refuse atomically.
+//! - Checkout initiate refuses any line forced over the cap (backstop
+//!   before order creation / stock reservation).
 //! - Bundle stock refusals name what was ordered, never the short component.
 //! - The cap refusal is identical regardless of the on-hand level.
 //! - ensure_stock / reservation messages carry no on-hand number (pins that
@@ -24,7 +29,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use rcommerce_api::middleware::{client_ip_middleware, optional_auth_middleware};
+use rcommerce_api::middleware::{auth_middleware, client_ip_middleware, optional_auth_middleware};
 use rcommerce_api::state::{AppState, AppStateParams};
 use rcommerce_core::config::RateLimitConfig;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService, StockReservation};
@@ -159,18 +164,26 @@ async fn build_app_state(pool: PgPool) -> anyhow::Result<AppState> {
 }
 
 /// The public surface exactly as server.rs mounts it, including the
-/// client-IP resolution the cart rate limiter keys on.
+/// client-IP resolution the cart rate limiter keys on. Checkout rides the
+/// optional-auth group; cart merge / carts/me ride the auth-required group.
 fn public_app(state: AppState) -> Router {
     let routes = Router::new()
         .merge(rcommerce_api::routes::product_router())
         .merge(rcommerce_api::routes::auth_public_router())
         .merge(rcommerce_api::routes::cart_public_router())
+        .merge(rcommerce_api::routes::checkout_router())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             optional_auth_middleware,
         ));
+    let protected = Router::new()
+        .merge(rcommerce_api::routes::cart_protected_router())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
     Router::new()
-        .nest("/api/v1", routes)
+        .nest("/api/v1", routes.merge(protected))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             client_ip_middleware,
@@ -281,6 +294,10 @@ async fn seed_bundle_component(pool: &PgPool, bundle: Uuid, component: Uuid, qua
 }
 
 async fn guest_cart(base: &str) -> String {
+    guest_cart_with_token(base).await.0
+}
+
+async fn guest_cart_with_token(base: &str) -> (String, String) {
     let cart: Value = client()
         .post(format!("{base}/carts/guest"))
         .send()
@@ -289,7 +306,129 @@ async fn guest_cart(base: &str) -> String {
         .json()
         .await
         .unwrap();
-    cart["cart"]["id"].as_str().unwrap().to_string()
+    (
+        cart["cart"]["id"].as_str().unwrap().to_string(),
+        cart["cart"]["session_token"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn register_and_login(base: &str, pool: &PgPool) -> String {
+    let email = format!("cap-{}@example.com", Uuid::new_v4());
+    let password = "CapTestPass123!";
+    let resp = client()
+        .post(format!("{base}/auth/register"))
+        .json(&json!({
+            "email": email, "password": password,
+            "first_name": "Cap", "last_name": "Tester"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "register failed: {}",
+        resp.text().await.unwrap()
+    );
+    // Login requires a verified email; the test verifies it directly.
+    sqlx::query("UPDATE customers SET email_verified = true WHERE email = $1")
+        .bind(&email)
+        .execute(pool)
+        .await
+        .unwrap();
+    let resp = client()
+        .post(format!("{base}/auth/login"))
+        .json(&json!({"email": email, "password": password}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "login failed");
+    let body: Value = resp.json().await.unwrap();
+    body["access_token"].as_str().unwrap().to_string()
+}
+
+async fn customer_cart(base: &str, token: &str) -> String {
+    let resp = client()
+        .get(format!("{base}/carts/me"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert!(status.is_success(), "carts/me failed ({status}): {body}");
+    body["cart"]["id"].as_str().unwrap().to_string()
+}
+
+async fn add_as(
+    base: &str,
+    cart_id: &str,
+    product_id: Uuid,
+    quantity: i32,
+    token: &str,
+) -> reqwest::Response {
+    client()
+        .post(format!("{base}/carts/{cart_id}/items"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"product_id": product_id, "quantity": quantity}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn merge(base: &str, token: &str, session_token: &str) -> reqwest::Response {
+    client()
+        .post(format!("{base}/carts/merge"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&json!({"session_token": session_token}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn cart_items(base: &str, cart_id: &str, token: Option<&str>) -> Vec<Value> {
+    let mut req = client().get(format!("{base}/carts/{cart_id}"));
+    if let Some(token) = token {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let resp = req.send().await.unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert!(status.is_success(), "get cart failed ({status}): {body}");
+    body["items"].as_array().unwrap().clone()
+}
+
+fn test_address() -> Value {
+    json!({
+        "id": Uuid::nil(),
+        "customer_id": Uuid::nil(),
+        "first_name": "Cap",
+        "last_name": "Tester",
+        "address1": "123 Main St",
+        "address2": null,
+        "company": null,
+        "city": "New York",
+        "state": "NY",
+        "country": "US",
+        "zip": "10001",
+        "phone": "+12125550100",
+        "is_default_shipping": false,
+        "is_default_billing": false,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z"
+    })
+}
+
+async fn checkout_initiate(base: &str, cart_id: &str) -> reqwest::Response {
+    client()
+        .post(format!("{base}/checkout/initiate"))
+        .json(&json!({
+            "cart_id": cart_id,
+            "shipping_address": test_address(),
+            "currency": "USD"
+        }))
+        .send()
+        .await
+        .unwrap()
 }
 
 async fn add(base: &str, cart_id: &str, product_id: Uuid, quantity: i32) -> reqwest::Response {
@@ -787,5 +926,316 @@ async fn reservation_message_carries_no_count() {
     assert!(
         !msg.chars().any(|c| c.is_ascii_digit()),
         "the reservation message must carry no count: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn merge_clamps_at_cap_and_dedupes() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let state = build_app_state(pool.clone()).await.unwrap();
+    let (addr, _h) = serve(public_app(state)).await;
+    let base = format!("http://{addr}/api/v1");
+
+    let id = seed_product(&pool, "simple", "Cap Probe").await;
+    set_levels(&pool, id, None, 1000).await;
+    let other = seed_product(&pool, "simple", "Cap Other").await;
+    set_levels(&pool, other, None, 1000).await;
+
+    let token = register_and_login(&base, &pool).await;
+    let mine = customer_cart(&base, &token).await;
+    assert_eq!(
+        add_as(&base, &mine, id, 50, &token).await.status(),
+        reqwest::StatusCode::OK
+    );
+
+    // 50 + 50 via merge gives 50 on ONE line — not 100, not two lines.
+    let (guest, session) = guest_cart_with_token(&base).await;
+    assert_eq!(
+        add(&base, &guest, id, 50).await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        add(&base, &guest, other, 30).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let resp = merge(&base, &token, &session).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let items = cart_items(&base, &mine, Some(&token)).await;
+    let line = items
+        .iter()
+        .find(|i| i["product_id"] == json!(id.to_string()))
+        .expect("merged line present");
+    assert_eq!(line["quantity"], json!(50), "merge clamps at the cap");
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i["product_id"] == json!(id.to_string()))
+            .count(),
+        1,
+        "no duplicate lines"
+    );
+    let other_line = items
+        .iter()
+        .find(|i| i["product_id"] == json!(other.to_string()))
+        .expect("guest-only line copied");
+    assert_eq!(other_line["quantity"], json!(30));
+
+    // Repeated merges (fresh guest cart each time) can never accumulate
+    // past the cap: the merge oracle above 50 is closed.
+    for _ in 0..2 {
+        let (guest, session) = guest_cart_with_token(&base).await;
+        assert_eq!(
+            add(&base, &guest, id, 50).await.status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            merge(&base, &token, &session).await.status(),
+            reqwest::StatusCode::OK
+        );
+    }
+    let items = cart_items(&base, &mine, Some(&token)).await;
+    let line = items
+        .iter()
+        .find(|i| i["product_id"] == json!(id.to_string()))
+        .unwrap();
+    assert_eq!(line["quantity"], json!(50));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i["product_id"] == json!(id.to_string()))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn merge_bundle_stays_consistent_under_cap() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let state = build_app_state(pool.clone()).await.unwrap();
+    let (addr, _h) = serve(public_app(state)).await;
+    let base = format!("http://{addr}/api/v1");
+
+    // 16-component pack: 50 packs = 800 component units.
+    let component = seed_product(&pool, "simple", "Wheel Alpha").await;
+    set_levels(&pool, component, None, 1000).await;
+    let pack = seed_product(&pool, "bundle", "Race Pack").await;
+    seed_bundle_component(&pool, pack, component, 16).await;
+
+    let token = register_and_login(&base, &pool).await;
+    let mine = customer_cart(&base, &token).await;
+    assert_eq!(
+        add_as(&base, &mine, pack, 30, &token).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let (guest, session) = guest_cart_with_token(&base).await;
+    assert_eq!(
+        add(&base, &guest, pack, 30).await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        merge(&base, &token, &session).await.status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Parent clamped at 50 packs; the component line regenerates at 800
+    // units — parent and children stay consistent, no duplicate lines.
+    let items = cart_items(&base, &mine, Some(&token)).await;
+    assert_eq!(items.len(), 2, "one parent + one component line: {items:?}");
+    let parent = items
+        .iter()
+        .find(|i| i["product_id"] == json!(pack.to_string()))
+        .unwrap();
+    assert_eq!(parent["quantity"], json!(50));
+    let comp = items
+        .iter()
+        .find(|i| i["product_id"] == json!(component.to_string()))
+        .unwrap();
+    assert_eq!(comp["quantity"], json!(800));
+
+    // A further guest merge of the same pack changes nothing past the cap.
+    let (guest, session) = guest_cart_with_token(&base).await;
+    assert_eq!(
+        add(&base, &guest, pack, 30).await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        merge(&base, &token, &session).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let items = cart_items(&base, &mine, Some(&token)).await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i["product_id"] == json!(pack.to_string()))
+            .unwrap()["quantity"],
+        json!(50)
+    );
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i["product_id"] == json!(component.to_string()))
+            .unwrap()["quantity"],
+        json!(800)
+    );
+
+    // A bundle only the guest knows about is copied whole (under the cap),
+    // children included.
+    let component2 = seed_product(&pool, "simple", "Wheel Beta").await;
+    set_levels(&pool, component2, None, 1000).await;
+    let pack2 = seed_product(&pool, "bundle", "Street Pack").await;
+    seed_bundle_component(&pool, pack2, component2, 4).await;
+    let (guest, session) = guest_cart_with_token(&base).await;
+    assert_eq!(
+        add(&base, &guest, pack2, 20).await.status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        merge(&base, &token, &session).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let items = cart_items(&base, &mine, Some(&token)).await;
+    assert_eq!(items.len(), 4);
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i["product_id"] == json!(pack2.to_string()))
+            .unwrap()["quantity"],
+        json!(20)
+    );
+    assert_eq!(
+        items
+            .iter()
+            .find(|i| i["product_id"] == json!(component2.to_string()))
+            .unwrap()["quantity"],
+        json!(80)
+    );
+}
+
+#[tokio::test]
+async fn merge_refuses_bundle_conflicts_atomically() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let state = build_app_state(pool.clone()).await.unwrap();
+    let (addr, _h) = serve(public_app(state)).await;
+    let base = format!("http://{addr}/api/v1");
+
+    let component = seed_product(&pool, "simple", "Wheel Alpha").await;
+    set_levels(&pool, component, None, 1000).await;
+    let pack = seed_product(&pool, "bundle", "Race Pack").await;
+    seed_bundle_component(&pool, pack, component, 16).await;
+
+    let token = register_and_login(&base, &pool).await;
+    let mine = customer_cart(&base, &token).await;
+
+    // Customer holds the component as a regular line; the guest cart holds
+    // the bundle. Merge refuses like the add path, and rolls back whole.
+    assert_eq!(
+        add_as(&base, &mine, component, 5, &token).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let (guest, session) = guest_cart_with_token(&base).await;
+    assert_eq!(
+        add(&base, &guest, pack, 2).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let resp = merge(&base, &token, &session).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        error_message(&body),
+        "Validation error: A bundle component conflicts with an existing cart item"
+    );
+    let items = cart_items(&base, &mine, Some(&token)).await;
+    assert_eq!(items.len(), 1, "failed merge must roll back completely");
+    assert_eq!(items[0]["quantity"], json!(5));
+    // The guest cart survives the refused merge (not marked converted).
+    let guest_items = cart_items(&base, &guest, None).await;
+    assert_eq!(guest_items.len(), 2);
+
+    // Reverse: customer holds the bundle, guest the component as a regular
+    // line — same refusal family.
+    let token2 = register_and_login(&base, &pool).await;
+    let mine2 = customer_cart(&base, &token2).await;
+    assert_eq!(
+        add_as(&base, &mine2, pack, 2, &token2).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let (guest2, session2) = guest_cart_with_token(&base).await;
+    assert_eq!(
+        add(&base, &guest2, component, 3).await.status(),
+        reqwest::StatusCode::OK
+    );
+    let resp = merge(&base, &token2, &session2).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        error_message(&body),
+        "Validation error: This product already belongs to a bundle in the cart"
+    );
+    assert_eq!(cart_items(&base, &mine2, Some(&token2)).await.len(), 2);
+}
+
+#[tokio::test]
+async fn checkout_refuses_line_forced_over_cap() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let state = build_app_state(pool.clone()).await.unwrap();
+    let (addr, _h) = serve(public_app(state)).await;
+    let base = format!("http://{addr}/api/v1");
+
+    let id = seed_product(&pool, "simple", "Cap Probe").await;
+    set_levels(&pool, id, None, 1000).await;
+    let cart_id = guest_cart(&base).await;
+    assert_eq!(
+        add(&base, &cart_id, id, 50).await.status(),
+        reqwest::StatusCode::OK
+    );
+
+    // Force the line past the cap directly in the database (legacy data /
+    // direct write): checkout initiate must refuse BEFORE any order or
+    // reservation exists, with the same fixed cap message.
+    sqlx::query("UPDATE cart_items SET quantity = 51 WHERE cart_id = $1")
+        .bind(Uuid::parse_str(&cart_id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let resp = checkout_initiate(&base, &cart_id).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["error"].as_str().unwrap(),
+        cap_message("Cap Probe"),
+        "checkout backstop must use the fixed cap message"
+    );
+    let unconverted: bool = sqlx::query_scalar(
+        "SELECT order_id IS NULL AND NOT converted_to_order FROM carts WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&cart_id).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(unconverted, "no order may be created from an over-cap line");
+
+    // Back at the cap the backstop does not fire (downstream checkout steps
+    // may still refuse for their own reasons — never with the cap message).
+    sqlx::query("UPDATE cart_items SET quantity = 50 WHERE cart_id = $1")
+        .bind(Uuid::parse_str(&cart_id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let resp = checkout_initiate(&base, &cart_id).await;
+    let body: Value = resp.json().await.unwrap();
+    let msg = body["error"].as_str().unwrap_or("");
+    assert_ne!(
+        msg,
+        cap_message("Cap Probe"),
+        "cap backstop must not fire at 50"
     );
 }

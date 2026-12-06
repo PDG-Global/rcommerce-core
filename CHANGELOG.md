@@ -21,11 +21,18 @@
   Bundle stock refusals name what was ordered, never the short component.
 - Cart add/update share a per-IP budget of 30 requests/minute (429 beyond
   it), independent of the cart — fresh guest carts do not reset it.
+- Cart merge (on login) combines matching lines clamped at the same cap —
+  no duplicate lines, and repeated merges can never accumulate past 50;
+  bundle children regenerate from the merged parent so parent and
+  children stay consistent. Checkout refuses any line forced over the cap
+  before an order or stock reservation is created.
 - The admin product listing keeps exact counts (like the admin detail);
   the public listing's in-stock flag for simple products now reads only
   the no-variant inventory rows, matching the cart gate.
 - The storefront cart page and drawer show the API's refusal message on
   the row when a quantity update fails, instead of failing silently.
+  Error messages render without the API's category prefix ("Validation
+  error:", "HTTP 429 … error:") — customers see the message itself.
 
 ## 0.2.3 — 2026-12-06
 
