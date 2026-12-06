@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Customers can update their own profile: `PUT /customers/me` accepts
+  first/last name (trimmed, 1–100 chars), phone (empty clears it) and
+  marketing consent. Unknown fields are refused — e-mail, role,
+  verification state and tax exemption are not self-service. The shared
+  customer update now actually writes phone, marketing consent and tax
+  exemption when given (admin paths); previously they were accepted and
+  dropped.
+
 - Products and variants created or updated through the API, CLI or an
   importer now write their stock into `inventory_levels` in the same
   transaction — the source the cart gate reads. Before, a product created

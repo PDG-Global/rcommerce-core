@@ -90,59 +90,57 @@ impl PostgresCustomerRepository {
         Ok(customer)
     }
 
+    /// Update the fields set in `request`; `None` leaves a field unchanged and
+    /// an empty `phone` clears it. This is the shared repository path: admin
+    /// callers may set email/tax_exempt here; the self-service profile route
+    /// builds its request without them (its type cannot carry them).
     pub async fn update_with_request(
         &self,
         id: Uuid,
         request: UpdateCustomerRequest,
     ) -> Result<Customer> {
-        let mut sets = Vec::new();
-        let mut param_count = 0;
-
-        // Track which fields are present
-        let has_email = request.email.is_some();
-        let has_first_name = request.first_name.is_some();
-        let has_last_name = request.last_name.is_some();
-
-        if has_email {
-            param_count += 1;
-            sets.push(format!("email = ${}", param_count));
-        }
-        if has_first_name {
-            param_count += 1;
-            sets.push(format!("first_name = ${}", param_count));
-        }
-        if has_last_name {
-            param_count += 1;
-            sets.push(format!("last_name = ${}", param_count));
-        }
-
-        if sets.is_empty() {
-            return Err(crate::Error::Validation("No fields to update".to_string()));
-        }
-
-        let id_idx = param_count + 1;
-        let query = format!(
-            "UPDATE customers SET {}, updated_at = NOW() WHERE id = ${} RETURNING *",
-            sets.join(", "),
-            id_idx
-        );
-
-        // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(query.as_str()));
-
+        let mut query =
+            sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE customers SET updated_at = NOW()");
+        let mut changed = false;
+        let mut set = |column: &str| {
+            changed = true;
+            format!(", {column} = ")
+        };
         if let Some(email) = request.email {
-            query_builder = query_builder.bind(email);
+            query.push(set("email")).push_bind(email);
         }
         if let Some(first_name) = request.first_name {
-            query_builder = query_builder.bind(first_name);
+            query.push(set("first_name")).push_bind(first_name);
         }
         if let Some(last_name) = request.last_name {
-            query_builder = query_builder.bind(last_name);
+            query.push(set("last_name")).push_bind(last_name);
         }
-        query_builder = query_builder.bind(id);
-
-        let customer = query_builder.fetch_one(self.db.pool()).await?;
-
+        if let Some(phone) = request.phone {
+            query
+                .push(set("phone"))
+                .push("NULLIF(")
+                .push_bind(phone)
+                .push(", '')");
+        }
+        if let Some(accepts_marketing) = request.accepts_marketing {
+            query
+                .push(set("accepts_marketing"))
+                .push_bind(accepts_marketing);
+        }
+        if let Some(tax_exempt) = request.tax_exempt {
+            query.push(set("tax_exempt")).push_bind(tax_exempt);
+        }
+        if !changed {
+            return Err(crate::Error::Validation("No fields to update".to_string()));
+        }
+        query
+            .push(" WHERE id = ")
+            .push_bind(id)
+            .push(" RETURNING *");
+        let customer = query
+            .build_query_as::<Customer>()
+            .fetch_one(self.db.pool())
+            .await?;
         Ok(customer)
     }
 
@@ -438,6 +436,76 @@ mod db_tests {
             accepts_marketing: false,
             currency: crate::models::Currency::USD,
         }
+    }
+
+    /// The shared update writes every field it is given (phone, marketing,
+    /// tax_exempt included — earlier code accepted and dropped them); an
+    /// empty phone clears it. The self-service route never passes
+    /// email/tax_exempt; admin callers may.
+    #[tokio::test]
+    async fn update_with_request_writes_all_fields_and_clears_empty_phone() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresCustomerRepository::new(crate::repository::Database::new(pool));
+        let email = format!("upd-{}@example.com", Uuid::new_v4());
+        let created = repo
+            .create_with_request(request(&email))
+            .await
+            .expect("create");
+
+        let updated = repo
+            .update_with_request(
+                created.id,
+                UpdateCustomerRequest {
+                    email: None,
+                    first_name: Some("Renamed".to_string()),
+                    last_name: None,
+                    phone: Some("+32 470 00 00 00".to_string()),
+                    accepts_marketing: Some(true),
+                    tax_exempt: Some(true),
+                },
+            )
+            .await
+            .expect("update");
+        assert_eq!(updated.first_name, "Renamed");
+        assert_eq!(updated.last_name, created.last_name);
+        assert_eq!(updated.phone.as_deref(), Some("+32 470 00 00 00"));
+        assert!(updated.accepts_marketing);
+        assert!(updated.tax_exempt);
+        assert_eq!(updated.email, email);
+
+        let cleared = repo
+            .update_with_request(
+                created.id,
+                UpdateCustomerRequest {
+                    email: None,
+                    first_name: None,
+                    last_name: None,
+                    phone: Some(String::new()),
+                    accepts_marketing: None,
+                    tax_exempt: None,
+                },
+            )
+            .await
+            .expect("clear phone");
+        assert!(cleared.phone.is_none(), "empty phone must clear, not store");
+        assert!(cleared.tax_exempt, "untouched fields stay");
+
+        let empty = repo
+            .update_with_request(
+                created.id,
+                UpdateCustomerRequest {
+                    email: None,
+                    first_name: None,
+                    last_name: None,
+                    phone: None,
+                    accepts_marketing: None,
+                    tax_exempt: None,
+                },
+            )
+            .await;
+        assert!(empty.is_err(), "no fields to update is a validation error");
     }
 
     #[tokio::test]

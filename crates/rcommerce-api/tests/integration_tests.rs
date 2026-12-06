@@ -2284,6 +2284,95 @@ async fn test_cart_merge_adds_quantities_of_the_same_product() {
     app.cleanup().await.ok();
 }
 
+/// Customers edit their own name, phone and marketing consent, nothing else.
+/// Redo of tranKILL's #37 with the review additions: trim BEFORE validate
+/// (whitespace-only names refused), and a pin that the route cannot set
+/// email or tax_exempt even though the repository update writes them when
+/// given (admin paths).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_customer_updates_own_profile() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let token = app.login(&customer.email, &password).await.unwrap();
+    let url = format!("{}/api/v1/customers/me", app.base_url());
+    let put = |body: serde_json::Value| {
+        app.http_client
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+
+    let response = put(serde_json::json!({
+        "first_name": " Ann ", "phone": "+32 470 00 00 00", "accepts_marketing": true
+    }))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["customer"]["first_name"], "Ann");
+    assert_eq!(body["customer"]["last_name"], customer.last_name.as_str());
+    assert_eq!(body["customer"]["phone"], "+32 470 00 00 00");
+    assert_eq!(body["customer"]["accepts_marketing"], true);
+
+    // An empty phone removes it; the change is stored
+    let response = put(serde_json::json!({ "phone": "" })).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let me: serde_json::Value = app
+        .http_client
+        .get(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(me["customer"]["phone"].is_null());
+    assert_eq!(me["customer"]["first_name"], "Ann");
+
+    // Not self-service: e-mail, tax exemption, role, verification state;
+    // empty and whitespace-only names; empty body. All refused.
+    for body in [
+        serde_json::json!({ "email": "other@example.com" }),
+        serde_json::json!({ "tax_exempt": true }),
+        serde_json::json!({ "role": "admin" }),
+        serde_json::json!({ "email_verified": true }),
+        serde_json::json!({ "last_name": "" }),
+        serde_json::json!({ "first_name": "   " }),
+        serde_json::json!({}),
+        // Unknown fields must be refused even alongside a valid one —
+        // silently ignoring them would accept the request.
+        serde_json::json!({ "first_name": "Mallory", "email": "other@example.com" }),
+        serde_json::json!({ "first_name": "Mallory", "tax_exempt": true }),
+        serde_json::json!({ "first_name": "Mallory", "role": "admin" }),
+    ] {
+        let status = put(body.clone()).await.unwrap().status();
+        assert!(status.is_client_error(), "{body} gave {status}");
+    }
+
+    // The refusals changed nothing: email and tax_exempt are exactly as
+    // created, and the profile keeps its last accepted state.
+    let (email, tax_exempt, first_name): (String, bool, String) =
+        sqlx::query_as("SELECT email, tax_exempt, first_name FROM customers WHERE id = $1")
+            .bind(customer.id)
+            .fetch_one(&app.db_pool)
+            .await
+            .unwrap();
+    assert_eq!(email, customer.email);
+    assert!(!tax_exempt);
+    assert_eq!(first_name, "Ann");
+
+    // Anonymous refused
+    let response = app
+        .http_client
+        .put(&url)
+        .json(&serde_json::json!({ "first_name": "X" }));
+    assert_eq!(response.send().await.unwrap().status(), 401);
+    app.cleanup().await.ok();
+}
+
 /// Helper macro for running tests with reporting
 #[macro_export]
 macro_rules! test_with_report {
