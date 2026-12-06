@@ -320,8 +320,10 @@ const MAX_TEST_RESPONSE_BYTES: usize = 64 * 1024;
 /// Whether an address is one a webhook must never reach: loopback, private,
 /// link-local (including the 169.254.169.254 metadata address), CGNAT,
 /// 240.0.0.0/4 (reserved, incl. broadcast), 192.0.0.0/24 (IETF assignments),
-/// 198.18.0.0/15 (benchmarking), the TEST-NET documentation ranges, ULA,
-/// multicast, unspecified, and IPv4-mapped IPv6. The whole 0.0.0.0/8 block
+/// 198.18.0.0/15 (benchmarking), 192.88.99.0/24 (6to4 relay anycast), the
+/// TEST-NET documentation ranges, ULA, deprecated site-local fec0::/10,
+/// discard-only 100::/64, multicast, unspecified, and IPv4-mapped IPv6. The
+/// whole 0.0.0.0/8 block
 /// is refused with unspecified (it routes to loopback on some systems).
 /// Transition mechanisms are judged by their embedded IPv4: IPv4-compatible
 /// (deprecated), NAT64 64:ff9b::/96, 6to4 2002::/16, Teredo 2001::/32 (server
@@ -376,6 +378,8 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (segments[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (segments[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (segments[0] == 0x0100 && segments[1..4].iter().all(|&s| s == 0)) // discard-only 100::/64
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8) // docs 2001:db8::/32
         }
     }
@@ -397,6 +401,7 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2) // TEST-NET-1
         || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100) // TEST-NET-2
         || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113) // TEST-NET-3
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99) // 6to4 relay anycast 192.88.99.0/24
 }
 
 /// Parse and check a webhook URL before any connection is made: https only
@@ -735,6 +740,11 @@ mod tests {
             // Teredo: server IPv4, and the de-obfuscated client IPv4
             "2001:0:7f00:1::1",
             "2001:0:808:808:0:0:80ff:fffe",
+            // Deprecated site-local, discard-only, 6to4 relay anycast
+            "fec0::1",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "100::1",
+            "192.88.99.1",
         ];
         for ip in forbidden {
             let parsed: IpAddr = ip.parse().unwrap();
@@ -763,6 +773,10 @@ mod tests {
             "64:ff9b::808:808",
             "2002:808:808::",
             "2001:0:808:808:0:0:fefd:fcfb",
+            // Just outside discard-only 100::/64 and the 6to4 relay block
+            "100:0:0:1::1",
+            "192.88.98.255",
+            "192.88.100.1",
         ];
         for ip in allowed {
             let parsed: IpAddr = ip.parse().unwrap();

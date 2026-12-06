@@ -2415,6 +2415,116 @@ async fn test_downloads_require_a_paid_unrefunded_order() {
     app.cleanup().await.ok();
 }
 
+/// A status-only refund blocks downloads too: the admin status route
+/// writes `status` alone, leaving `payment_status = 'paid'`, so the
+/// `status <> 'refunded'` clause in the atomic UPDATE and the list gate is
+/// what refuses the download. (The other refund fixture flips both columns
+/// together and cannot catch that clause being dropped.)
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_status_only_refund_blocks_downloads() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+    let product_id = app
+        .create_test_product("Download Status Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let file_name = format!("ben-dl-status-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), b"status ebook bytes").unwrap();
+    sqlx::query(
+        "UPDATE products SET product_type = 'digital', file_url = $1, file_size = 18 WHERE id = $2",
+    )
+    .bind(&file_name)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    // While paid and unrefunded the download works
+    let (status, _) = call_api(
+        &app,
+        Some(&buyer_token),
+        reqwest::Method::GET,
+        &format!("/orders/{order_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Completed -> Refunded through the real admin route (the lifecycle
+    // only allows the refund from Completed)
+    sqlx::query("UPDATE orders SET status = 'completed' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let response = app
+        .http_client
+        .put(format!(
+            "{}/api/v1/orders/{order_id}/status",
+            app.base_url()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "status": "refunded" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "admin status change");
+
+    // The route wrote status alone: payment_status is still 'paid'
+    let row = sqlx::query("SELECT status::text AS status, payment_status::text AS payment_status FROM orders WHERE id = $1")
+        .bind(order_id)
+        .fetch_one(&app.db_pool)
+        .await
+        .unwrap();
+    use sqlx::Row;
+    assert_eq!(row.get::<String, _>("status"), "refunded");
+    assert_eq!(row.get::<String, _>("payment_status"), "paid");
+
+    // Both gates refuse: the list and the atomic download UPDATE
+    let (status, _) = call_api(
+        &app,
+        Some(&buyer_token),
+        reqwest::Method::GET,
+        &format!("/orders/{order_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 404, "status-only refund must hide the list");
+    let response = app
+        .http_client
+        .get(format!("{}/api/v1/downloads/{token}", app.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "status-only refund must refuse the download"
+    );
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
 /// The download limit is atomic: N+5 parallel requests at limit N produce
 /// exactly N served files and N+5-N refusals, never more (the old
 /// read-then-write let every parallel request through).

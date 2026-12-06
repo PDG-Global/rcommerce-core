@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Download and webhook hardening follow-ups from the #33 redo review:
+  a status-only refund (the admin status route writes `status` alone,
+  leaving `payment_status = 'paid'`) is now pinned to block both the
+  download list and the atomic download UPDATE; the webhook address
+  refuse list adds deprecated site-local `fec0::/10`, discard-only
+  `100::/64`, and the 6to4 relay anycast block `192.88.99.0/24`.
+
 - Mount the digital-download and webhook-management routes with their auth
   (redo of tranKILL's #33): the handlers existed but were never mounted.
   Downloads: `GET /downloads/{token}` and `GET /downloads/{token}/info` stay

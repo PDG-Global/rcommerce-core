@@ -581,12 +581,13 @@ Webhook URLs pass the same SSRF gate at create and update time, so an
 internal target can never be stored for a future dispatcher. Test
 deliveries are SSRF-hardened: https only (http only when
 `payment.test_mode` is on), internal addresses (loopback, private,
-link-local, CGNAT, ULA, multicast, unspecified, reserved 240/4,
-192.0.0/24, 198.18/15, documentation ranges, IPv4-mapped, and transition
-mechanisms — NAT64, 6to4, Teredo — judged by their embedded IPv4) are
-refused before connecting, the connection is pinned to the checked
-address, no redirects are followed, and the answer carries only the
-status code and latency — never the response body.
+link-local, CGNAT, ULA, deprecated site-local `fec0::/10`, discard-only
+`100::/64`, multicast, unspecified, reserved 240/4,
+192.0.0/24, 198.18/15, 192.88.99/24, documentation ranges, IPv4-mapped,
+and transition mechanisms — NAT64, 6to4, Teredo — judged by their
+embedded IPv4) are refused before connecting, the connection is pinned
+to the checked address, no redirects are followed, and the answer
+carries only the status code and latency — never the response body.
 
 ### Digital Downloads
 
