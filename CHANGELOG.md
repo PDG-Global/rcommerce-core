@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Storefront: a signed-in customer's order page loads again. Its browser
+  script used the API address and the bundle-line filter without having
+  them in scope, so the page stayed on the loading placeholder and the
+  invoice could not be downloaded.
+- Storefront: `npm run build` runs `astro check` first, so a client
+  script that uses a name it can't see fails the build.
 - Public product responses no longer expose exact stock counts: the list,
   detail, variant and pack-option JSON carry an `in_stock` flag derived
   from `inventory_levels` — the same source the cart gate uses — instead
