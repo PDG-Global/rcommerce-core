@@ -77,6 +77,48 @@ pub async fn create_tracking(
         }
     };
 
+    // Resolve the WC integer id to the order up front: pushing tracking
+    // ships the order and emails the customer, so the same payment gate as
+    // the status write applies — an unpaid order must never be marked
+    // shipped through this route either.
+    let (order_uuid, payment_status): (uuid::Uuid, String) = match sqlx::query_as(
+        // abs(): map_order exposes unsigned_abs(i64); high-bit UUIDs
+        // produce negative bit(64)::bigint values
+        r#"SELECT id, payment_status::text FROM orders
+           WHERE abs(('x' || encode(substring(uuid_send(id) from 1 for 8), 'hex'))::bit(64)::bigint) = $1"#,
+    )
+    .bind(order_id_int)
+    .fetch_optional(state.db.pool())
+    .await
+    {
+        Ok(Some(row)) => row,
+        // An id that matches no order is a 404, not a tracking row on
+        // nothing; a database error is a 500. Neither writes anything.
+        Ok(None) => {
+            return super::super::woocommerce_error(
+                404,
+                "woocommerce_rest_invalid_id",
+                "Invalid ID.",
+            )
+        }
+        Err(e) => {
+            tracing::error!("[WC] Tracking order lookup failed: {}", e);
+            return super::super::woocommerce_error(
+                500,
+                "internal_server_error",
+                "Failed to load order.",
+            )
+        }
+    };
+
+    if payment_status != "paid" {
+        return super::super::woocommerce_error(
+            400,
+            "woocommerce_rest_invalid_status",
+            "An unpaid order cannot be shipped.",
+        );
+    }
+
     let tracking_id = uuid::Uuid::new_v4();
     let date_shipped = body
         .date_shipped
@@ -100,46 +142,31 @@ pub async fn create_tracking(
         Ok(record) => {
             tracing::info!("[WC] Tracking created for order {}: {}", order_id, body.tracking_number);
 
-            // Resolve the WC-compatible integer id back to the order (the WC API
-            // exposes i64::from_be_bytes(first 8 bytes of the order UUID); see
-            // woocommerce/orders.rs map_order), then mark the order shipped and
-            // notify the customer.
-            let order_lookup: Option<(uuid::Uuid,)> = sqlx::query_as(
-                // abs(): map_order exposes unsigned_abs(i64); high-bit UUIDs
-                // produce negative bit(64)::bigint values
-                r#"SELECT id FROM orders
-                   WHERE abs(('x' || encode(substring(uuid_send(id) from 1 for 8), 'hex'))::bit(64)::bigint) = $1"#,
+            // The order was resolved before the INSERT (payment gate);
+            // mark it shipped and notify the customer.
+            let updated = sqlx::query(
+                "UPDATE orders SET fulfillment_status = 'shipped', updated_at = NOW() \
+                 WHERE id = $1 AND fulfillment_status IN ('pending', 'processing')",
             )
-            .bind(order_id_int)
-            .fetch_optional(state.db.pool())
-            .await
-            .unwrap_or(None);
-
-            if let Some((order_uuid,)) = order_lookup {
-                let updated = sqlx::query(
-                    "UPDATE orders SET fulfillment_status = 'shipped', updated_at = NOW() \
-                     WHERE id = $1 AND fulfillment_status IN ('pending', 'processing')",
+            .bind(order_uuid)
+            .execute(state.db.pool())
+            .await;
+            // Email only on the real transition into shipped: a repeat
+            // push (or a tracking added after the order already shipped
+            // through the status route) must not re-email the customer
+            let transitioned = matches!(updated.as_ref(), Ok(r) if r.rows_affected() > 0);
+            if let Err(e) = updated {
+                tracing::warn!("[WC] Failed to mark order {} shipped: {}", order_uuid, e);
+            }
+            if transitioned {
+                crate::routes::email_helpers::send_order_shipped_email(
+                    &state,
+                    order_uuid,
+                    &body.tracking_number,
+                    body.tracking_provider.as_deref(),
+                    body.tracking_link.as_deref(),
                 )
-                .bind(order_uuid)
-                .execute(state.db.pool())
                 .await;
-                // Email only on the real transition into shipped: a repeat
-                // push (or a tracking added after the order already shipped
-                // through the status route) must not re-email the customer
-                let transitioned = matches!(updated.as_ref(), Ok(r) if r.rows_affected() > 0);
-                if let Err(e) = updated {
-                    tracing::warn!("[WC] Failed to mark order {} shipped: {}", order_uuid, e);
-                }
-                if transitioned {
-                    crate::routes::email_helpers::send_order_shipped_email(
-                        &state,
-                        order_uuid,
-                        &body.tracking_number,
-                        body.tracking_provider.as_deref(),
-                        body.tracking_link.as_deref(),
-                    )
-                    .await;
-                }
             }
 
             Json(record.to_wc_json()).into_response()
