@@ -1,4 +1,4 @@
-//! WooCommerce order-write security tests (task #rCommerce:#31, items 1+2)
+//! WooCommerce order-write security tests (items 1+2)
 //!
 //! The `/wp-json/wc/v3/orders/:id` write path must require an orders-write
 //! scope, must not let a customer key touch another customer's order, must

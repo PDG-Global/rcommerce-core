@@ -1,4 +1,4 @@
-//! Pins that the crypto major upgrades (#rCommerce:#21) don't strand
+//! Pins that the crypto major upgrades don't strand
 //! existing credentials or tokens. The fixtures were generated with the
 //! PRE-upgrade crate versions (argon2 0.5, bcrypt 0.16, jsonwebtoken 9):
 //! if an upgrade changed an encoding or default, these go red.
