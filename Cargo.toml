@@ -99,11 +99,11 @@ mockall = "0.12"
 wiremock = "0.6"
 
 # Crypto
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
-base64 = "0.21"
-rand = "0.8"
-hmac = "0.12"
+base64 = "0.23"
+rand = "0.10"
+hmac = "0.13"
 
 # Templating
 tera = "1.19"
@@ -138,7 +138,7 @@ arc-swap = "1.7"
 url = "2.5"
 
 # JWT authentication
-jsonwebtoken = "9.2"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 # jwt-simple = "0.12"  # Removed - using jsonwebtoken instead
 
 # Scheduling and time utilities

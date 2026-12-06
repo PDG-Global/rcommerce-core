@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use rand::{seq::SliceRandom, Rng};
+use rand::{seq::IndexedRandom, RngExt};
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
@@ -533,10 +533,10 @@ impl<'a> DataGenerator<'a> {
 
     pub async fn generate_products(&self, count: usize, _cats: &[Uuid]) -> Result<Vec<Uuid>> {
         let mut ids = Vec::new();
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         for i in 0..count {
             let id = Uuid::new_v4();
-            let price = Decimal::try_from(rng.gen_range(9.99..299.99)).unwrap_or(Decimal::ONE);
+            let price = Decimal::try_from(rng.random_range(9.99..299.99)).unwrap_or(Decimal::ONE);
             sqlx::query(r#"INSERT INTO products (id, title, slug, product_type, price, currency, inventory_quantity, is_active, created_at, updated_at) VALUES ($1, $2, $3, $4::product_type, $5, $6::currency, $7, $8, $9, $10)"#)
                 .bind(id)
                 .bind(format!("Product {}", i + 1))
@@ -544,7 +544,7 @@ impl<'a> DataGenerator<'a> {
                 .bind("simple")
                 .bind(price)
                 .bind("USD")
-                .bind(rng.gen_range(10..500))
+                .bind(rng.random_range(10..500))
                 .bind(true)
                 .bind(chrono::Utc::now())
                 .bind(chrono::Utc::now())
@@ -559,7 +559,7 @@ impl<'a> DataGenerator<'a> {
         count: usize,
         addr_count: usize,
     ) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
-        let _rng = rand::thread_rng();
+        let _rng = rand::rng();
         let mut cust_ids = Vec::new();
         let mut addr_ids = Vec::new();
         for i in 0..count {
@@ -589,12 +589,12 @@ impl<'a> DataGenerator<'a> {
         customers: &[Uuid],
         _products: &[Uuid],
     ) -> Result<Vec<Uuid>> {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut ids = Vec::new();
         for i in 0..count {
             let id = Uuid::new_v4();
             let cust_id = customers.choose(&mut rng);
-            let total = Decimal::try_from(rng.gen_range(10.0..500.0)).unwrap_or(Decimal::ONE);
+            let total = Decimal::try_from(rng.random_range(10.0..500.0)).unwrap_or(Decimal::ONE);
             sqlx::query(r#"INSERT INTO orders (id, order_number, customer_id, customer_email, currency, total, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5::currency, $6, $7::order_status, $8, $9)"#)
                 .bind(id).bind(format!("ORD-{}", 1000 + i)).bind(cust_id)
                 .bind(format!("test{}@test.com", i)).bind("USD").bind(total)
@@ -880,10 +880,10 @@ impl TestHarness {
 
     pub async fn test_self_signed_cert(&self) -> Result<()> {
         use rcgen::{generate_simple_self_signed, CertifiedKey};
-        let CertifiedKey { cert, key_pair } =
+        let CertifiedKey { cert, signing_key } =
             generate_simple_self_signed(vec!["localhost".to_string()])?;
         let _ = cert.pem();
-        let _ = key_pair.serialize_pem();
+        let _ = signing_key.serialize_pem();
         Ok(())
     }
 

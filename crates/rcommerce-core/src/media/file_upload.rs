@@ -148,7 +148,7 @@ impl FileUploadService {
         // Calculate file hash
         let mut hasher = Sha256::new();
         hasher.update(data);
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = hex::encode(hasher.finalize());
 
         // Generate storage path
         let ext = Path::new(file_name)
@@ -268,7 +268,7 @@ impl FileUploadService {
 
         let mut hasher = Sha256::new();
         hasher.update(message.as_bytes());
-        let signature = format!("{:x}", hasher.finalize());
+        let signature = hex::encode(hasher.finalize());
 
         let token = format!(
             "{}.{}",

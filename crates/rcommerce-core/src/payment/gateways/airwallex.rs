@@ -531,6 +531,7 @@ impl PaymentGateway for AirwallexGateway {
         })?;
 
         // Verify webhook signature using HMAC-SHA256
+        use hmac::KeyInit;
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
 
@@ -782,7 +783,7 @@ mod tests {
     /// Compute hex(HMAC-SHA256(secret, timestamp + raw_body)), i.e. the value
     /// Airwallex sends in the `x-signature` header.
     fn airwallex_signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
 
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
@@ -876,6 +877,31 @@ mod tests {
             .handle_webhook(tampered.as_bytes(), &signature)
             .await;
         assert!(result.is_err(), "tampered body must fail verification");
+    }
+
+    /// Known-answer pin: the recorded signature for this exact
+    /// (secret, timestamp, body) triple must verify after the hmac 0.13
+    /// upgrade — not a signature recomputed by the same code path.
+    #[tokio::test]
+    async fn test_webhook_accepts_recorded_pre_upgrade_signature() {
+        let gateway = test_gateway();
+        let timestamp = "1712345678000";
+        let body = r#"{"name":"payment_intent.succeeded","data":{"object":{"id":"int_xxx","status":"SUCCEEDED"}}}"#;
+        // Recorded with hmac 0.12 (and matches an independent HMAC-SHA256
+        // of timestamp || body): hex below must keep verifying
+        let recorded = "296d2a4372fb99957e0c7e0eaea67cf63141a74b2fe38bfe57dd96243a98735e";
+        assert_eq!(
+            airwallex_signature("test_webhook_secret", timestamp, body.as_bytes()),
+            recorded,
+            "the HMAC output itself changed"
+        );
+        let composite = format!("{}.{}", timestamp, recorded);
+        let result = gateway.handle_webhook(body.as_bytes(), &composite).await;
+        assert!(
+            result.is_ok(),
+            "a recorded pre-upgrade webhook signature must verify: {:?}",
+            result.err()
+        );
     }
 
     #[tokio::test]
