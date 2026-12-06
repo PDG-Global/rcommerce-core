@@ -59,10 +59,38 @@ fn parse_datetime(value: &str, field: &str) -> Result<DateTime<Utc>, rcommerce_c
         .map_err(|_| rcommerce_core::Error::validation(format!("Invalid {}: {}", field, value)))
 }
 
+/// Coupon codes are echoed into order emails and storefront/admin
+/// pages. Restrict them to a safe alphabet at creation time so a code
+/// can never carry markup anywhere it is shown (update has no code
+/// field, so creation is the only write path).
+fn validate_coupon_code(code: &str) -> Result<(), rcommerce_core::Error> {
+    const MAX_CODE_LENGTH: usize = 64;
+    if code.is_empty() {
+        return Err(rcommerce_core::Error::validation(
+            "Coupon code must not be empty",
+        ));
+    }
+    if code.len() > MAX_CODE_LENGTH {
+        return Err(rcommerce_core::Error::validation(format!(
+            "Coupon code must be at most {MAX_CODE_LENGTH} characters"
+        )));
+    }
+    if !code
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(rcommerce_core::Error::validation(
+            "Coupon code may only contain letters, digits, '-' and '_'",
+        ));
+    }
+    Ok(())
+}
+
 impl TryFrom<CreateCouponRequest> for CreateCouponInput {
     type Error = rcommerce_core::Error;
 
     fn try_from(req: CreateCouponRequest) -> Result<Self, Self::Error> {
+        validate_coupon_code(&req.code)?;
         Ok(Self {
             code: req.code,
             description: req.description,
@@ -274,4 +302,33 @@ pub fn router() -> Router<AppState> {
         .route("/coupons/validate", post(validate_coupon))
         // Coupon stats
         .route("/coupons/:coupon_id/stats", get(get_coupon_stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_coupon_code;
+
+    #[test]
+    fn coupon_code_whitelist_accepts_normal_codes() {
+        for code in ["SUMMER20", "summer20", "VIP-100", "CODE_X", "1V97NIBP40"] {
+            validate_coupon_code(code).unwrap_or_else(|e| panic!("{code} must pass: {e}"));
+        }
+    }
+
+    #[test]
+    fn coupon_code_whitelist_rejects_markup_and_edges() {
+        for code in [
+            "",
+            "<script>alert(1)</script>",
+            "<a href=https://evil.example>click</a>",
+            "CODE WITH SPACES",
+            "CODE\"QUOTE",
+            "code;drop",
+            "caf\u{e9}",
+        ] {
+            assert!(validate_coupon_code(code).is_err(), "{code} must fail");
+        }
+        assert!(validate_coupon_code(&"A".repeat(65)).is_err());
+        assert!(validate_coupon_code(&"A".repeat(64)).is_ok());
+    }
 }
