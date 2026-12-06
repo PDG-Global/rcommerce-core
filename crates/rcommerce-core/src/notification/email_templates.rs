@@ -124,8 +124,14 @@ impl EmailNotificationFactory {
             .parse::<rust_decimal::Decimal>()
             .unwrap_or_default();
         if discount_amount > rust_decimal::Decimal::ZERO {
+            // The code comes from the database and this row is raw
+            // HTML in the template, so escape it: a code containing
+            // markup would otherwise inject it into every order
+            // confirmation (phishing-grade in a mail client).
             let label = match params.discount_code {
-                Some(code) if !code.is_empty() => format!("Discount ({code})"),
+                Some(code) if !code.is_empty() => {
+                    format!("Discount ({})", escape_html_value(code))
+                }
                 _ => "Discount".to_string(),
             };
             let discount_row = format!(
@@ -534,6 +540,52 @@ mod tests {
         );
         // Plain-text body carries the matching conditional line.
         assert!(notification.body.contains("Discount (1V97NIBP40): -$12.75"));
+    }
+
+    #[test]
+    fn test_order_confirmation_discount_code_is_escaped() {
+        // A coupon code from the database must not inject markup into
+        // the HTML body (the discount row is raw HTML in the template).
+        let addr = Address {
+            name: "John Doe".to_string(),
+            street: "123 Main St".to_string(),
+            city: "New York".to_string(),
+            state: "NY".to_string(),
+            zip: "10001".to_string(),
+            country: "USA".to_string(),
+        };
+        let items = vec![];
+        let notification = EmailNotificationFactory::order_confirmation(OrderConfirmationParams {
+            recipient_email: "customer@example.com",
+            customer_name: "John",
+            order_number: "ORD-1",
+            order_date: "Oct 17, 2026",
+            order_total: "USD 62.25",
+            subtotal: "$75.00",
+            discount_total: "$12.75",
+            discount_code: Some("<a href=https://evil.example>click</a>"),
+            shipping_total: "$0.00",
+            shipping_method: "",
+            tax_total: "$0.00",
+            items: &items,
+            shipping_address: &addr,
+            billing_address: &addr,
+            branding: &crate::config::BrandingConfig::default(),
+        })
+        .expect("order confirmation email must build");
+
+        let html = notification
+            .html_body
+            .as_deref()
+            .expect("html body must be present");
+        assert!(
+            !html.contains("<a href=https://evil.example>"),
+            "coupon code must not inject markup into the email HTML"
+        );
+        assert!(
+            html.contains("&lt;a href=https://evil.example&gt;click&lt;/a&gt;"),
+            "coupon code must appear escaped in the discount label"
+        );
     }
 
     #[test]
