@@ -1086,3 +1086,40 @@ async fn customer_key_cannot_read_the_woo_layer() -> anyhow::Result<()> {
     assert_eq!(wc_get(&app, "/customers", &key).await?, 403);
     Ok(())
 }
+
+#[tokio::test]
+async fn unpaid_order_tracking_push_is_refused() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "pending", "pending", "pending")
+        .await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    let (status, body) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert_eq!(
+        status, 400,
+        "an unpaid order's tracking push is refused: {body}"
+    );
+    assert_eq!(
+        body["code"].as_str(),
+        Some("woocommerce_rest_invalid_status")
+    );
+
+    // And nothing landed: fulfilment untouched, no tracking row
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("pending")
+    );
+    let count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM shipment_tracking WHERE order_id = $1")
+            .bind(wc_int)
+            .fetch_one(&app.db_pool)
+            .await?;
+    assert_eq!(count.0, 0, "the refused push created no tracking row");
+    Ok(())
+}
