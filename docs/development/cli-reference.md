@@ -184,8 +184,8 @@ Start the API server:
 rcommerce server [OPTIONS]
 
 Options:
-  -H, --host <HOST>      Bind address [default: 0.0.0.0]
-  -P, --port <PORT>      Port number [default: 8080]
+  -H, --host <HOST>      Bind address (overrides the config's server.host only when given)
+  -P, --port <PORT>      Port number (overrides the config's server.port only when given)
       --skip-migrate     Skip automatic database migration
 ```
 

@@ -14,8 +14,16 @@ use crate::state::AppState;
 /// GET /wp-json/wc/v3/system_status
 pub async fn system_status(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
 ) -> Response {
+    // Environment details are operator-only
+    if !auth.is_admin() {
+        return super::super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to view this resource.",
+        );
+    }
     let site_url = state.branding.site_url.clone();
     let status = serde_json::json!({
         "environment": {

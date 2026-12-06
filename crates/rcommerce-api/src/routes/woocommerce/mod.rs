@@ -91,6 +91,57 @@ pub fn wc_v3_routes() -> Router<AppState> {
 
 /// Mount the WooCommerce compatibility layer onto the main router.
 ///
+/// Guard for every Woo write route: the key needs an orders-write scope,
+/// and customer-bound keys may not write at all — these routes change store
+/// state and can send store-branded email to customers. Returns the refusal
+/// response, or None when the write may proceed.
+pub(crate) fn require_order_write(
+    auth: &crate::middleware::api_key_auth::ApiKeyAuth,
+) -> Option<axum::response::Response> {
+    use rcommerce_core::services::Resource;
+    if !auth.can_write(Resource::Orders) {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to update orders.",
+        ));
+    }
+    if auth.customer_id.is_some() {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to update orders.",
+        ));
+    }
+    None
+}
+
+/// Guard for Woo read routes: the key needs a read scope for the resource.
+/// Customer-bound keys are refused on the whole Woo layer — the routes
+/// exist only to emulate WooCommerce for store-level integrations (the ERP),
+/// and refusing them here means no list handler has to scope per-customer
+/// data correctly forever.
+pub(crate) fn require_read(
+    auth: &crate::middleware::api_key_auth::ApiKeyAuth,
+    resource: rcommerce_core::services::Resource,
+) -> Option<axum::response::Response> {
+    if auth.customer_id.is_some() {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to view this resource.",
+        ));
+    }
+    if !auth.can_read(resource) {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to view this resource.",
+        ));
+    }
+    None
+}
+
 /// Adds routes under `/wp-json/wc/v3/` with the WooCommerce auth middleware.
 pub fn mount_wc_compat(
     mut app: Router<AppState>,

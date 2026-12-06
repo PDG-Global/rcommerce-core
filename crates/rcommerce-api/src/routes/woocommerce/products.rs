@@ -31,9 +31,13 @@ pub struct ProductListParams {
 /// GET /wp-json/wc/v3/products
 pub async fn list_products(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Query(params): Query<ProductListParams>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Products)
+    {
+        return refusal.into_response();
+    }
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
 
     let product_list = match state
@@ -161,9 +165,13 @@ async fn resolve_product_id(
 
 pub async fn get_product(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Products)
+    {
+        return refusal.into_response();
+    }
     let detail = if let Ok(uuid) = uuid::Uuid::parse_str(&id) {
         state.product_service.get_product(uuid).await
     } else if id.parse::<i64>().is_ok() {
@@ -255,8 +263,12 @@ pub async fn get_product(
 /// GET /wp-json/wc/v3/products/categories
 pub async fn list_categories(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Products)
+    {
+        return refusal.into_response();
+    }
     let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
     let categories = match cat_repo.list(100, 0).await {
         Ok(cats) => cats,

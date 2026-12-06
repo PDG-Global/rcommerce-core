@@ -245,9 +245,13 @@ impl ScopeChecker {
         self.can(resource, Action::Write)
     }
 
-    /// Check if has admin access
+    /// Check if has admin access. Only the GLOBAL admin scope counts: a
+    /// resource-scoped admin (e.g. `products:admin`) must not pass checks
+    /// meant for a full administrator.
     pub fn is_admin(&self) -> bool {
-        self.scopes.iter().any(|s| s.action == Action::Admin)
+        self.scopes
+            .iter()
+            .any(|s| s.resource.is_none() && s.action == Action::Admin)
     }
 
     /// Get all scopes as strings
@@ -334,6 +338,31 @@ pub mod presets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_admin_requires_the_global_admin_scope() {
+        // The global "admin" scope is a real admin
+        let checker = ScopeChecker::new(&["admin".to_string()]).unwrap();
+        assert!(checker.is_admin());
+
+        // A resource-scoped admin is NOT a full admin
+        let checker = ScopeChecker::new(&["products:admin".to_string()]).unwrap();
+        assert!(
+            !checker.is_admin(),
+            "products:admin must not pass a full-admin check"
+        );
+
+        // Even alongside write scopes, resource admin stays non-admin
+        let checker =
+            ScopeChecker::new(&["orders:write".to_string(), "products:admin".to_string()]).unwrap();
+        assert!(!checker.is_admin());
+
+        // Resource admin still administers its own resource
+        let checker = ScopeChecker::new(&["products:admin".to_string()]).unwrap();
+        assert!(checker.can(Resource::Products, Action::Admin));
+        assert!(checker.can(Resource::Products, Action::Write));
+        assert!(!checker.can(Resource::Orders, Action::Write));
+    }
 
     #[test]
     fn test_scope_parsing() {

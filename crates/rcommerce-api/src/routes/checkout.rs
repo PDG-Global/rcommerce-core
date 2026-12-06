@@ -64,6 +64,8 @@ pub struct CompleteCheckoutApiRequest {
     pub selected_shipping_rate: ShippingRateResponse,
     /// Mark this order as a test order (accounting spec 2.2). Exported with
     /// test=true so accounting can book it to a suspense account.
+    /// Operator-only: ignored unless the caller holds an admin JWT — a
+    /// shopper must not be able to mark a real paid order as a test order.
     #[serde(default)]
     pub test: Option<bool>,
     /// Subscription option: turns this order into a subscription initial
@@ -491,6 +493,16 @@ pub async fn select_shipping(
     }
 }
 
+/// The test-order flag a checkout ends up with: only an admin's request to
+/// mark the order is honored; anyone else's flag is dropped.
+fn effective_test_flag(is_admin: bool, requested: Option<bool>) -> Option<bool> {
+    if is_admin {
+        requested
+    } else {
+        None
+    }
+}
+
 /// Complete checkout endpoint
 ///
 /// Finalizes the checkout, creates an order, and processes payment
@@ -502,6 +514,10 @@ pub async fn complete_checkout(
     super::cart::get_cart_for_request(&state, request.cart_id, auth.as_ref())
         .await
         .map_err(cart_access_error)?;
+
+    // The `test` flag is operator-only (it steers accounting exports)
+    let is_admin = auth.as_ref().map(|a| a.is_admin()).unwrap_or(false);
+    let test_flag = effective_test_flag(is_admin, request.test);
 
     // Validate email (single RFC 5322 address; rejects header/recipient injection)
     if !rcommerce_core::email_address::is_valid_email(&request.customer_email) {
@@ -593,7 +609,7 @@ pub async fn complete_checkout(
         vat_id: request.vat_id,
         notes: request.notes,
         selected_shipping_rate: request.selected_shipping_rate.into(),
-        test: request.test,
+        test: test_flag,
         subscription: request.subscription,
         payment_consent_id: request.payment_consent_id,
     };
@@ -1214,4 +1230,28 @@ pub fn router() -> Router<AppState> {
         .route("/checkout/complete", post(complete_checkout))
         .route("/checkout/confirm", post(confirm_checkout))
         .route("/shipping/countries", get(shipping_countries))
+}
+
+#[cfg(test)]
+mod test_flag_tests {
+    use super::effective_test_flag;
+
+    #[test]
+    fn shopper_test_flag_is_dropped() {
+        assert_eq!(effective_test_flag(false, Some(true)), None);
+        assert_eq!(effective_test_flag(false, Some(false)), None);
+    }
+
+    #[test]
+    fn guest_test_flag_is_dropped() {
+        // No JWT at all is is_admin = false by the caller
+        assert_eq!(effective_test_flag(false, Some(true)), None);
+    }
+
+    #[test]
+    fn admin_test_flag_is_honored() {
+        assert_eq!(effective_test_flag(true, Some(true)), Some(true));
+        assert_eq!(effective_test_flag(true, Some(false)), Some(false));
+        assert_eq!(effective_test_flag(true, None), None);
+    }
 }

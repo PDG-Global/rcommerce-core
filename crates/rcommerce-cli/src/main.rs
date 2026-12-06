@@ -85,15 +85,74 @@ pub struct Cli {
     log_level: Option<String>,
 }
 
+/// Apply the `--host`/`--port` overrides to the loaded config: a flag that
+/// was given wins, a flag that was not given leaves the config value alone.
+fn apply_server_overrides(
+    mut config: rcommerce_core::Config,
+    host: Option<String>,
+    port: Option<u16>,
+) -> rcommerce_core::Config {
+    if let Some(host) = host {
+        config.server.host = host;
+    }
+    if let Some(port) = port {
+        config.server.port = port;
+    }
+    config
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::apply_server_overrides;
+
+    #[test]
+    fn no_flags_keep_the_config() {
+        let mut config = rcommerce_core::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 9000;
+        let merged = apply_server_overrides(config, None, None);
+        assert_eq!(merged.server.host, "127.0.0.1");
+        assert_eq!(merged.server.port, 9000);
+    }
+
+    #[test]
+    fn given_flags_override_the_config() {
+        let mut config = rcommerce_core::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 9000;
+        let merged = apply_server_overrides(config, Some("0.0.0.0".to_string()), Some(8080));
+        assert_eq!(merged.server.host, "0.0.0.0");
+        assert_eq!(merged.server.port, 8080);
+    }
+
+    #[test]
+    fn only_the_given_flag_overrides() {
+        let mut config = rcommerce_core::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 9000;
+        let merged = apply_server_overrides(config, None, Some(8080));
+        assert_eq!(merged.server.host, "127.0.0.1");
+        assert_eq!(merged.server.port, 8080);
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Start the API server
     Server {
-        #[arg(short = 'H', long, help = "Bind address", default_value = "0.0.0.0")]
-        host: String,
+        #[arg(
+            short = 'H',
+            long,
+            help = "Bind address (overrides the config's server.host when given)"
+        )]
+        host: Option<String>,
 
-        #[arg(short = 'P', long, help = "Port number", default_value = "8080")]
-        port: u16,
+        #[arg(
+            short = 'P',
+            long,
+            help = "Port number (overrides the config's server.port when given)"
+        )]
+        port: Option<u16>,
 
         #[arg(long, help = "Skip automatic database migration on startup")]
         skip_migrate: bool,
@@ -557,10 +616,10 @@ async fn main() -> Result<()> {
             port,
             skip_migrate,
         } => {
-            // Override config with CLI arguments
-            let mut config = config;
-            config.server.host = host;
-            config.server.port = port;
+            // CLI flags override the config only when explicitly given;
+            // otherwise the config's server.host/server.port stand (a config
+            // that says 127.0.0.1 must not silently listen on 0.0.0.0)
+            let config = apply_server_overrides(config, host, port);
 
             // Auto-migrate database unless skipped
             if !skip_migrate {
