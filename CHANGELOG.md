@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Saving an address as the default (shipping or billing) now clears the
+  flag on the customer's other addresses in the SAME transaction, so there
+  is never more than one default per kind — the storefront no longer needs
+  two calls that can race or half-fail. Concurrent "make this my default"
+  writes are serialised per customer; setting a flag to false simply
+  un-defaults that address (no other row is promoted).
+
 - Customers can update their own profile: `PUT /customers/me` accepts
   first/last name (trimmed, 1–100 chars), phone (empty clears it) and
   marketing consent. Unknown fields are refused — e-mail, role,
