@@ -575,6 +575,10 @@ pub struct LicenseKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadResponse {
     pub download_url: String,
+    /// Storage path of the file, for the server to stream it. Internal: the
+    /// signed URL above is what a client would use, not a filesystem path.
+    #[serde(skip)]
+    pub storage_path: String,
     pub file_name: String,
     pub file_size: i64,
     pub expires_at: DateTime<Utc>,

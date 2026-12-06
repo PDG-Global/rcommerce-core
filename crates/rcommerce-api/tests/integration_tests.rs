@@ -2167,6 +2167,579 @@ async fn test_concurrent_cancellations_cancel_an_order_once() {
     app.cleanup().await.ok();
 }
 
+/// Status and JSON body (`Null` when there is none) of a request, with an
+/// optional bearer token
+async fn call_api(
+    app: &TestApp,
+    token: Option<&str>,
+    method: reqwest::Method,
+    path: &str,
+) -> (u16, serde_json::Value) {
+    let mut request = app
+        .http_client
+        .request(method, format!("{}/api/v1{}", app.base_url(), path));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or_default())
+}
+
+/// A paid order with one item, owned by `customer_id`, for download tests
+async fn insert_paid_order(
+    app: &TestApp,
+    customer_id: Uuid,
+    customer_email: &str,
+    product_id: Uuid,
+) -> (Uuid, Uuid) {
+    let (order_id, item_id) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_id, customer_email, status, payment_status, fulfillment_status, subtotal, total) VALUES ($1, $2, $3, $4, 'confirmed', 'paid', 'pending', 10, 10)",
+    )
+    .bind(order_id)
+    .bind(format!("TEST-DL-{order_id}"))
+    .bind(customer_id)
+    .bind(customer_email)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO order_items (id, order_id, product_id, title, quantity, price, total) VALUES ($1, $2, $3, 'Test ebook', 1, 10, 10)",
+    )
+    .bind(item_id)
+    .bind(order_id)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+    (order_id, item_id)
+}
+
+/// Digital downloads and webhook management are served, each behind the
+/// right auth (none of these routes was mounted before)
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_and_webhook_routes_are_served_with_their_auth() {
+    use reqwest::Method;
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+    let (other, password) = app.create_test_customer().await.unwrap();
+    let other_token = app.login(&other.email, &password).await.unwrap();
+    let product_id = app
+        .create_test_product("Download Test Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+
+    // Creating a download link is for admins
+    let create = format!("/admin/orders/{order_id}/items/{item_id}/downloads");
+    let (status, _) = call_api(&app, Some(&buyer_token), Method::POST, &create).await;
+    assert_eq!(status, 403);
+    let (status, body) = call_api(&app, Some(&admin), Method::POST, &create).await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    // The download records the order's customer (it was left NULL before)
+    let recorded: Option<Uuid> = sqlx::query_scalar(
+        "SELECT customer_id FROM order_item_downloads WHERE download_token = $1",
+    )
+    .bind(&token)
+    .fetch_one(&app.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, Some(buyer.id));
+
+    // The order's downloads: its customer and admins; anyone else sees no order
+    let list = format!("/orders/{order_id}/downloads");
+    let (status, body) = call_api(&app, Some(&buyer_token), Method::GET, &list).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["downloads"][0]["download_token"], token);
+    assert_eq!(
+        call_api(&app, Some(&admin), Method::GET, &list).await.0,
+        200
+    );
+    assert_eq!(
+        call_api(&app, Some(&other_token), Method::GET, &list)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(call_api(&app, None, Method::GET, &list).await.0, 401);
+
+    // The token itself is the credential for its info (and the file)
+    let (status, body) =
+        call_api(&app, None, Method::GET, &format!("/downloads/{token}/info")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["download_count"], 0);
+    let (status, _) = call_api(&app, None, Method::GET, "/downloads/not-a-token/info").await;
+    assert_eq!(status, 404);
+
+    // Webhook management is for admins, under /admin
+    assert_eq!(
+        call_api(&app, Some(&admin), Method::GET, "/admin/webhooks")
+            .await
+            .0,
+        200
+    );
+    let (status, _) = call_api(&app, Some(&buyer_token), Method::GET, "/admin/webhooks").await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        call_api(&app, None, Method::GET, "/admin/webhooks").await.0,
+        401
+    );
+
+    // The old unauthenticated paths are gone
+    assert_eq!(
+        call_api(&app, Some(&admin), Method::GET, "/webhooks")
+            .await
+            .0,
+        404
+    );
+    let (status, _) = call_api(
+        &app,
+        Some(&admin),
+        Method::POST,
+        &format!("/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// Downloads need a paid, unrefunded order: the owner's list and the token
+/// itself both answer 404 while the order is unpaid or refunded, and work
+/// once it is paid. Admins still see the order.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_downloads_require_a_paid_unrefunded_order() {
+    use reqwest::Method;
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+    let product_id = app
+        .create_test_product("Download Paid Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    // A real file so a successful download can stream bytes
+    let file_name = format!("ben-dl-paid-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), b"paid ebook bytes").unwrap();
+    sqlx::query("UPDATE products SET file_url = $1 WHERE id = $2")
+        .bind(&file_name)
+        .bind(product_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let create = format!("/admin/orders/{order_id}/items/{item_id}/downloads");
+    let (status, body) = call_api(&app, Some(&admin), Method::POST, &create).await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+    let list = format!("/orders/{order_id}/downloads");
+    let file = format!("/downloads/{token}");
+
+    // Unpaid: the owner sees no order and the token downloads nothing
+    sqlx::query("UPDATE orders SET payment_status = 'pending', status = 'pending' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_api(&app, Some(&buyer_token), Method::GET, &list)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(call_api(&app, None, Method::GET, &file).await.0, 404);
+    assert_eq!(
+        call_api(&app, Some(&admin), Method::GET, &list).await.0,
+        200
+    );
+
+    // Refunded: same refusal
+    sqlx::query("UPDATE orders SET payment_status = 'refunded', status = 'refunded' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_api(&app, Some(&buyer_token), Method::GET, &list)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(call_api(&app, None, Method::GET, &file).await.0, 404);
+
+    // Paid again: the owner lists and the token serves the file
+    sqlx::query("UPDATE orders SET payment_status = 'paid', status = 'confirmed' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_api(&app, Some(&buyer_token), Method::GET, &list)
+            .await
+            .0,
+        200
+    );
+    let response = app
+        .http_client
+        .get(format!("{}/api/v1{file}", app.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        b"paid ebook bytes"
+    );
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// The download limit is atomic: N+5 parallel requests at limit N produce
+/// exactly N served files and N+5-N refusals, never more (the old
+/// read-then-write let every parallel request through).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_limit_is_atomic_under_parallel_requests() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Race Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let contents = vec![7u8; 1024];
+    let file_name = format!("ben-dl-race-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), &contents).unwrap();
+    sqlx::query(
+        "UPDATE products SET product_type = 'digital', file_url = $1, file_size = $2, download_limit = 3 WHERE id = $3",
+    )
+    .bind(&file_name)
+    .bind(contents.len() as i64)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+    let url = format!("{}/api/v1/downloads/{token}", app.base_url());
+
+    // 8 truly parallel requests at limit 3
+    let get = || {
+        let client = app.http_client.clone();
+        let url = url.clone();
+        async move {
+            let response = client.get(&url).send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.bytes().await.unwrap().to_vec())
+        }
+    };
+    let (a, b, c, d, e, f, g, h) =
+        tokio::join!(get(), get(), get(), get(), get(), get(), get(), get());
+    let results = [a, b, c, d, e, f, g, h];
+    let served: Vec<&(u16, Vec<u8>)> = results.iter().filter(|(s, _)| *s == 200).collect();
+    let refused: Vec<&(u16, Vec<u8>)> = results.iter().filter(|(s, _)| *s == 400).collect();
+    assert_eq!(
+        served.len(),
+        3,
+        "exactly the limit may succeed: {results:?}"
+    );
+    assert_eq!(refused.len(), 5, "the rest are refused: {results:?}");
+    for (_, body) in &served {
+        assert_eq!(body, &contents, "a served download is the whole file");
+    }
+    for (_, body) in &refused {
+        assert_eq!(
+            String::from_utf8_lossy(body),
+            "Download limit reached",
+            "refusals say why"
+        );
+    }
+
+    // The count stopped at the limit; a later request is refused too
+    let (status, body) = call_api(
+        &app,
+        None,
+        reqwest::Method::GET,
+        &format!("/downloads/{token}/info"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["download_count"], 3);
+    assert_eq!(body["downloads_remaining"], 0);
+    let response = app.http_client.get(&url).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// No limit means every parallel request succeeds; an expired link is
+/// refused with its reason and shows as expired in its info.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_without_limit_and_with_expiry() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Unlimited Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let file_name = format!("ben-dl-free-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), b"unlimited bytes").unwrap();
+    sqlx::query("UPDATE products SET file_url = $1 WHERE id = $2")
+        .bind(&file_name)
+        .bind(product_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert!(body["download_limit"].is_null(), "no limit on the product");
+    let token = body["download_token"].as_str().unwrap().to_string();
+    let url = format!("{}/api/v1/downloads/{token}", app.base_url());
+
+    // 6 parallel requests, no limit: all served
+    let get = || {
+        let client = app.http_client.clone();
+        let url = url.clone();
+        async move { client.get(&url).send().await.unwrap().status().as_u16() }
+    };
+    let statuses = tokio::join!(get(), get(), get(), get(), get(), get());
+    let statuses = [
+        statuses.0, statuses.1, statuses.2, statuses.3, statuses.4, statuses.5,
+    ];
+    assert_eq!(statuses, [200; 6], "{statuses:?}");
+    let (_, body) = call_api(
+        &app,
+        None,
+        reqwest::Method::GET,
+        &format!("/downloads/{token}/info"),
+    )
+    .await;
+    assert_eq!(body["download_count"], 6);
+    assert!(body["downloads_remaining"].is_null());
+
+    // Expire the link: refused with its reason, info says expired
+    sqlx::query(
+        "UPDATE order_item_downloads SET expires_at = NOW() - INTERVAL '1 hour' WHERE download_token = $1",
+    )
+    .bind(&token)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+    let response = app.http_client.get(&url).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert_eq!(response.text().await.unwrap(), "Download link has expired");
+    let (_, body) = call_api(
+        &app,
+        None,
+        reqwest::Method::GET,
+        &format!("/downloads/{token}/info"),
+    )
+    .await;
+    assert_eq!(body["is_expired"], true);
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// Test-webhook refuses internal targets before connecting: a URL pointing
+/// at loopback (literal or resolved), and plain http in production mode,
+/// are 400s and the local listener never sees a connection. The old route
+/// fetched any URL and echoed the response body.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_test_webhook_refuses_internal_targets_without_connecting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+
+    // A local listener that counts connections; the guard must refuse
+    // before any request reaches it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    let listener_task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let mut webhook_ids = Vec::new();
+    for url in [
+        format!("http://{target_addr}/hook"),  // http + loopback literal
+        format!("https://{target_addr}/hook"), // loopback literal under https
+        "https://localhost/hook".to_string(),  // resolves to loopback
+        "http://example.com/hook".to_string(), // http in production mode
+    ] {
+        let response = app
+            .http_client
+            .post(format!("{}/api/v1/admin/webhooks", app.base_url()))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({
+                "name": "ssrf-test",
+                "url": url,
+                "events": ["order.paid"],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "create {url}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        webhook_ids.push(body["id"].as_str().unwrap().to_string());
+    }
+
+    // Every test delivery is refused as a client error, with a reason
+    for id in &webhook_ids {
+        let response = app
+            .http_client
+            .post(format!(
+                "{}/api/v1/admin/webhooks/{id}/test",
+                app.base_url()
+            ))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({ "event_type": "order.paid" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400, "test {id}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Validation error"),
+            "{body}"
+        );
+        assert!(
+            body.get("response_body").is_none(),
+            "no body is ever echoed"
+        );
+    }
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "the guard must refuse before connecting"
+    );
+
+    // An unsubscribed event is a client error; an unknown webhook is 404;
+    // a customer cannot test webhooks at all
+    let id = &webhook_ids[0];
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/admin/webhooks/{id}/test",
+            app.base_url()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "event_type": "order.shipped" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/admin/webhooks/{}/test",
+            app.base_url(),
+            Uuid::new_v4()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "event_type": "order.paid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/admin/webhooks/{id}/test",
+            app.base_url()
+        ))
+        .bearer_auth(&buyer_token)
+        .json(&serde_json::json!({ "event_type": "order.paid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+
+    listener_task.abort();
+    for id in &webhook_ids {
+        sqlx::query("DELETE FROM webhook_deliveries WHERE webhook_id = $1::uuid")
+            .bind(id)
+            .execute(&app.db_pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM webhooks WHERE id = $1::uuid")
+            .bind(id)
+            .execute(&app.db_pool)
+            .await
+            .ok();
+    }
+    app.cleanup().await.ok();
+}
+
 /// Sign-ups racing for one e-mail: one account is created, the others are
 /// refused as a client error (no server error)
 #[tokio::test]

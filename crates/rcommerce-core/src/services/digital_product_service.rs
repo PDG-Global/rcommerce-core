@@ -73,49 +73,74 @@ impl DigitalProductService {
     }
 
     /// Validate and record a download
+    ///
+    /// The limit, expiry and order-payment gate is ONE atomic UPDATE: the
+    /// count is incremented only while it is under the limit, the link is
+    /// unexpired, and the order is paid and not refunded. Parallel requests
+    /// cannot read-then-write past the limit. The count is consumed before
+    /// any bytes or a signed URL are served.
     pub async fn record_download(&self, token: &str) -> Result<DownloadResponse> {
-        let mut download = self
-            .get_download_by_token(token)
-            .await?
-            .ok_or_else(|| Error::not_found("Download not found"))?;
+        let updated = sqlx::query_as::<_, OrderItemDownload>(
+            r#"
+            UPDATE order_item_downloads d
+            SET download_count = d.download_count + 1, updated_at = NOW()
+            WHERE d.download_token = $1
+              AND (d.download_limit IS NULL OR d.download_count < d.download_limit)
+              AND (d.expires_at IS NULL OR d.expires_at > NOW())
+              AND EXISTS (
+                  SELECT 1 FROM order_items oi
+                  JOIN orders o ON o.id = oi.order_id
+                  WHERE oi.id = d.order_item_id
+                    AND o.payment_status = 'paid'
+                    AND o.status <> 'refunded'
+              )
+            RETURNING d.*
+            "#,
+        )
+        .bind(token)
+        .fetch_optional(self.db.pool())
+        .await?;
 
-        // Check if expired
-        if let Some(expires_at) = download.expires_at {
-            if Utc::now() > expires_at {
-                return Err(Error::validation("Download link has expired"));
+        let download = match updated {
+            Some(download) => download,
+            None => {
+                // The gate refused (or the token is unknown). Classify the
+                // refusal with a read — no write depends on it.
+                return Err(match self.get_download_by_token(token).await? {
+                    None => Error::not_found("Download not found"),
+                    Some(download) => {
+                        if download
+                            .expires_at
+                            .is_some_and(|expires_at| Utc::now() > expires_at)
+                        {
+                            Error::validation("Download link has expired")
+                        } else if download
+                            .download_limit
+                            .is_some_and(|limit| download.download_count >= limit)
+                        {
+                            Error::validation("Download limit reached")
+                        } else {
+                            // The order is not paid, is refunded, or is gone:
+                            // the link answers as a missing one.
+                            Error::not_found("Download not found")
+                        }
+                    }
+                });
             }
-        }
-
-        // Check download limit
-        if let Some(limit) = download.download_limit {
-            if download.download_count >= limit {
-                return Err(Error::validation("Download limit reached"));
-            }
-        }
+        };
 
         // Get order item and product details
         let order_item = sqlx::query_as::<_, OrderItem>("SELECT * FROM order_items WHERE id = $1")
             .bind(download.order_item_id)
-            .fetch_one(self.db.pool())
-            .await?;
+            .fetch_optional(self.db.pool())
+            .await?
+            .ok_or_else(|| Error::not_found("Order item not found"))?;
 
         let product = sqlx::query_as::<_, Product>("SELECT * FROM products WHERE id = $1")
             .bind(order_item.product_id)
-            .fetch_one(self.db.pool())
-            .await?;
-
-        // Update download count
-        download.download_count += 1;
-        download.updated_at = Utc::now();
-
-        sqlx::query(
-            "UPDATE order_item_downloads SET download_count = $1, updated_at = $2 WHERE id = $3",
-        )
-        .bind(download.download_count)
-        .bind(download.updated_at)
-        .bind(download.id)
-        .execute(self.db.pool())
-        .await?;
+            .fetch_optional(self.db.pool())
+            .await?
+            .ok_or_else(|| Error::not_found("Product not found"))?;
 
         // Generate download URL
         let file_url = product
@@ -129,6 +154,7 @@ impl DigitalProductService {
 
         Ok(DownloadResponse {
             download_url,
+            storage_path: file_url,
             file_name: product.title.clone(),
             file_size: product.file_size.unwrap_or(0),
             expires_at,

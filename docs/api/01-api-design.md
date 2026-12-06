@@ -564,16 +564,39 @@ and production uses `test_mode = false`.
 ### Webhook Management ✅ Fully Implemented
 
 Manage outgoing webhooks for event notifications to external systems.
+Admin only; `/v1/webhooks/:gateway` stays the endpoint that receives payment
+provider webhooks.
 
 ```
-GET    /v1/webhooks                 # List all webhooks
-POST   /v1/webhooks                 # Create new webhook
-GET    /v1/webhooks/:id             # Get webhook details
-PUT    /v1/webhooks/:id             # Update webhook
-DELETE /v1/webhooks/:id             # Delete webhook
-POST   /v1/webhooks/:id/test        # Test webhook delivery
-GET    /v1/webhooks/:id/deliveries  # Get delivery history
+GET    /v1/admin/webhooks                 # List all webhooks
+POST   /v1/admin/webhooks                 # Create new webhook
+GET    /v1/admin/webhooks/:id             # Get webhook details
+PUT    /v1/admin/webhooks/:id             # Update webhook
+DELETE /v1/admin/webhooks/:id             # Delete webhook
+POST   /v1/admin/webhooks/:id/test        # Test webhook delivery
+GET    /v1/admin/webhooks/:id/deliveries  # Get delivery history
 ```
+
+Test deliveries are SSRF-hardened: https only (http only when
+`payment.test_mode` is on), internal addresses (loopback, private,
+link-local, CGNAT, ULA, multicast, unspecified, IPv4-mapped) are refused
+before connecting, the connection is pinned to the checked address, no
+redirects are followed, and the answer carries only the status code and
+latency — never the response body.
+
+### Digital Downloads
+
+```
+GET    /v1/downloads/:token                                # Download the file (the token is the credential)
+GET    /v1/downloads/:token/info                           # Count, limit and expiry of a download
+GET    /v1/orders/:id/downloads                            # An order's downloads (its customer, or an admin)
+POST   /v1/admin/orders/:id/items/:item_id/downloads       # New download link for an order item (admin)
+```
+
+The customer-facing list requires a paid, unrefunded order owned by the
+caller; anything else answers 404. The download count is incremented
+atomically, so parallel requests cannot exceed the product's download
+limit; expired and exhausted links answer 400.
 
 **Webhook Events:**
 - `order.created` - New order placed
