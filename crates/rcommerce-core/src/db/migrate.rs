@@ -219,6 +219,11 @@ impl Migrator {
                 "pack_size",
                 include_str!("../../migrations/024_pack_size.sql"),
             ),
+            (
+                25,
+                "reservation_fulfilled_status",
+                include_str!("../../migrations/025_reservation_fulfilled_status.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {
