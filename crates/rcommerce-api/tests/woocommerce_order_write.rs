@@ -642,6 +642,11 @@ async fn customer_key_cannot_touch_anothers_order() -> anyhow::Result<()> {
         status, 403,
         "a customer key must not update another customer's order"
     );
+    assert_eq!(
+        app.order_status(order_id).await?,
+        "confirmed",
+        "and the refused write must not have landed"
+    );
     Ok(())
 }
 
@@ -662,6 +667,11 @@ async fn products_admin_is_not_an_order_admin() -> anyhow::Result<()> {
     assert_eq!(
         status, 403,
         "a resource admin must not bypass order ownership"
+    );
+    assert_eq!(
+        app.order_status(order_id).await?,
+        "confirmed",
+        "and the refused write must not have landed"
     );
     Ok(())
 }
