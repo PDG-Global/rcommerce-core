@@ -706,7 +706,7 @@ impl TestHarness {
                 }),
             )
             .route(
-                "/carts/:cart_id/items",
+                "/carts/{cart_id}/items",
                 axum::routing::post(|| async {
                     axum::Json(serde_json::json!({
                         "id": "item-123",

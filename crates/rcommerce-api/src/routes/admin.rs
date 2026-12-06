@@ -115,6 +115,6 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/stats", get(get_stats))
         .route("/admin/api-keys", get(list_api_keys))
-        .route("/admin/orders/:id", patch(set_order_test_flag))
+        .route("/admin/orders/{id}", patch(set_order_test_flag))
         .merge(products::router())
 }

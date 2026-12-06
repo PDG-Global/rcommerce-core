@@ -540,13 +540,13 @@ pub fn router() -> Router<AppState> {
         .route("/subscriptions", post(create_subscription))
         .route("/subscriptions/mine", get(my_subscriptions))
         .route("/subscriptions/consents", post(create_consent))
-        .route("/subscriptions/:id", get(get_subscription))
-        .route("/subscriptions/:id", put(update_subscription))
-        .route("/subscriptions/:id/cancel", post(cancel_subscription))
-        .route("/subscriptions/:id/pause", post(pause_subscription))
-        .route("/subscriptions/:id/resume", post(resume_subscription))
+        .route("/subscriptions/{id}", get(get_subscription))
+        .route("/subscriptions/{id}", put(update_subscription))
+        .route("/subscriptions/{id}/cancel", post(cancel_subscription))
+        .route("/subscriptions/{id}/pause", post(pause_subscription))
+        .route("/subscriptions/{id}/resume", post(resume_subscription))
         .route(
-            "/subscriptions/:id/invoices",
+            "/subscriptions/{id}/invoices",
             get(get_subscription_invoices),
         )
 }
