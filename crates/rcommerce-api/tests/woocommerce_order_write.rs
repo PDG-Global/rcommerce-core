@@ -1123,3 +1123,25 @@ async fn unpaid_order_tracking_push_is_refused() -> anyhow::Result<()> {
     assert_eq!(count.0, 0, "the refused push created no tracking row");
     Ok(())
 }
+
+#[tokio::test]
+async fn tracking_push_for_an_unknown_order_404s_without_writing() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+    // A numeric id no order maps to
+    let (status, body) = app.wc_create_tracking(9_999_999, &erp).await?;
+    assert_eq!(status, 404, "an unknown order id is a 404: {body}");
+    assert_eq!(body["code"].as_str(), Some("woocommerce_rest_invalid_id"));
+    let count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM shipment_tracking WHERE order_id = $1")
+            .bind(9_999_999_i64)
+            .fetch_one(&app.db_pool)
+            .await?;
+    assert_eq!(
+        count.0, 0,
+        "no tracking row is written for an unknown order"
+    );
+    Ok(())
+}
