@@ -4,7 +4,10 @@ use validator::Validate;
 use crate::{
     middleware::rate_limit::RateLimitError,
     models::{CreateProductReviewRequest, ProductReview, ProductReviewSummary},
-    repository::{postgres::review_repository::NewProductReview, PostgresProductReviewRepository},
+    repository::{
+        postgres::review_repository::{NewProductReview, ReviewableOrder},
+        PostgresProductReviewRepository,
+    },
     Error, Result,
 };
 
@@ -141,7 +144,7 @@ impl ReviewService {
         &self,
         product_id: Uuid,
         customer_id: Uuid,
-    ) -> Result<Vec<Uuid>> {
+    ) -> Result<Vec<ReviewableOrder>> {
         self.repository
             .find_reviewable_orders(customer_id, product_id)
             .await

@@ -147,11 +147,11 @@ pub async fn list_reviewable_orders(
         return Err(Error::not_found("Product not found"));
     }
 
-    let order_ids = review_service(&state)
+    let orders = review_service(&state)
         .list_reviewable_orders(product_id, auth.customer_id)
         .await?;
 
-    Ok(Json(serde_json::json!({ "order_ids": order_ids })))
+    Ok(Json(serde_json::json!({ "orders": orders })))
 }
 
 /// POST /api/v1/admin/products/:id/reviews/:review_id/approve - Approve a review

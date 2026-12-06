@@ -7,9 +7,8 @@
 -- Moderation: new storefront submissions are inserted with status 'pending'
 -- (moderation default-on), and the column default flips to 'pending' so a
 -- bare SQL insert can never auto-publish. The WooCommerce importer sets its
--- status explicitly and is unaffected. Existing
--- import paths do not silently change behaviour; the application inserts
--- 'pending' explicitly.
+-- status explicitly ('approved') and is unaffected, so existing import paths
+-- do not silently change behaviour.
 
 ALTER TABLE product_reviews
     ADD COLUMN IF NOT EXISTS order_id UUID REFERENCES orders(id) ON DELETE SET NULL;
