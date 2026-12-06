@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- CORS configuration fixes (redo of the CORS half of tranKILL's #34; the
+  cost_price half already landed): a `[server.cors]` section that sets
+  `allowed_origins` but omits `allowed_methods` or `allowed_headers` now keeps
+  the documented defaults instead of empty lists that failed every preflight;
+  and `enabled = false` is actually read — it sends no CORS headers, so
+  browsers refuse every cross-origin request (same-origin and non-browser
+  clients are unaffected). Pinned by a config test and real preflight tests
+  through the layer.
+
 - Sessions for refresh tokens: each login opens a session, every refresh
   token works once and is rotated, and presenting a used token ends the
   session (a copied token and the original both stop working). Pre-upgrade
