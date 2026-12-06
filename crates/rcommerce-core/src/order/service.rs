@@ -1564,11 +1564,6 @@ struct RefundablePaymentRow {
     currency_text: String,
 }
 
-/// Map a lifecycle order status to its database enum label.
-///
-/// The lifecycle enum uses American spelling (`Canceled`) while the Postgres
-/// `order_status` enum uses British spelling (`cancelled`); always persist the
-/// database label.
 #[async_trait::async_trait]
 impl crate::services::Service for OrderService {
     async fn health_check(&self) -> Result<()> {
