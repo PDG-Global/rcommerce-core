@@ -6,7 +6,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    models::{AddToCartInput, Cart, CartItem, UpdateCartItemInput},
+    models::{AddToCartInput, Cart, CartItem, UpdateCartItemInput, MAX_CART_LINE_QUANTITY},
     repository::{CouponRepository, Database},
     services::{
         cart_service::{BundleCartDetails, ProductDetails},
@@ -59,6 +59,7 @@ impl PostgresCartMutation {
             .map_or(0, |item| item.quantity)
             .checked_add(input.quantity)
             .ok_or_else(|| Error::validation("Quantity is too large"))?;
+        ensure_line_cap(requested, &product_details.title)?;
         ensure_stock(
             &mut tx,
             input.product_id,
@@ -137,6 +138,9 @@ impl PostgresCartMutation {
             .map_or(0, |item| item.quantity)
             .checked_add(quantity)
             .ok_or_else(|| Error::validation("Quantity is too large"))?;
+        // The cap counts bundles ordered, not the component units they
+        // expand to (a 16-set pack may legitimately put 800 sets in the cart).
+        ensure_line_cap(parent_quantity, &bundle_details.title)?;
 
         for component in &bundle_details.components {
             if component.quantity <= 0 {
@@ -158,13 +162,15 @@ impl PostgresCartMutation {
                 .map_or(0, |item| item.quantity)
                 .checked_add(increment)
                 .ok_or_else(|| Error::validation("Bundle component quantity is too large"))?;
+            // Name what the customer ordered (the bundle), never the short
+            // component: which component is low is itself a stock signal.
             ensure_stock(
                 &mut tx,
                 component.product_id,
                 None,
                 requested,
                 1,
-                &component.title,
+                &bundle_details.title,
             )
             .await?;
         }
@@ -300,6 +306,7 @@ impl PostgresCartMutation {
                 if original.quantity <= 0 {
                     return Err(Error::internal("Bundle parent has an invalid quantity"));
                 }
+                ensure_line_cap(input.quantity, &item.title)?;
                 for child in children {
                     if child.quantity % original.quantity != 0 {
                         return Err(Error::internal("Bundle component quantity is inconsistent"));
@@ -310,13 +317,14 @@ impl PostgresCartMutation {
                     })?;
                     // Bundle components reserve stock in units of the component
                     // product; pack multipliers apply to standalone lines only.
+                    // The refusal names the bundle the customer is updating.
                     ensure_stock(
                         &mut tx,
                         child.product_id,
                         child.variant_id,
                         requested,
                         1,
-                        &child.title,
+                        &item.title,
                     )
                     .await?;
                 }
@@ -331,6 +339,7 @@ impl PostgresCartMutation {
         } else if input.quantity > 0 {
             // Regular line: quantity counts packs; convert inside this same
             // locked transaction using the CURRENT stored pack size.
+            ensure_line_cap(input.quantity, &item.title)?;
             let pack_size = line_pack_size(&mut tx, item.product_id, item.variant_id).await?;
             ensure_stock(
                 &mut tx,
@@ -560,6 +569,20 @@ async fn update_quantity(
     .bind(total)
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// The per-line order cap, checked before any stock lookup so the
+/// accept/refuse boundary is a fixed policy number, never the on-hand level.
+/// `quantity` is what the customer orders (packs / bundles), not the units a
+/// bundle expands to. The message carries the policy number only — no stock.
+fn ensure_line_cap(quantity: i32, title: &str) -> Result<()> {
+    if quantity > MAX_CART_LINE_QUANTITY {
+        return Err(Error::validation(format!(
+            "You can order up to {} of '{}' at a time",
+            MAX_CART_LINE_QUANTITY, title
+        )));
+    }
+    Ok(())
 }
 
 async fn ensure_stock(

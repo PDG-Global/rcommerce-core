@@ -6,6 +6,9 @@ import { visibleItems, visibleItemCount } from '../lib/bundles';
 export default function CartDrawer() {
   const [isOpen, setIsOpen] = useState(false);
   const [cart, setCart] = useState<Cart | null>(null);
+  // Per-row refusal messages (stock / order cap): a failed quantity update
+  // must never fail silently — the customer sees the API's reason.
+  const [updateErrors, setUpdateErrors] = useState<Record<string, string>>({});
 
   const refreshCart = async () => {
     const c = await getOrCreateCart();
@@ -38,12 +41,25 @@ export default function CartDrawer() {
 
   const handleUpdate = async (itemId: string, qty: number) => {
     if (!cart) return;
-    if (qty <= 0) {
-      await removeCartItem(cart.id, itemId);
-    } else {
-      await updateCartItem(cart.id, itemId, qty);
+    setUpdateErrors((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    try {
+      if (qty <= 0) {
+        await removeCartItem(cart.id, itemId);
+      } else {
+        await updateCartItem(cart.id, itemId, qty);
+      }
+      await refreshCart();
+    } catch (err: any) {
+      setUpdateErrors((prev) => ({
+        ...prev,
+        [itemId]: err?.message || 'Could not update the quantity',
+      }));
     }
-    await refreshCart();
   };
 
   const items = visibleItems(cart?.items);
@@ -110,6 +126,9 @@ export default function CartDrawer() {
                             Remove
                           </button>
                         </div>
+                        {updateErrors[item.id] && (
+                          <p role="alert" className="mt-1 text-xs text-rcommerce-danger">{updateErrors[item.id]}</p>
+                        )}
                       </div>
                       <div className="text-sm font-semibold text-rcommerce-900 whitespace-nowrap">
                         {cart.currency} {formatMoney(item.total)}

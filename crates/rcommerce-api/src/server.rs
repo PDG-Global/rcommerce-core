@@ -1270,6 +1270,7 @@ fn spawn_state_cleanup(app_state: &AppState) {
     let login_throttle = app_state.login_throttle.clone();
     let auth_limiter = app_state.auth_rate_limiter.clone();
     let contact_limiter = app_state.contact_rate_limiter.clone();
+    let cart_limiter = app_state.cart_rate_limiter.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -1277,6 +1278,7 @@ fn spawn_state_cleanup(app_state: &AppState) {
             login_throttle.cleanup();
             auth_limiter.cleanup().await;
             contact_limiter.cleanup().await;
+            cart_limiter.cleanup().await;
         }
     });
 }

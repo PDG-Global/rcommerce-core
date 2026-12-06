@@ -22,7 +22,12 @@ use rcommerce_core::services::{PaginationInfo, PaginationParams};
 pub async fn list_products(
     State(state): State<AppState>,
     Query(params): Query<ListProductsParams>,
+    // Set by optional_auth_middleware; absent (anonymous) when a router mounts
+    // this route without it. Admins keep exact counts in the listing, like
+    // the detail view; everyone else gets the in-stock flag only.
+    auth: Option<Extension<Option<JwtAuth>>>,
 ) -> Json<serde_json::Value> {
+    let is_admin = cost_price_visible(auth.and_then(|Extension(auth)| auth).as_ref());
     let category_filter = if let Some(category_slug) = params.category.as_deref() {
         let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
         match cat_repo.get_by_slug(category_slug).await {
@@ -64,7 +69,7 @@ pub async fn list_products(
         }
     };
 
-    let cards = ProductCards::load(&state, &product_list.products).await;
+    let cards = ProductCards::load(&state, &product_list.products, is_admin).await;
     let products = cards.into_cards(product_list.products);
     Json(product_list_json(products, &product_list.pagination))
 }
@@ -108,18 +113,34 @@ struct ProductCards {
     /// Sellable units per (product, variant) from inventory_levels — the
     /// cart's source. Public cards expose only the in-stock flag, never a count.
     stock: HashMap<(Uuid, Option<Uuid>), i32>,
+    /// Staff-only: exact counts in the listing (same rule as the detail view).
+    is_admin: bool,
+    /// Staff-only derived bundle counts (legacy counters, like admin detail).
+    bundle_counts: HashMap<Uuid, i32>,
 }
 
 impl ProductCards {
-    async fn load(state: &AppState, products: &[Product]) -> Self {
+    async fn load(state: &AppState, products: &[Product], is_admin: bool) -> Self {
         let ids: Vec<Uuid> = products.iter().map(|p| p.id).collect();
         let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
-        let (images, categories, reviews, bundle_purchasable, stock) = tokio::join!(
+        let bundle_ids: Vec<Uuid> = products
+            .iter()
+            .filter(|p| matches!(p.product_type, rcommerce_core::models::ProductType::Bundle))
+            .map(|p| p.id)
+            .collect();
+        let (images, categories, reviews, bundle_purchasable, stock, bundle_counts) = tokio::join!(
             state.product_service.repository.find_first_images(&ids),
             cat_repo.categories_for_products(&ids),
             review_aggregates(state, &ids),
             bundle_purchasable(state, products),
             state.inventory_service.available_stock_many(&ids),
+            async {
+                if is_admin {
+                    state.bundle_service.available_stock_many(&bundle_ids).await
+                } else {
+                    Ok(HashMap::new())
+                }
+            },
         );
         Self {
             images: or_empty(images, "product images"),
@@ -128,6 +149,11 @@ impl ProductCards {
             bundle_purchasable: or_empty(bundle_purchasable, "bundle purchasability"),
             stock: stock.unwrap_or_else(|e| {
                 tracing::error!("Failed to load availability: {}", e);
+                HashMap::new()
+            }),
+            is_admin,
+            bundle_counts: bundle_counts.unwrap_or_else(|e| {
+                tracing::error!("Failed to load bundle stock: {}", e);
                 HashMap::new()
             }),
         }
@@ -144,7 +170,7 @@ impl ProductCards {
         let (average_rating, review_count) = self.reviews.get(&p.id).copied().unwrap_or((0.0, 0));
         let in_stock =
             product_in_stock(p.id, p.product_type, &self.bundle_purchasable, &self.stock);
-        serde_json::json!({
+        let mut card = serde_json::json!({
             "id": p.id,
             "title": p.title,
             "slug": p.slug,
@@ -161,7 +187,21 @@ impl ProductCards {
             "average_rating": average_rating,
             "review_count": review_count,
             "created_at": p.created_at
-        })
+        });
+        if self.is_admin {
+            // Staff keep exact counts (same rule as cost_price / admin detail):
+            // bundles show the derived count, everything else the stored one.
+            let count = if matches!(p.product_type, rcommerce_core::models::ProductType::Bundle) {
+                self.bundle_counts
+                    .get(&p.id)
+                    .copied()
+                    .unwrap_or(p.inventory_quantity)
+            } else {
+                p.inventory_quantity
+            };
+            card["inventory_quantity"] = serde_json::json!(count);
+        }
+        card
     }
 }
 
@@ -176,15 +216,24 @@ fn product_in_stock(
     bundle_purchasable: &HashMap<Uuid, bool>,
     stock: &HashMap<(Uuid, Option<Uuid>), i32>,
 ) -> bool {
-    if matches!(product_type, rcommerce_core::models::ProductType::Bundle) {
-        return bundle_purchasable.get(&id).copied().unwrap_or(false);
+    match product_type {
+        rcommerce_core::models::ProductType::Bundle => {
+            bundle_purchasable.get(&id).copied().unwrap_or(false)
+        }
+        // A variable product is purchasable when any VARIANT has stock — the
+        // cart gates each selected variant's own rows.
+        rcommerce_core::models::ProductType::Variable => {
+            stock
+                .iter()
+                .filter(|((pid, vid), _)| *pid == id && vid.is_some())
+                .map(|(_, n)| i64::from(*n))
+                .sum::<i64>()
+                > 0
+        }
+        // Everything else is added with no variant: the cart gates the
+        // no-variant rows only, so stray variant rows must not flip the flag.
+        _ => stock.get(&(id, None)).copied().unwrap_or(0) > 0,
     }
-    stock
-        .iter()
-        .filter(|((pid, _), _)| *pid == id)
-        .map(|(_, n)| i64::from(*n))
-        .sum::<i64>()
-        > 0
 }
 
 /// Cart-truthful purchasability of the bundles among the products:

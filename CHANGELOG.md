@@ -13,6 +13,19 @@
   ("Not enough stock for '…'").
 - The storefront shows only "In stock" / "Out of stock"; the Google
   shopping feed's availability follows the same flag.
+- Cart lines are capped at 50 ordered units per product (packs count as
+  packs, bundles as bundles ordered — component units are exempt), on add
+  and update, before any stock lookup: "You can order up to 50 of '…' at
+  a time". The accept/refuse boundary is a fixed policy number, so
+  binary-search probing can no longer recover exact stock above the cap.
+  Bundle stock refusals name what was ordered, never the short component.
+- Cart add/update share a per-IP budget of 30 requests/minute (429 beyond
+  it), independent of the cart — fresh guest carts do not reset it.
+- The admin product listing keeps exact counts (like the admin detail);
+  the public listing's in-stock flag for simple products now reads only
+  the no-variant inventory rows, matching the cart gate.
+- The storefront cart page and drawer show the API's refusal message on
+  the row when a quantity update fails, instead of failing silently.
 
 ## 0.2.3 — 2026-12-06
 
