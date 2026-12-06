@@ -4,7 +4,7 @@ This guide helps developers understand how to set up, develop, test, and contrib
 
 ## Prerequisites
 
-- **Rust 1.89+** (install from [rustup.rs](https://rustup.rs/))
+- **Rust 1.94+** (install from [rustup.rs](https://rustup.rs/))
 - **PostgreSQL 13+**
 - **Redis 6+** (optional, for caching)
 - **Node.js 16+** (for frontend tooling, optional)

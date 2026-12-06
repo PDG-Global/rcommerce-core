@@ -8,6 +8,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::models::{
@@ -16,6 +17,29 @@ use crate::models::{
     UpdateSubscriptionRequest,
 };
 use crate::{Error, Result};
+
+/// Adds the conditions of `filter` to a subscriptions query, each value bound
+/// as a parameter rather than interpolated into the SQL text.
+fn push_filter(query: &mut QueryBuilder<Postgres>, filter: &SubscriptionFilter) {
+    if let Some(customer_id) = filter.customer_id {
+        query.push(" AND customer_id = ").push_bind(customer_id);
+    }
+    if let Some(product_id) = filter.product_id {
+        query.push(" AND product_id = ").push_bind(product_id);
+    }
+    if let Some(status) = filter.status {
+        query.push(" AND status = ").push_bind(status);
+    }
+    if let Some(gateway) = &filter.gateway {
+        query.push(" AND gateway = ").push_bind(gateway.clone());
+    }
+    if let Some(before) = filter.billing_before {
+        query.push(" AND next_billing_at <= ").push_bind(before);
+    }
+    if let Some(after) = filter.billing_after {
+        query.push(" AND next_billing_at >= ").push_bind(after);
+    }
+}
 
 /// Subscription repository trait for database operations
 #[async_trait]
@@ -240,33 +264,16 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
     ) -> Result<Vec<Subscription>> {
         let offset = (page - 1) * per_page;
 
-        let mut query = String::from("SELECT * FROM subscriptions WHERE 1=1");
+        let mut query = QueryBuilder::new("SELECT * FROM subscriptions WHERE 1=1");
+        push_filter(&mut query, filter);
+        query
+            .push(" ORDER BY created_at DESC LIMIT ")
+            .push_bind(per_page)
+            .push(" OFFSET ")
+            .push_bind(offset);
 
-        if let Some(customer_id) = filter.customer_id {
-            query.push_str(&format!(" AND customer_id = '{}'", customer_id));
-        }
-        if let Some(product_id) = filter.product_id {
-            query.push_str(&format!(" AND product_id = '{}'", product_id));
-        }
-        if let Some(status) = filter.status {
-            query.push_str(&format!(" AND status = '{:?}'", status));
-        }
-        if let Some(gateway) = &filter.gateway {
-            query.push_str(&format!(" AND gateway = '{}'", gateway));
-        }
-        if let Some(before) = filter.billing_before {
-            query.push_str(&format!(" AND next_billing_at <= '{}'", before));
-        }
-        if let Some(after) = filter.billing_after {
-            query.push_str(&format!(" AND next_billing_at >= '{}'", after));
-        }
-
-        query.push_str(&format!(
-            " ORDER BY created_at DESC LIMIT {} OFFSET {}",
-            per_page, offset
-        ));
-
-        let subscriptions = sqlx::query_as::<_, Subscription>(&query)
+        let subscriptions = query
+            .build_query_as::<Subscription>()
             .fetch_all(&self.pool)
             .await
             .map_err(Error::Database)?;
@@ -275,16 +282,11 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
     }
 
     async fn count(&self, filter: &SubscriptionFilter) -> Result<i64> {
-        let mut query = String::from("SELECT COUNT(*) FROM subscriptions WHERE 1=1");
+        let mut query = QueryBuilder::new("SELECT COUNT(*) FROM subscriptions WHERE 1=1");
+        push_filter(&mut query, filter);
 
-        if let Some(customer_id) = filter.customer_id {
-            query.push_str(&format!(" AND customer_id = '{}'", customer_id));
-        }
-        if let Some(status) = filter.status {
-            query.push_str(&format!(" AND status = '{:?}'", status));
-        }
-
-        let count: i64 = sqlx::query_scalar(&query)
+        let count: i64 = query
+            .build_query_scalar()
             .fetch_one(&self.pool)
             .await
             .map_err(Error::Database)?;
@@ -392,16 +394,15 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
         customer_id: Uuid,
         status: Option<SubscriptionStatus>,
     ) -> Result<Vec<Subscription>> {
-        let mut query = String::from("SELECT * FROM subscriptions WHERE customer_id = $1");
-
+        let mut query = QueryBuilder::new("SELECT * FROM subscriptions WHERE customer_id = ");
+        query.push_bind(customer_id);
         if let Some(s) = status {
-            query.push_str(&format!(" AND status = '{:?}'", s));
+            query.push(" AND status = ").push_bind(s);
         }
+        query.push(" ORDER BY created_at DESC");
 
-        query.push_str(" ORDER BY created_at DESC");
-
-        let subscriptions = sqlx::query_as::<_, Subscription>(&query)
-            .bind(customer_id)
+        let subscriptions = query
+            .build_query_as::<Subscription>()
             .fetch_all(&self.pool)
             .await
             .map_err(Error::Database)?;
@@ -740,5 +741,175 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
             .map_err(Error::Database)?;
 
         Ok(email)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; in CI a
+    /// missing database is a failure, not a skip (crate::skip_db_test).
+    async fn test_pool() -> Option<sqlx::PgPool> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
+                return None;
+            }
+        };
+        if let Err(e) = crate::ensure_test_migrations(&pool).await {
+            crate::skip_db_test(format!("migration failed: {e}"));
+            return None;
+        }
+        Some(pool)
+    }
+
+    /// The status filters bind the enum itself, not its Debug spelling as
+    /// text: `subscription_status = text` does not exist in Postgres (42883),
+    /// so every filtered list/count used to 500. `PastDue` also proves the
+    /// snake_case encoding ('past_due'), which neither `{:?}` ("PastDue")
+    /// nor a lowercased Debug ("pastdue") produces.
+    #[tokio::test]
+    async fn subscription_status_filters_bind_the_enum_not_text() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let customer_id = Uuid::new_v4();
+        let product_id = Uuid::new_v4();
+        let mut order_id = Uuid::new_v4();
+        let mark = customer_id.simple().to_string()[..8].to_string();
+
+        sqlx::query("INSERT INTO customers (id, email, first_name, last_name, currency) VALUES ($1, $2, 'Sub', 'Filter', 'USD')")
+            .bind(customer_id)
+            .bind(format!("subfilter-{mark}@example.com"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, 'Sub Filter', $2, 10, 100)")
+            .bind(product_id)
+            .bind(format!("subfilter-{mark}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        // one subscription per order (idx_subscriptions_order_id_unique)
+        let mut ids = Vec::new();
+        let mut order_ids = Vec::new();
+        for status in ["active", "past_due", "trialing"] {
+            let id = Uuid::new_v4();
+            ids.push(id);
+            order_ids.push(order_id);
+            sqlx::query("INSERT INTO orders (id, order_number, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) VALUES ($1, $2, 'subfilter@example.com', 'USD', 10, 10, 'confirmed', 'paid', 'pending')")
+                .bind(order_id)
+                .bind(format!("SUBF-{mark}-{status}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO subscriptions (id, customer_id, order_id, product_id, status, interval, amount, next_billing_at) VALUES ($1, $2, $3, $4, $5::subscription_status, 'monthly', 10, NOW() + INTERVAL '1 day')")
+                .bind(id)
+                .bind(customer_id)
+                .bind(order_id)
+                .bind(product_id)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+            order_id = Uuid::new_v4();
+        }
+        let (active_id, past_due_id, trialing_id) = (ids[0], ids[1], ids[2]);
+
+        let repo = PostgresSubscriptionRepository::new(pool.clone());
+        let filter = |status: Option<SubscriptionStatus>| SubscriptionFilter {
+            customer_id: Some(customer_id),
+            status,
+            ..Default::default()
+        };
+
+        // list() through push_filter
+        let found = repo
+            .list(&filter(Some(SubscriptionStatus::PastDue)), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, past_due_id);
+        assert_eq!(found[0].status, SubscriptionStatus::PastDue);
+
+        // count() applies the same filter
+        assert_eq!(
+            repo.count(&filter(Some(SubscriptionStatus::PastDue)))
+                .await
+                .unwrap(),
+            1
+        );
+
+        // a status with no rows is empty, not an error
+        assert!(repo
+            .list(&filter(Some(SubscriptionStatus::Expired)), 1, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            repo.count(&filter(Some(SubscriptionStatus::Expired)))
+                .await
+                .unwrap(),
+            0
+        );
+
+        // status-only filter (no customer) still binds the enum
+        let trialing = repo
+            .list(
+                &SubscriptionFilter {
+                    status: Some(SubscriptionStatus::Trialing),
+                    ..Default::default()
+                },
+                1,
+                200,
+            )
+            .await
+            .unwrap();
+        assert!(trialing.iter().any(|s| s.id == trialing_id));
+
+        // list_by_customer, with and without a status
+        let by_customer = repo
+            .list_by_customer(customer_id, Some(SubscriptionStatus::Active))
+            .await
+            .unwrap();
+        assert_eq!(by_customer.len(), 1);
+        assert_eq!(by_customer[0].id, active_id);
+        assert_eq!(
+            repo.list_by_customer(customer_id, None)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // cleanup
+        sqlx::query("DELETE FROM subscriptions WHERE customer_id = $1")
+            .bind(customer_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM orders WHERE id = ANY($1)")
+            .bind(&order_ids)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM products WHERE id = $1")
+            .bind(product_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM customers WHERE id = $1")
+            .bind(customer_id)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

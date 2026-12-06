@@ -809,7 +809,12 @@ async fn drift_report_lists_paid_orders_whose_claims_never_committed() {
         if stmt.trim().is_empty() {
             continue;
         }
-        rows.extend(sqlx::raw_sql(stmt).fetch_all(&pool).await.unwrap());
+        rows.extend(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(stmt))
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+        );
     }
     let flagged: Vec<Uuid> = rows
         .iter()

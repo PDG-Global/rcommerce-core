@@ -136,11 +136,11 @@ pub async fn list_orders(
     };
 
     let result = if auth.is_admin() {
-        sqlx::query_as::<_, rcommerce_core::models::Order>(&query)
+        sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(query.as_str()))
             .fetch_all(state.db.pool())
             .await
     } else {
-        sqlx::query_as::<_, rcommerce_core::models::Order>(&query)
+        sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(query.as_str()))
             .bind(auth.customer_id)
             .fetch_all(state.db.pool())
             .await
@@ -241,9 +241,8 @@ pub async fn get_order(
     Extension(auth): Extension<JwtAuth>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OrderResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(&format!(
-        "SELECT {} FROM orders WHERE id = $1",
-        ORDER_COLUMNS
+    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
+        format!("SELECT {} FROM orders WHERE id = $1", ORDER_COLUMNS),
     ))
     .bind(id)
     .fetch_optional(state.db.pool())
@@ -579,10 +578,10 @@ async fn persist_manual_fulfillment(
     tracking_url: &str,
 ) -> Result<(), Error> {
     let mut tx = state.db.pool().begin().await?;
-    let order = sqlx::query_as::<_, rcommerce_core::models::Order>(&format!(
+    let order = sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM orders WHERE id = $1 FOR UPDATE",
         ORDER_COLUMNS
-    ))
+    )))
     .bind(order_id)
     .fetch_optional(&mut *tx)
     .await?
@@ -777,10 +776,10 @@ pub async fn update_order_status(
 
 /// Fetch an order by id (models::Order shape used by the response builders)
 async fn fetch_order(state: &AppState, id: Uuid) -> Result<rcommerce_core::models::Order, Error> {
-    sqlx::query_as::<_, rcommerce_core::models::Order>(&format!(
+    sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM orders WHERE id = $1",
         ORDER_COLUMNS
-    ))
+    )))
     .bind(id)
     .fetch_optional(state.db.pool())
     .await?

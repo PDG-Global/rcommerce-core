@@ -259,7 +259,7 @@ async fn persist_payment_outcome(
                  updated_at = NOW() \
                  WHERE id = $8 AND order_id = $9 RETURNING {PAYMENT_ROW_RETURNING}"
             );
-            sqlx::query_as::<_, PaymentRow>(&update_sql)
+            sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(update_sql.as_str()))
                 .bind(order.total)
                 .bind(&order.currency)
                 .bind(status)
@@ -281,7 +281,7 @@ async fn persist_payment_outcome(
                  CASE WHEN $4 = 'paid' THEN NOW() ELSE NULL END, \
                  (SELECT test FROM orders WHERE id = $1)) RETURNING {PAYMENT_ROW_RETURNING}"
             );
-            sqlx::query_as::<_, PaymentRow>(&insert_sql)
+            sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(insert_sql.as_str()))
                 .bind(order.id)
                 .bind(order.total)
                 .bind(&order.currency)
@@ -524,7 +524,7 @@ async fn reconcile_refund(
     let mut transaction = state.db.pool().begin().await?;
     let payment_sql =
         format!("SELECT {PAYMENT_ROW_RETURNING} FROM payments WHERE id = $1 FOR UPDATE");
-    let locked = sqlx::query_as::<_, PaymentRow>(&payment_sql)
+    let locked = sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(payment_sql.as_str()))
         .bind(payment.id)
         .fetch_optional(&mut *transaction)
         .await?
