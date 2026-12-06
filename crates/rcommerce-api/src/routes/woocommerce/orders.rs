@@ -972,16 +972,20 @@ pub async fn update_order(
             use sqlx::Row;
             facts.get("payment_status")
         };
-        // Already shipped or further (delivered): neither downgrade nor re-email
-        let already_beyond: bool = {
+        // Prior fulfillment state: only a clean first shipment (pending /
+        // processing) ends the stock claim; a partly-shipped order is left alone.
+        let prior_fulfillment: Option<String> = {
             use sqlx::Row;
             facts
                 .try_get::<Option<String>, _>("fulfillment_status")
                 .ok()
                 .flatten()
-                .map(|s| matches!(s.as_str(), "shipped" | "delivered"))
-                .unwrap_or(false)
         };
+        // Already shipped or further (delivered): neither downgrade nor re-email
+        let already_beyond: bool = prior_fulfillment
+            .as_deref()
+            .map(|s| matches!(s, "shipped" | "delivered"))
+            .unwrap_or(false);
 
         // Cancel and refund must go through the dedicated flows (stock and
         // payment side effects); terminal states accept no further change;
@@ -1015,9 +1019,25 @@ pub async fn update_order(
             );
         }
 
-        // Race guard: the status we validated must still be the status on
-        // the row; a concurrent change (e.g. a cancel) turns this into 0
-        // rows and a 409 instead of silently overwriting it
+        // Race guard + shipment in ONE transaction. The status we validated
+        // must still be on the row (a concurrent cancel turns this into 0 rows
+        // and a 409 instead of silently overwriting it). When this call moves
+        // the order into shipped/done, the committed reservations' claim on
+        // stock ends in the SAME transaction, so a later refund cannot restock
+        // goods that already shipped — mirroring persist_manual_fulfillment.
+        // The Woo/ERP path used to mark orders shipped WITHOUT ending the
+        // claim; that left reserved stock high for goods that already shipped.
+        let mut tx = match state.db.pool().begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::error!("WC order update begin: {}", e);
+                return super::super::woocommerce_error(
+                    500,
+                    "internal_server_error",
+                    "Internal server error.",
+                );
+            }
+        };
         let result = sqlx::query(
             "UPDATE orders SET status = $1::order_status, \
              fulfillment_status = CASE WHEN fulfillment_status IN ('shipped', 'delivered') \
@@ -1029,7 +1049,7 @@ pub async fn update_order(
         .bind(&fulfillment_status)
         .bind(order_id)
         .bind(&current_status)
-        .execute(state.db.pool())
+        .execute(&mut *tx)
         .await;
 
         match result {
@@ -1051,7 +1071,60 @@ pub async fn update_order(
             }
         }
 
-        if fulfillment_status.as_deref() == Some("shipped") && !already_beyond {
+        // End the committed stock claim only on a clean first shipment (prior
+        // fulfillment pending/processing). A partly-shipped order is left
+        // alone; an already-shipped/delivered order has no committed claim
+        // left. fulfill_reservation_on is guarded on committed + FOR UPDATE,
+        // so a resend or a second shipped path fires nothing (idempotent).
+        let now_shipped = fulfillment_status.as_deref() == Some("shipped");
+        let first_shipment = matches!(
+            prior_fulfillment.as_deref(),
+            None | Some("pending") | Some("processing")
+        );
+        if now_shipped && first_shipment {
+            let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
+                "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+            )
+            .bind(order_id)
+            .fetch_all(&mut *tx)
+            .await;
+            let reservations = match reservations {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("WC order update read reservations: {}", e);
+                    return super::super::woocommerce_error(
+                        500,
+                        "internal_server_error",
+                        "Internal server error.",
+                    );
+                }
+            };
+            for reservation in reservations {
+                if let Err(e) = state
+                    .inventory_service
+                    .fulfill_reservation_on(reservation.id, reservation.quantity, &mut tx)
+                    .await
+                {
+                    tracing::error!("WC order update fulfil reservation: {}", e);
+                    return super::super::woocommerce_error(
+                        500,
+                        "internal_server_error",
+                        "Internal server error.",
+                    );
+                }
+            }
+        }
+
+        if let Err(e) = tx.commit().await {
+            tracing::error!("WC order update commit: {}", e);
+            return super::super::woocommerce_error(
+                500,
+                "internal_server_error",
+                "Internal server error.",
+            );
+        }
+
+        if now_shipped && !already_beyond {
             notify_customer_shipped(&state, order_id).await;
         }
     }
