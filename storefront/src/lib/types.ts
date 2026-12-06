@@ -51,6 +51,16 @@ export interface ReviewSummary {
   total_reviews: number;
 }
 
+export interface ReviewableOrder {
+  id: string;
+  order_number: string;
+  created_at: string;
+}
+
+export interface ReviewableOrdersResponse {
+  orders: ReviewableOrder[];
+}
+
 export interface CartItem {
   id: string;
   product_id: string;
