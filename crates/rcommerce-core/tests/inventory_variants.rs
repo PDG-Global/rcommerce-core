@@ -145,9 +145,11 @@ async fn inventory_reserve_variant_does_not_use_other_variants_stock() {
         ))
         .await
         .expect_err("reserving more than variant A's stock must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("Not enough stock"), "unexpected error: {msg}");
     assert!(
-        err.to_string().contains("Insufficient stock"),
-        "unexpected error: {err}"
+        !msg.contains("Available:"),
+        "no on-hand count in customer errors: {msg}"
     );
 
     // Reserving 10 of A (exactly its level) succeeds.
@@ -317,7 +319,12 @@ async fn inventory_simple_product_reservation_uses_null_variant_rows() {
         ))
         .await
         .expect_err("requesting more than the simple product's level must fail");
-    assert!(err.to_string().contains("Insufficient stock"));
+    let msg = err.to_string();
+    assert!(msg.contains("Not enough stock"));
+    assert!(
+        !msg.contains("Available:"),
+        "no on-hand count in customer errors: {msg}"
+    );
 
     // receive_stock must accumulate onto the existing NULL-variant row
     // (update-then-insert), not create a duplicate row.

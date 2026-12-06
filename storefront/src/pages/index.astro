@@ -62,7 +62,7 @@ await Promise.all(
   }),
 );
 
-const popular = [...products.filter((p) => p.is_active && p.inventory_quantity > 0)]
+const popular = [...products.filter((p) => p.is_active && p.in_stock)]
   .sort(() => Math.random() - 0.5)
   .slice(0, 4);
 const heroProduct = products.find((p) => p.slug === brand.heroProductSlug);
@@ -78,7 +78,7 @@ try {
   if (res && res.ok) {
     const data = await res.json();
     promoProducts = (data.products || [])
-      .filter((p: Product) => p.is_active && p.inventory_quantity > 0)
+      .filter((p: Product) => p.is_active && p.in_stock)
       .slice(0, 4);
   }
 } catch {

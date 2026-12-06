@@ -699,7 +699,7 @@ async fn pack_size_pricing_is_server_side_and_stock_is_in_units() {
         body["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("Only 12 units"),
+            .contains("Not enough stock for"),
         "body: {body}"
     );
 
@@ -712,10 +712,12 @@ async fn pack_size_pricing_is_server_side_and_stock_is_in_units() {
         .unwrap();
     assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Only 12 units"));
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("Not enough stock for"));
+    assert!(
+        !msg.contains("12"),
+        "no on-hand count in customer errors: {msg}"
+    );
 
     // Large quantity is refused, never wraps (checked arithmetic).
     let resp = http

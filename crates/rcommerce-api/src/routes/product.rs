@@ -97,31 +97,39 @@ fn empty_product_list() -> serde_json::Value {
 }
 
 /// Card data for one page of products. First images, categories, review
-/// aggregates and bundle stock are one query each for the whole page, run
-/// concurrently (the images and categories used to cost two queries per
-/// product). A failing lookup leaves its fields empty, as before.
+/// aggregates and bundle purchasability are one query each for the whole
+/// page, run concurrently (the images and categories used to cost two
+/// queries per product). A failing lookup leaves its fields empty, as before.
 struct ProductCards {
     images: HashMap<Uuid, String>,
     categories: HashMap<Uuid, Vec<serde_json::Value>>,
     reviews: HashMap<Uuid, (f64, i64)>,
-    bundle_stock: HashMap<Uuid, i32>,
+    bundle_purchasable: HashMap<Uuid, bool>,
+    /// Sellable units per (product, variant) from inventory_levels — the
+    /// cart's source. Public cards expose only the in-stock flag, never a count.
+    stock: HashMap<(Uuid, Option<Uuid>), i32>,
 }
 
 impl ProductCards {
     async fn load(state: &AppState, products: &[Product]) -> Self {
         let ids: Vec<Uuid> = products.iter().map(|p| p.id).collect();
         let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
-        let (images, categories, reviews, bundle_stock) = tokio::join!(
+        let (images, categories, reviews, bundle_purchasable, stock) = tokio::join!(
             state.product_service.repository.find_first_images(&ids),
             cat_repo.categories_for_products(&ids),
             review_aggregates(state, &ids),
-            bundle_stock(state, products),
+            bundle_purchasable(state, products),
+            state.inventory_service.available_stock_many(&ids),
         );
         Self {
             images: or_empty(images, "product images"),
             categories: category_refs(or_empty(categories, "product categories")),
             reviews: or_empty(reviews, "review aggregates"),
-            bundle_stock: or_empty(bundle_stock, "bundle stock"),
+            bundle_purchasable: or_empty(bundle_purchasable, "bundle purchasability"),
+            stock: stock.unwrap_or_else(|e| {
+                tracing::error!("Failed to load availability: {}", e);
+                HashMap::new()
+            }),
         }
     }
 
@@ -134,6 +142,8 @@ impl ProductCards {
     fn card(&mut self, p: Product) -> serde_json::Value {
         let categories = self.categories.remove(&p.id).unwrap_or_default();
         let (average_rating, review_count) = self.reviews.get(&p.id).copied().unwrap_or((0.0, 0));
+        let in_stock =
+            product_in_stock(p.id, p.product_type, &self.bundle_purchasable, &self.stock);
         serde_json::json!({
             "id": p.id,
             "title": p.title,
@@ -145,7 +155,7 @@ impl ProductCards {
             "seo_description": p.seo_description,
             "is_active": p.is_active,
             "product_type": format!("{:?}", p.product_type).to_lowercase(),
-            "inventory_quantity": self.bundle_stock.get(&p.id).copied().unwrap_or(p.inventory_quantity),
+            "in_stock": in_stock,
             "image": self.images.get(&p.id),
             "categories": categories,
             "average_rating": average_rating,
@@ -155,18 +165,40 @@ impl ProductCards {
     }
 }
 
-/// Stock of the bundles among the products, derived from their required
-/// components
-async fn bundle_stock(
+/// The public in-stock flag, from the cart's own source so it can never
+/// disagree with what the cart will allow: bundles follow their components'
+/// inventory_levels (the atomic cart gate), everything else the product's
+/// and variants' levels. Exact counts are internal and never serialized
+/// for the public.
+fn product_in_stock(
+    id: Uuid,
+    product_type: rcommerce_core::models::ProductType,
+    bundle_purchasable: &HashMap<Uuid, bool>,
+    stock: &HashMap<(Uuid, Option<Uuid>), i32>,
+) -> bool {
+    if matches!(product_type, rcommerce_core::models::ProductType::Bundle) {
+        return bundle_purchasable.get(&id).copied().unwrap_or(false);
+    }
+    stock
+        .iter()
+        .filter(|((pid, _), _)| *pid == id)
+        .map(|(_, n)| i64::from(*n))
+        .sum::<i64>()
+        > 0
+}
+
+/// Cart-truthful purchasability of the bundles among the products:
+/// component inventory_levels, the same gate the atomic cart mutation applies.
+async fn bundle_purchasable(
     state: &AppState,
     products: &[Product],
-) -> rcommerce_core::Result<HashMap<Uuid, i32>> {
+) -> rcommerce_core::Result<HashMap<Uuid, bool>> {
     let bundle_ids: Vec<Uuid> = products
         .iter()
         .filter(|p| matches!(p.product_type, rcommerce_core::models::ProductType::Bundle))
         .map(|p| p.id)
         .collect();
-    state.bundle_service.available_stock_many(&bundle_ids).await
+    state.bundle_service.purchasable_many(&bundle_ids).await
 }
 
 /// Each product's categories as `{id, name, slug}` references
@@ -265,18 +297,47 @@ pub async fn get_product(
     }
 
     let p = product_detail.product;
-    // Bundles report stock derived from their required components
-    let inventory_quantity =
+    // Exact counts are internal (staff-only, like cost_price). The public
+    // gets an in-stock flag from the cart's own source: inventory_levels
+    // for products and variants, component levels for bundles. A failed
+    // lookup fails safe to out-of-stock, never back to the legacy counter.
+    let stock_map = state
+        .inventory_service
+        .available_stock_many(&[p.id])
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Failed to load availability for product {}: {}", p.id, e);
+            HashMap::new()
+        });
+    let (inventory_quantity, in_stock) =
         if matches!(p.product_type, rcommerce_core::models::ProductType::Bundle) {
-            match state.bundle_service.available_stock(p.id).await {
+            // Staff still see today's derived count; the public flag follows
+            // the cart's component-levels gate, not the legacy counters.
+            let count = match state.bundle_service.available_stock(p.id).await {
                 Ok(stock) => stock,
                 Err(e) => {
                     tracing::error!("Failed to derive bundle stock for product {}: {}", p.id, e);
                     p.inventory_quantity
                 }
-            }
+            };
+            let purchasable = state
+                .bundle_service
+                .purchasable_many(&[p.id])
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!(
+                        "Failed to load bundle availability for product {}: {}",
+                        p.id,
+                        e
+                    );
+                    HashMap::new()
+                });
+            (count, purchasable.get(&p.id).copied().unwrap_or(false))
         } else {
-            p.inventory_quantity
+            (
+                p.inventory_quantity,
+                product_in_stock(p.id, p.product_type, &HashMap::new(), &stock_map),
+            )
         };
     let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
     let categories: Vec<serde_json::Value> = cat_repo
@@ -300,7 +361,7 @@ pub async fn get_product(
                 "currency": p.currency,
                 "pack_size": p.pack_size,
                 "product_type": format!("{:?}", p.product_type).to_lowercase(),
-                "inventory_quantity": inventory_quantity,
+                "in_stock": in_stock,
                 "inventory_policy": p.inventory_policy,
                 "inventory_management": p.inventory_management,
                 "weight": p.weight,
@@ -314,15 +375,21 @@ pub async fn get_product(
                 "updated_at": p.updated_at,
                 "published_at": p.published_at,
                 "categories": categories,
-                "variants": product_detail.variants.into_iter().map(|v| serde_json::json!({
-                    "id": v.id,
-                    "title": v.title,
-                    "sku": v.sku,
-                    "gtin": v.gtin,
-                    "price": v.price,
-                    "pack_size": v.pack_size,
-                    "inventory_quantity": v.inventory_quantity
-                })).collect::<Vec<_>>(),
+                "variants": product_detail.variants.into_iter().map(|v| {
+                    let mut j = serde_json::json!({
+                        "id": v.id,
+                        "title": v.title,
+                        "sku": v.sku,
+                        "gtin": v.gtin,
+                        "price": v.price,
+                        "pack_size": v.pack_size,
+                        "in_stock": stock_map.get(&(p.id, Some(v.id))).copied().unwrap_or(0) > 0
+                    });
+                    if is_admin {
+                        j["inventory_quantity"] = serde_json::json!(v.inventory_quantity);
+                    }
+                    j
+                }).collect::<Vec<_>>(),
                 "images": product_detail.images.into_iter().map(|i| serde_json::json!({
                     "id": i.id,
                     "src": i.src,
@@ -343,6 +410,7 @@ pub async fn get_product(
     // visitors and customers never see it.
     if is_admin {
         product["cost_price"] = serde_json::json!(p.cost_price);
+        product["inventory_quantity"] = serde_json::json!(inventory_quantity);
     }
     Ok(Json(serde_json::json!({ "product": product })))
 }
@@ -408,25 +476,34 @@ pub async fn get_pack_options(
     .await?;
     packs.sort_by(|a, b| a.price.cmp(&b.price));
 
-    // Packs are bundles: report stock derived from their components
+    // Bundle packs: the flag follows the cart's component-levels gate
     let pack_ids: Vec<Uuid> = packs
         .iter()
         .filter(|p| matches!(p.product_type, rcommerce_core::models::ProductType::Bundle))
         .map(|p| p.id)
         .collect();
-    let pack_stock: std::collections::HashMap<Uuid, i32> = if pack_ids.is_empty() {
+    let pack_purchasable: std::collections::HashMap<Uuid, bool> = if pack_ids.is_empty() {
         std::collections::HashMap::new()
     } else {
         state
             .bundle_service
-            .available_stock_many(&pack_ids)
+            .purchasable_many(&pack_ids)
             .await
             .unwrap_or_else(|e| {
-                tracing::error!("Failed to derive pack stock: {}", e);
+                tracing::error!("Failed to load pack availability: {}", e);
                 std::collections::HashMap::new()
             })
     };
 
+    let pack_ids_all: Vec<Uuid> = packs.iter().map(|p| p.id).collect();
+    let stock_map = state
+        .inventory_service
+        .available_stock_many(&pack_ids_all)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Failed to load pack availability: {}", e);
+            HashMap::new()
+        });
     let options: Vec<serde_json::Value> = packs
         .into_iter()
         .map(|p| {
@@ -436,7 +513,7 @@ pub async fn get_pack_options(
                 "slug": p.slug,
                 "price": p.price,
                 "currency": p.currency,
-                "inventory_quantity": pack_stock.get(&p.id).copied().unwrap_or(p.inventory_quantity),
+                "in_stock": product_in_stock(p.id, p.product_type, &pack_purchasable, &stock_map),
                 "label": pack_option_label(&p.title, &base_title),
             })
         })

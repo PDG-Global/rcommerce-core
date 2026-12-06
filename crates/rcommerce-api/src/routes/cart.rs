@@ -192,8 +192,8 @@ pub async fn add_item_to_cart(
             }
             if required > inventory.total_available {
                 return Err(Error::validation(format!(
-                    "Only {} units of '{}' are available (needed {})",
-                    inventory.total_available, component_product.title, required
+                    "Not enough stock for '{}'",
+                    component_product.title
                 )));
             }
         }
@@ -333,8 +333,8 @@ pub async fn add_item_to_cart(
         .ok_or_else(|| Error::validation("Quantity is too large"))?;
     if requested_units > i64::from(total_available) {
         return Err(Error::validation(format!(
-            "Only {} units of '{}' are available",
-            total_available, product_detail.product.title
+            "Not enough stock for '{}'",
+            product_detail.product.title
         )));
     }
 

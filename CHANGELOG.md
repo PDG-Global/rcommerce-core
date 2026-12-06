@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Public product responses no longer expose exact stock counts: the list,
+  detail, variant and pack-option JSON carry an `in_stock` flag derived
+  from `inventory_levels` — the same source the cart gate uses — instead
+  of `inventory_quantity`. Bundles follow their components' levels, so
+  the flag can never disagree with what the cart will allow. Staff
+  (admin) detail responses keep the exact counts, and the authenticated
+  WooCommerce feed is unchanged.
+- Customer-facing stock errors no longer reveal on-hand numbers
+  ("Not enough stock for '…'").
+- The storefront shows only "In stock" / "Out of stock"; the Google
+  shopping feed's availability follows the same flag.
+
 ## 0.2.3 — 2026-12-06
 
 - Reserved stock now stays consistent when a paid order is cancelled,

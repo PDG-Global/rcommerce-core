@@ -11,7 +11,7 @@ interface Props {
 const { product } = Astro.props;
 const image = product.image ?? product.images?.[0]?.src ?? '/placeholder-product.svg';
 const altText = product.images?.[0]?.alt_text || product.title;
-const outOfStock = product.inventory_quantity <= 0;
+const outOfStock = !product.in_stock;
 const onSale = !!product.compare_at_price && parseFloat(product.compare_at_price) > parseFloat(product.price);
 const reviewCount = product.review_count ?? 0;
 const averageRating = product.average_rating ?? 0;

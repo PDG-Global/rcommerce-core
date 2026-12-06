@@ -13,7 +13,7 @@ interface FeedProduct {
   price: string;
   currency: string;
   sku: string | null;
-  inventory_quantity: number;
+  in_stock: boolean;
   is_active: boolean;
   images: { src: string; alt_text: string | null }[];
   image?: string | null;
@@ -63,7 +63,7 @@ export const GET: APIRoute = async ({ request }) => {
       // valid absolute image_link for Merchant Center.
       const imageLink = p.images?.[0]?.src || p.image || null;
 
-      const availability = p.inventory_quantity > 0 ? 'in stock' : 'out of stock';
+      const availability = p.in_stock ? 'in stock' : 'out of stock';
 
       const fields = [
         itemField('id', p.sku || p.id),

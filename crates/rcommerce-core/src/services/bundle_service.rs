@@ -479,6 +479,45 @@ impl BundleService {
         Ok(stock)
     }
 
+    /// Whether each bundle can actually be added to the cart right now:
+    /// every component has at least its per-bundle quantity on its
+    /// NULL-variant `inventory_levels` rows — the same source and rule the
+    /// atomic cart mutation enforces (`ensure_stock` per component line,
+    /// which checks all components, optional ones included, and refuses
+    /// non-positive component quantities). This is the public in-stock
+    /// flag; exact counts stay internal. Bundles with no components are
+    /// absent from the map (the cart refuses those too).
+    pub async fn purchasable_many(
+        &self,
+        bundle_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, bool>> {
+        if bundle_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+            r#"
+            SELECT bc.bundle_product_id,
+                   BOOL_AND(bc.quantity > 0 AND COALESCE(l.available, 0) >= bc.quantity)
+                       AS purchasable
+            FROM bundle_components bc
+            LEFT JOIN (
+                SELECT product_id, SUM(available_quantity) AS available
+                FROM inventory_levels
+                WHERE variant_id IS NULL
+                GROUP BY product_id
+            ) l ON l.product_id = bc.component_product_id
+            WHERE bc.bundle_product_id = ANY($1)
+            GROUP BY bc.bundle_product_id
+            "#,
+        )
+        .bind(bundle_ids)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        Ok(rows.into_iter().collect())
+    }
+
     /// Update bundle product price based on strategy
     pub async fn update_bundle_price(&self, bundle_product_id: Uuid) -> Result<Product> {
         let bundle = sqlx::query_as::<_, Product>("SELECT * FROM products WHERE id = $1")

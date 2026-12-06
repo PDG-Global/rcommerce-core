@@ -8,7 +8,7 @@ export interface Product {
   compare_at_price: string | null;
   currency: string;
   product_type?: string;
-  inventory_quantity: number;
+  in_stock: boolean;
   is_active: boolean;
   is_featured: boolean;
   sku: string | null;
@@ -17,7 +17,7 @@ export interface Product {
   image?: string | null;
   images: { id: string; src: string; alt_text: string | null }[];
   categories: { id: string; name: string; slug: string }[];
-  variants: { id: string; title: string; sku: string; price: string; inventory_quantity: number }[];
+  variants: { id: string; title: string; sku: string; price: string; in_stock: boolean }[];
   options: { id: string; name: string; position: number; values: { id: string; variant_id: string; value: string }[] }[];
   weight?: string | null;
   weight_unit?: string | null;
@@ -33,7 +33,7 @@ export interface PackOption {
   slug: string;
   price: string;
   currency: string;
-  inventory_quantity: number;
+  in_stock: boolean;
   label: string;
 }
 

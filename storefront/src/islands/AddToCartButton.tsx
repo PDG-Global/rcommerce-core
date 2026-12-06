@@ -63,10 +63,10 @@ export default function AddToCartButton({ product, disabled = false, packOptions
   // Stock is judged on the actually-selected variant when there is one —
   // the base product quantity says nothing about a sold-out variant.
   const isOutOfStock = selectedPack
-    ? selectedPack.inventory_quantity <= 0
+    ? !selectedPack.in_stock
     : selectedVariant
-      ? selectedVariant.inventory_quantity <= 0
-      : product.inventory_quantity <= 0;
+      ? !selectedVariant.in_stock
+      : !product.in_stock;
   // The base product being sold out only blocks the base purchase option,
   // not in-stock packs.
   const isDisabled = (selectedPack ? false : disabled) || isOutOfStock || loading || !isComplete;
@@ -107,18 +107,18 @@ export default function AddToCartButton({ product, disabled = false, packOptions
             <button
               type="button"
               onClick={() => setSelectedPackId(null)}
-              disabled={disabled || product.inventory_quantity <= 0}
+              disabled={disabled || !product.in_stock}
               className={`px-4 py-2.5 border text-sm transition-colors ${
                 selectedPack === null
                   ? 'border-rcommerce-accent bg-rcommerce-accent text-white'
                   : 'border-rcommerce-300 text-rcommerce-700 hover:border-rcommerce-accent'
-              } ${product.inventory_quantity <= 0 ? 'opacity-50 cursor-not-allowed' : ''}`}
+              } ${!product.in_stock ? 'opacity-50 cursor-not-allowed' : ''}`}
             >
               Wheel — {product.currency} {product.price}
-              {product.inventory_quantity <= 0 && ' · Sold out'}
+              {!product.in_stock && ' · Sold out'}
             </button>
             {packOptions.map((option) => {
-              const soldOut = option.inventory_quantity <= 0;
+              const soldOut = !option.in_stock;
               const isSelected = selectedPackId === option.product_id;
               return (
                 <button
@@ -149,7 +149,7 @@ export default function AddToCartButton({ product, disabled = false, packOptions
           <div className="flex flex-wrap gap-2">
             {option.values.map((value) => {
               const valueVariant = value.variant_id ? variantById.get(value.variant_id) : undefined;
-              const valueSoldOut = !!valueVariant && valueVariant.inventory_quantity <= 0;
+              const valueSoldOut = !!valueVariant && !valueVariant.in_stock;
               const isSelected = selectedValues[option.id] === value.variant_id;
               return (
                 <button
