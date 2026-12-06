@@ -75,7 +75,7 @@ sysinfo = "0.31"
 reqwest = { workspace = true }
 
 # Crypto for password hashing
-bcrypt = "0.16"
+bcrypt = "0.19"
 
 # UUID
 uuid = { workspace = true }

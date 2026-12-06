@@ -701,6 +701,7 @@ impl AgnosticPaymentGateway for AirwallexAgnosticGateway {
         };
 
         // Verify webhook signature using HMAC-SHA256
+        use hmac::KeyInit;
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
 
@@ -1418,7 +1419,7 @@ mod tests {
     /// Compute the value Airwallex would send in the `x-signature` header:
     /// hex(HMAC-SHA256(secret, timestamp + raw_body)).
     fn airwallex_signature(secret: &str, timestamp: &str, body: &[u8]) -> String {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
 
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();

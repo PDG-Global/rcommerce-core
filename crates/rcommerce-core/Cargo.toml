@@ -62,10 +62,11 @@ toml = { workspace = true }
 # Crypto
 sha2 = { workspace = true }
 hex = { workspace = true }
-hmac = "0.12"
+hmac = "0.13"
 rand = { workspace = true }
 base64 = { workspace = true }
-rsa = { version = "0.9", features = ["pem", "sha2"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
 
 # System monitoring
 sysinfo = { workspace = true }
@@ -103,10 +104,9 @@ jsonwebtoken = { workspace = true }
 
 # Email sending
 lettre = { workspace = true }
-argon2 = "0.5"
-password-hash = "0.5"
-bcrypt = "0.15"
-md5 = "0.7"
+argon2 = "0.6"
+bcrypt = "0.19"
+md5 = "0.8"
 
 # Time utilities
 time = { workspace = true }
