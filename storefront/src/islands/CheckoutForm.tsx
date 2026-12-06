@@ -264,7 +264,7 @@ const AWX_FIELD_STYLE: Payment.InputStyle = {
     '::placeholder': {
       color: brand.slug === 'swb' ? '#a39f94' : '#757575',
     },
-  } as Payment.InputStyle['base'],
+  } as unknown as Payment.InputStyle['base'],
 };
 
 function PaymentSection({
