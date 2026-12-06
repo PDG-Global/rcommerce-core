@@ -626,21 +626,32 @@ async fn read_only_key_cannot_write() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn customer_key_cannot_touch_anothers_order() -> anyhow::Result<()> {
+async fn customer_key_cannot_write_orders_at_all() -> anyhow::Result<()> {
     let app = TestApp::new().await?;
     let (owner, _) = app.create_test_customer().await?;
     let (stranger, _) = app.create_test_customer().await?;
     let (order_id, _) = confirmed_order(&app, &owner).await?;
-    let key = app
+
+    // Another customer's order
+    let strangers_key = app
         .create_api_key(Some(stranger.id), &["orders:read", "orders:write"])
         .await?;
-
     let (status, _) = app
-        .wc_update_order_status(order_id, &key, "completed")
+        .wc_update_order_status(order_id, &strangers_key, "completed")
+        .await?;
+    assert_eq!(status, 403, "a customer key must not write another's order");
+    assert_eq!(app.order_status(order_id).await?, "confirmed");
+
+    // Not even its own: status changes come only from store-level keys
+    let own_key = app
+        .create_api_key(Some(owner.id), &["orders:read", "orders:write"])
+        .await?;
+    let (status, _) = app
+        .wc_update_order_status(order_id, &own_key, "completed")
         .await?;
     assert_eq!(
         status, 403,
-        "a customer key must not update another customer's order"
+        "a customer key must not write even its own order"
     );
     assert_eq!(
         app.order_status(order_id).await?,
@@ -654,20 +665,15 @@ async fn customer_key_cannot_touch_anothers_order() -> anyhow::Result<()> {
 async fn products_admin_is_not_an_order_admin() -> anyhow::Result<()> {
     let app = TestApp::new().await?;
     let (owner, _) = app.create_test_customer().await?;
-    let (holder, _) = app.create_test_customer().await?;
     let (order_id, _) = confirmed_order(&app, &owner).await?;
-    // products:admin used to pass is_admin() and bypass the ownership check
-    let key = app
-        .create_api_key(Some(holder.id), &["products:admin", "orders:write"])
-        .await?;
+    // A resource-scoped admin used to pass is_admin() and bypass ownership;
+    // a store-level products:admin key without orders:write must not write
+    let key = app.create_api_key(None, &["products:admin"]).await?;
 
     let (status, _) = app
         .wc_update_order_status(order_id, &key, "completed")
         .await?;
-    assert_eq!(
-        status, 403,
-        "a resource admin must not bypass order ownership"
-    );
+    assert_eq!(status, 403, "a resource admin must not write orders");
     assert_eq!(
         app.order_status(order_id).await?,
         "confirmed",
@@ -710,6 +716,44 @@ async fn pending_cannot_jump_to_completed() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn unpaid_order_cannot_move_forward() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(Some(&customer), product_id, "pending", "pending", "pending")
+        .await?;
+    let key = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    // Step 1 of the two-call incident shape: pending --processing--> confirmed
+    let (status, body) = app
+        .wc_update_order_status(order_id, &key, "processing")
+        .await?;
+    assert_eq!(status, 400, "an unpaid order must not move forward: {body}");
+    assert_eq!(
+        app.order_status(order_id).await?,
+        "pending",
+        "and the refused write must not have landed"
+    );
+
+    // The direct jump stays refused as well
+    let (status, _) = app
+        .wc_update_order_status(order_id, &key, "completed")
+        .await?;
+    assert_eq!(status, 400);
+    assert_eq!(app.order_status(order_id).await?, "pending");
+
+    // But holding an unpaid order is fine (the ERP may park it)
+    let (status, body) = app
+        .wc_update_order_status(order_id, &key, "on-hold")
+        .await?;
+    assert_eq!(status, 200, "pending -> on-hold is allowed unpaid: {body}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn terminal_order_accepts_no_change() -> anyhow::Result<()> {
     let app = TestApp::new().await?;
     let (customer, _) = app.create_test_customer().await?;
@@ -734,7 +778,7 @@ async fn terminal_order_accepts_no_change() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn erp_chain_and_customer_own_write_work() -> anyhow::Result<()> {
+async fn erp_chain_works() -> anyhow::Result<()> {
     let app = TestApp::new().await?;
     let (customer, _) = app.create_test_customer().await?;
     let product_id = app.create_test_product("P").await?;
@@ -763,22 +807,5 @@ async fn erp_chain_and_customer_own_write_work() -> anyhow::Result<()> {
         .wc_update_order_status(order_id, &erp, "completed")
         .await?;
     assert_eq!(status, 200, "re-sending the current status must be a no-op");
-
-    // A customer key with orders:write may move its own order
-    let (customer2, _) = app.create_test_customer().await?;
-    let product2 = app.create_test_product("Q").await?;
-    let order2 = app
-        .create_order_full(Some(&customer2), product2, "pending", "paid", "pending")
-        .await?;
-    let own_key = app
-        .create_api_key(Some(customer2.id), &["orders:read", "orders:write"])
-        .await?;
-    let (status, body) = app
-        .wc_update_order_status(order2, &own_key, "processing")
-        .await?;
-    assert_eq!(
-        status, 200,
-        "a customer key may update its own order: {body}"
-    );
     Ok(())
 }

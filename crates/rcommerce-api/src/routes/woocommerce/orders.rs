@@ -916,7 +916,7 @@ pub async fn update_order(
         // Read the order's current state once: for the ownership check, the
         // transition rules, and the shipped-notification detection.
         let facts = sqlx::query(
-            "SELECT status::text AS status, fulfillment_status::text AS fulfillment_status, customer_id FROM orders WHERE id = $1",
+            "SELECT status::text AS status, fulfillment_status::text AS fulfillment_status, payment_status::text AS payment_status FROM orders WHERE id = $1",
         )
         .bind(order_id)
         .fetch_optional(state.db.pool())
@@ -943,9 +943,9 @@ pub async fn update_order(
             use sqlx::Row;
             facts.get("status")
         };
-        let order_customer: Option<uuid::Uuid> = {
+        let payment_status: String = {
             use sqlx::Row;
-            facts.try_get("customer_id").ok().flatten()
+            facts.get("payment_status")
         };
         let was_shipped: bool = {
             use sqlx::Row;
@@ -957,15 +957,14 @@ pub async fn update_order(
                 .unwrap_or(false)
         };
 
-        // Ownership: a customer key may only touch its own orders
-        if let Some(cid) = auth.customer_id {
-            if order_customer != Some(cid) && !auth.is_admin() {
-                return super::super::woocommerce_error(
-                    403,
-                    "woocommerce_rest_forbidden",
-                    "Sorry, you are not allowed to update this order.",
-                );
-            }
+        // Status changes come only from store-level keys: a customer-bound
+        // key may not move any order, not even its own
+        if auth.customer_id.is_some() {
+            return super::super::woocommerce_error(
+                403,
+                "woocommerce_rest_forbidden",
+                "Sorry, you are not allowed to update orders.",
+            );
         }
 
         // Cancel and refund must go through the dedicated flows (stock and
@@ -978,6 +977,20 @@ pub async fn update_order(
                 "Cancelling or refunding an order must go through the cancel/refund endpoints.",
             );
         }
+        // Payment gate: only a paid order may move forward into being
+        // prepared or done — an unpaid order must never be marked shipped
+        // through this route, in one call or in several
+        if matches!(
+            rcommerce_status.as_str(),
+            "confirmed" | "processing" | "completed"
+        ) && payment_status != "paid"
+        {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "An unpaid order cannot move to this status.",
+            );
+        }
         if !wc_status_transition_allowed(&current_status, &rcommerce_status) {
             return super::super::woocommerce_error(
                 400,
@@ -986,18 +999,29 @@ pub async fn update_order(
             );
         }
 
+        // Race guard: the status we validated must still be the status on
+        // the row; a concurrent change (e.g. a cancel) turns this into 0
+        // rows and a 409 instead of silently overwriting it
         let result = sqlx::query(
             "UPDATE orders SET status = $1::order_status, \
              fulfillment_status = COALESCE($2::fulfillment_status, fulfillment_status), \
-             updated_at = NOW() WHERE id = $3",
+             updated_at = NOW() WHERE id = $3 AND status = $4::order_status",
         )
         .bind(&rcommerce_status)
         .bind(&fulfillment_status)
         .bind(order_id)
+        .bind(&current_status)
         .execute(state.db.pool())
         .await;
 
         match result {
+            Ok(done) if done.rows_affected() == 0 => {
+                return super::super::woocommerce_error(
+                    409,
+                    "woocommerce_rest_conflict",
+                    "The order changed while the update was being applied; read it again and retry.",
+                );
+            }
             Ok(_) => {}
             Err(e) => {
                 tracing::error!("WC order update: {}", e);
