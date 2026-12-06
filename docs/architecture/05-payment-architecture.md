@@ -73,8 +73,8 @@ The payment system provides a unified API for processing payments across multipl
 Stripe Elements provides an embedded, customizable payment UI that handles card tokenization securely. The card data goes directly from the browser to Stripe, never touching your server.
 
 ```javascript
-// Frontend: Get client secret from R Commerce
-const { client_secret } = await fetch('/api/v1/payments', {...}).then(r => r.json());
+// Frontend: complete checkout; the response carries the gateway client secret
+const { client_secret } = await fetch('/api/v1/checkout/complete', {...}).then(r => r.json());
 
 // Frontend: Use Stripe Elements
 const stripe = await loadStripe('pk_test_xxx');
@@ -90,61 +90,39 @@ await stripe.confirmPayment({ elements, confirmParams: {...} });
 For Airwallex, customers are redirected to Airwallex's hosted payment page to complete payment securely.
 
 ```javascript
-// Frontend: Get redirect URL from R Commerce
-const { redirect_url } = await fetch('/api/v1/payments', {...}).then(r => r.json());
+// Frontend: complete checkout; the response carries the Airwallex intent
+const { payment_intent_id, client_secret } =
+  await fetch('/api/v1/checkout/complete', {...}).then(r => r.json());
 
-// Frontend: Redirect customer
-window.location.href = redirect_url;
+// Frontend: hand the intent to the Airwallex hosted payment page
 ```
 
 ## API Integration
 
-### Direct Payment API
+### Payment API
 
-All `/payments` and `/payment-methods` endpoints require JWT. Customers can
-operate only on their own orders, payments, and saved methods; foreign records
-are treated as not found. Refunds require an admin JWT and use the gateway
-stored on the payment.
+Payments are created only by the checkout flow (`/api/v1/checkout/initiate`,
+`/shipping`, `/confirm`, `/complete`). The server validates the amount and
+currency against the authoritative order and persists the provider intent ID
+and status. There is no endpoint that initiates a payment directly, accepts raw
+card data outside checkout, or stores cards for later use.
+
+The remaining payment endpoints require JWT. Customers can read only payments
+on their own orders; foreign records are treated as not found. Refunds require
+an admin JWT and use the gateway stored on the payment, with no implicit
+fallback.
 
 ```http
-POST /api/v1/payments
-Authorization: Bearer <customer_jwt>
-Content-Type: application/json
-
-{
-  "gateway_id": "stripe",
-  "amount": "99.99",
-  "currency": "USD",
-  "payment_method_type": "card",
-  "order_id": "550e8400-e29b-41d4-a716-446655440000",
-  "customer_email": "customer@example.com",
-  "payment_method_data": {
-    "type": "card",
-    "number": "4242424242424242",
-    "exp_month": "12",
-    "exp_year": "2030",
-    "cvc": "123",
-    "name": "Test Customer"
-  },
-  "save_payment_method": false,
-  "description": "Order payment"
-}
+GET  /api/v1/payments/{payment_id}            # status (owner or admin)
+POST /api/v1/payments/{payment_id}/refund     # admin only
 ```
 
-The server validates amount and currency against the authoritative order and
-persists the provider intent ID and status on initiation, completion, and
-status refresh. Completion and refunds use the stored gateway, with no
-implicit fallback. Amounts use major currency units; Airwallex payment and
-refund payloads also use major units rather than cents.
-
-`save_payment_method = true` is rejected on direct initiation. Use
-`POST /api/v1/payment-methods` to save, then list or delete through the saved
-method endpoints. The server maintains a provider-customer mapping per local
-customer and gateway and stores only a local SHA-256 token hash for ownership
-checks. Airwallex saved-card charges require a CVC supplied in
-`payment_method_data.cvc`; it is never stored or logged. Refund reconciliation
-uses cumulative settled refund amounts so partial refunds do not mark the whole
-order refunded or restock every item.
+`payment_id` is the local payment UUID or `<gateway>:<provider_payment_id>`; a
+bare provider identifier that matches payments at more than one gateway is
+rejected rather than guessed. Amounts use major currency units; Airwallex
+payment and refund payloads also use major units rather than cents. Refund
+reconciliation uses cumulative settled refund amounts so partial refunds do not
+mark the whole order refunded or restock every item.
 
 ### Webhook Handling
 

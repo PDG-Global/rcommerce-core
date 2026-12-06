@@ -1252,10 +1252,7 @@ fn log_routes(config: &Config) {
     info!("  POST /api/v1/newsletter/subscribe - Subscribe to newsletter");
     info!("  GET  /api/v1/coupons              - List coupons");
     info!("  POST /api/v1/coupons              - Create coupon");
-    info!("  POST /api/v1/payments/methods     - Get payment methods");
-    info!("  POST /api/v1/payments             - Create payment");
     info!("  GET  /api/v1/payments/:id         - Get payment status");
-    info!("  POST /api/v1/payments/:id/complete - Complete payment");
     info!("  POST /api/v1/payments/:id/refund  - Refund payment");
     info!("  GET  /api/v1/admin/statistics/dashboard - Dashboard stats (admin)");
     info!("  GET  /api/v1/admin/statistics/sales     - Sales statistics (admin)");

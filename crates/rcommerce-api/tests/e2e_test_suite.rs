@@ -1297,7 +1297,7 @@ async fn run_e2e_test_suite() {
                 description: "Creates order via API".to_string(),
                 steps: vec![TestStep {
                     step: 1,
-                    description: "POST /api/v1/orders".to_string(),
+                    description: "GET /api/v1/orders".to_string(),
                     result: "200 OK".to_string(),
                 }],
                 raw_request: Some(format!("GET {}/api/v1/orders", harness.base_url())),

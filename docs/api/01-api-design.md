@@ -239,10 +239,10 @@ and checkout operation. Guest cart UUIDs are bearer capabilities.
 | GET | `/api/v1/carts/me` | JWT | Get customer cart |
 | POST | `/api/v1/carts/merge` | JWT | Merge guest cart |
 | GET | `/api/v1/customers` | JWT | List customers |
-| GET/POST | `/api/v1/orders` | JWT | List or directly create orders |
+| GET | `/api/v1/orders` | JWT | List orders (orders are created through checkout) |
 | POST | `/api/v1/orders/:id/fulfillments` | Admin JWT | Manually fulfill an entire order |
-| * | `/api/v1/payments/*` | JWT | Payment operations (refunds additionally require admin) |
-| * | `/api/v1/payment-methods/*` | JWT | Saved payment methods |
+| GET | `/api/v1/payments/:id` | JWT | Payment status (own orders only) |
+| POST | `/api/v1/payments/:id/refund` | Admin JWT | Refund a payment |
 | GET | `/api/v1/products` | API Key | List products |
 | POST | `/api/v1/products` | API Key | Create product |
 
@@ -479,29 +479,24 @@ POST   /v1/carts/merge              # Merge guest cart to customer cart
 
 ### Payments (v1) ✅ Fully Implemented
 
-The Payments API provides a provider-agnostic interface where all payment processing happens server-side. The frontend sends card data to R Commerce, which then communicates with payment providers.
+Payments are provider-agnostic and processed server-side, and they are created
+only by the checkout flow (`/v1/checkout/initiate` → `shipping` → `confirm` →
+`complete`). There is no endpoint that initiates a payment directly or accepts
+raw card data outside checkout, and no saved-card endpoints.
 
 ```
-POST   /v1/payments/methods         # Get available payment methods for checkout
-POST   /v1/payments                 # Initiate payment (server-side processing)
-GET    /v1/payments/:id             # Get payment status
-POST   /v1/payments/:id/complete    # Complete 3DS/redirect action
-POST   /v1/payments/:id/refund      # Process refund
-
-POST   /v1/payment-methods          # Save payment method for customer
-GET    /v1/customers/:id/payment-methods  # List saved payment methods
-DELETE /v1/payment-methods/:token   # Delete saved payment method
+GET    /v1/payments/:id             # Get payment status (owner or admin)
+POST   /v1/payments/:id/refund      # Process refund (admin only)
 
 POST   /v1/webhooks/:gateway       # Receive webhooks from payment providers
 ```
 
-All payment and saved-method endpoints require JWT; customers can access only
-their own orders, payments, and saved methods, and refunds require admin.
-Direct initiation persists the provider intent ID and status, and later actions
-use the stored gateway. `save_payment_method = true` on direct initiation is
-rejected in favor of `POST /payment-methods`. Saved methods use a per-gateway
-provider-customer mapping and local SHA-256 token hashes for ownership checks.
-Airwallex amounts use major currency units.
+Payment endpoints require JWT; customers can access only payments on their own
+orders, and refunds require admin. `:id` is the local payment UUID or
+`<gateway>:<provider_payment_id>`; a bare provider identifier that matches more
+than one gateway is rejected. Refunds and status refreshes use the gateway
+stored on the payment, with no fallback. Airwallex amounts use major currency
+units.
 
 Checkout's default gateway is strictly `mock`, `stripe`, or `airwallex`. Mock is
 registered only with `payment.test_mode = true`; a real selection must be

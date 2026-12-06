@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Removed unused legacy write endpoints: `POST /api/v1/orders`,
+  `POST /api/v1/payments`, `POST /api/v1/payments/:id/complete`,
+  `POST /api/v1/payments/methods`, and the saved-card routes
+  (`POST /api/v1/payment-methods`, `GET /api/v1/customers/:id/payment-methods`,
+  `DELETE /api/v1/payment-methods/:token`). Orders and payments are created
+  through `/api/v1/checkout/*`; payment status, admin refunds, order actions
+  and the WooCommerce-compatible API are unchanged.
+
 ## 0.2.2 — 2026-11-15
 
 - Contact forms hardened; order list responses now include their items.

@@ -14,13 +14,12 @@ The Order Management System (OMS) is the core component that handles the entire 
 - Bulk operations
 - Advanced search and filtering
 
-## Direct Order Creation
+## Order Creation
 
-In addition to cart checkout, `POST /api/v1/orders` creates an order directly
-with JWT authentication. For non-admin callers, the order's `customer_id` is
-always the authenticated caller; a requested different owner is not honored.
-Admins may specify a customer to create on their behalf or omit `customer_id`
-for a guest order.
+Orders are created only by the checkout flow (`/api/v1/checkout/initiate`,
+`/shipping`, `/confirm`, `/complete`), which prices the cart, reserves stock and
+takes payment in one place. `/api/v1/orders` is read-only; there is no endpoint
+that writes an order directly.
 
 The configured store currency is written to the order and passed to the tax
 context and shipping-rate request. Amounts remain in that currency; no foreign

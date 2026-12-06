@@ -93,102 +93,32 @@ cargo test -p rcommerce-core --lib payment::gateways -- --test-threads=1
 
 ## Test Scenarios
 
-For direct-payment examples, replace the order UUID with an order owned by the
-JWT customer whose authoritative total and currency match the request. Amounts
-are major-unit strings. Direct initiation requires `save_payment_method = false`;
-use the dedicated payment-methods endpoint to save a card.
+Payments are created by the checkout flow (`POST /api/v1/checkout/initiate`,
+`/shipping`, `/confirm`, `/complete`); there is no endpoint that initiates a
+payment or accepts card data outside checkout. The payment routes below cover
+what happens after checkout has taken payment. `pay_xxx` is the local payment
+UUID or `<gateway>:<provider_payment_id>`.
 
-### 1. Initiate Payment (Success)
+### 1. Get Payment Status
 
-Tests that a payment can be initiated successfully through the agnostic API.
-
-**Request:**
-```http
-POST /api/v1/payments
-Content-Type: application/json
-Authorization: Bearer <customer_jwt>
-
-{
-  "gateway_id": "stripe",
-  "amount": "99.99",
-  "currency": "USD",
-  "payment_method_type": "card",
-  "order_id": "550e8400-e29b-41d4-a716-446655440000",
-  "customer_email": "test@example.com",
-  "payment_method_data": {
-    "type": "card",
-    "number": "4242424242424242",
-    "exp_month": "12",
-    "exp_year": "2030",
-    "cvc": "123",
-    "name": "Test User"
-  },
-  "save_payment_method": false,
-  "description": "Test order payment"
-}
-```
-
-**Expected Result:**
-- `result: "success"` response
-- Payment ID returned
-- Transaction ID from provider
-- Receipt URL (if available)
-
-### 2. Initiate Payment with 3D Secure
-
-Tests 3D Secure handling for cards that require authentication.
-
-**Request:**
-Same as above, but with card number `4000002500003155`
-
-**Expected Result:**
-- `result: "requires_action"` response
-- `action_type: "three_d_secure"`
-- `action_data` containing redirect URL or 3DS parameters
-- `expires_at` timestamp
-
-### 3. Complete Payment Action
-
-Tests completing a payment after 3D Secure or redirect.
-
-**Request:**
-```http
-POST /api/v1/payments/pay_xxx/complete
-Content-Type: application/json
-Authorization: Bearer <customer_jwt>
-
-{
-  "action_type": "three_d_secure",
-  "action_data": {
-    "payment_intent_client_secret": "pi_xxx_secret_xxx"
-  }
-}
-```
-
-**Expected Result:**
-- `result: "success"` response
-- Payment status updated to `succeeded`
-
-### 4. Get Payment Status
-
-Tests retrieving payment status.
+Tests retrieving payment status for a payment on one of the caller's orders.
 
 **Request:**
 ```http
 GET /api/v1/payments/pay_xxx
-Authorization: Bearer <token>
+Authorization: Bearer <customer_jwt>
 ```
 
 **Expected Result:**
 - Payment details including status
 - Transaction ID
 - Amount and currency
-- Payment method info (last 4 digits, brand)
+- A payment on another customer's order is reported as not found
 
-### 5. Refund Payment
+### 2. Refund Payment
 
 Tests refunding a captured payment through the gateway stored on the payment.
-Refunds require an admin JWT.
+Refunds require an admin JWT; a customer JWT receives `403`.
 
 **Request:**
 ```http
@@ -207,119 +137,14 @@ Authorization: Bearer <admin_jwt>
 - Refund status
 - Original payment updated with refund info
 
-### 6. Get Available Payment Methods
+### 3. Provider Webhooks
 
-Tests retrieving available payment methods for a checkout.
-
-**Request:**
-```http
-POST /api/v1/payments/methods
-Content-Type: application/json
-Authorization: Bearer <token>
-
-{
-  "currency": "USD",
-  "amount": "99.99"
-}
-```
-
-**Expected Result:**
-- List of gateways with their supported methods
-- Required fields for each method
-- 3DS support flags
+Tests that `POST /api/v1/webhooks/:gateway` only acts on payments recorded for
+that gateway, and that refund webhooks reconcile cumulative settled amounts.
+See the automated coverage in
+`crates/rcommerce-api/tests/payment_authorization.rs`.
 
 ## Manual Testing with cURL
-
-### Get Payment Methods
-
-```bash
-curl -X POST http://localhost:8080/api/v1/payments/methods \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_CUSTOMER_JWT" \
-  -d '{
-    "currency": "USD",
-    "amount": "99.99"
-  }'
-```
-
-### Initiate Payment (Success)
-
-```bash
-curl -X POST http://localhost:8080/api/v1/payments \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_CUSTOMER_JWT" \
-  -d '{
-    "gateway_id": "stripe",
-    "amount": "99.99",
-    "currency": "USD",
-    "payment_method_type": "card",
-    "order_id": "550e8400-e29b-41d4-a716-446655440000",
-    "customer_email": "test@example.com",
-    "payment_method_data": {
-      "type": "card",
-      "number": "4242424242424242",
-      "exp_month": "12",
-      "exp_year": "2030",
-      "cvc": "123",
-      "name": "Test User"
-    },
-    "save_payment_method": false,
-    "description": "Test order payment"
-  }'
-```
-
-### Initiate Payment (3D Secure)
-
-```bash
-curl -X POST http://localhost:8080/api/v1/payments \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_CUSTOMER_JWT" \
-  -d '{
-    "gateway_id": "stripe",
-    "amount": "99.99",
-    "currency": "USD",
-    "payment_method_type": "card",
-    "order_id": "550e8400-e29b-41d4-a716-446655440000",
-    "customer_email": "test@example.com",
-    "payment_method_data": {
-      "type": "card",
-      "number": "4000002500003155",
-      "exp_month": "12",
-      "exp_year": "2030",
-      "cvc": "123",
-      "name": "Test User"
-    },
-    "save_payment_method": false,
-    "description": "Test order payment with 3DS"
-  }'
-```
-
-Expected response:
-```json
-{
-  "result": "requires_action",
-  "payment_id": "pay_xxx",
-  "action_type": "three_d_secure",
-  "action_data": {
-    "redirect_url": "https://hooks.stripe.com/3d_secure/..."
-  },
-  "expires_at": "2026-01-28T11:00:00Z"
-}
-```
-
-### Complete Payment Action
-
-```bash
-curl -X POST http://localhost:8080/api/v1/payments/pay_xxx/complete \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_CUSTOMER_JWT" \
-  -d '{
-    "action_type": "three_d_secure",
-    "action_data": {
-      "payment_intent": "pi_xxx"
-    }
-  }'
-```
 
 ### Get Payment Status
 
@@ -329,8 +154,6 @@ curl http://localhost:8080/api/v1/payments/pay_xxx \
 ```
 
 ### Refund Payment
-
-Refunds require an admin JWT and use the gateway stored on the payment.
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/payments/pay_xxx/refund \
@@ -410,55 +233,9 @@ stripe trigger payment_intent.payment_failed
 
 ## Frontend Testing Example
 
-Use an order owned by the JWT customer whose total is exactly `99.99 USD`:
-
-```javascript
-// test-payment.js
-const ORDER_ID = '550e8400-e29b-41d4-a716-446655440000';
-
-async function initiatePayment(number) {
-  const response = await fetch('http://localhost:8080/api/v1/payments', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer YOUR_CUSTOMER_JWT'
-    },
-    body: JSON.stringify({
-      gateway_id: 'stripe',
-      amount: '99.99',
-      currency: 'USD',
-      payment_method_type: 'card',
-      order_id: ORDER_ID,
-      customer_email: 'test@example.com',
-      payment_method_data: {
-        type: 'card',
-        number,
-        exp_month: '12',
-        exp_year: '2030',
-        cvc: '123',
-        name: 'Test User'
-      },
-      save_payment_method: false,
-      description: 'Test order payment'
-    })
-  });
-  return await response.json();
-}
-
-async function testPayment() {
-  const success = await initiatePayment('4242424242424242');
-  console.assert(success.result === 'success', 'Simple payment should succeed');
-
-  const challenge = await initiatePayment('4000002500003155');
-  console.assert(challenge.result === 'requires_action', '3DS should require action');
-  console.assert(challenge.action_type === 'three_d_secure', 'Action type should be 3DS');
-
-  const declined = await initiatePayment('4000000000000002');
-  console.assert(declined.result === 'failed', 'Declined card should fail');
-}
-
-testPayment().catch(console.error);
-```
+Drive the checkout flow from the storefront (`storefront/`) against a server
+configured for the gateway under test; checkout is the only path that creates a
+payment. Use the test cards above at the gateway's payment step.
 
 ## Troubleshooting
 
@@ -525,7 +302,7 @@ Before going live:
 5. **Rate limiting** - Implement rate limits on payment endpoints
 6. **Idempotency** - Use idempotency keys for retries
 7. **Authorization** - Payment endpoints require JWT; customers are restricted to their own orders/payments and refunds are admin-only
-8. **Saved methods** - Use `POST /payment-methods`, not `save_payment_method=true` during direct initiation; provider-customer mappings and local SHA-256 token hashes enforce ownership
+8. **No direct card endpoints** - Card data enters only through checkout; there are no payment-initiation or saved-card routes
 
 ## Additional Resources
 
