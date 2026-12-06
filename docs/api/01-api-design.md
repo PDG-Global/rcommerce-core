@@ -791,7 +791,9 @@ GET /v1/orders?page=2&per_page=50
 
 **Default Values:**
 - `page`: 1
-- `per_page`: 20 (min: 1, max: 100)
+- `per_page`: 20 (min: 1, max: 100) — except the customer order list
+  (`GET /v1/orders`), which defaults to 10 and caps at 50; invalid values
+  are refused there with 400
 
 **Response Meta:**
 ```json

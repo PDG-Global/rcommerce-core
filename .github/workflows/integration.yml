@@ -106,6 +106,16 @@ jobs:
           test_mode = true
           EOF
 
+      # Every file in crates/rcommerce-api/tests/ is either named below or
+      # accounted for here:
+      # - test_reporter.rs is a helper module (integration_tests.rs does
+      #   `mod test_reporter;`); cargo also builds it as an empty test
+      #   target. It holds no tests, so there is nothing to run.
+      # The core tests payment_integration_tests.rs and
+      # wechatpay_integration_tests.rs need third-party gateway test
+      # credentials (STRIPE_TEST_*, AIRWALLEX_TEST_*, WECHATPAY_*); no such
+      # credentials exist in CI and the suites skip when the env is
+      # absent, so they are deliberately not listed.
       - name: Phase 1 — Postgres-backed suites (no live server)
         run: >-
           cargo test -p rcommerce-api
@@ -114,6 +124,9 @@ jobs:
           --test e2e_test_suite
           --test integration_tests
           --test payment_authorization
+          --test inventory_levels_on_write
+          --test order_paging
+          --test address_defaults
           --no-fail-fast
           -- --ignored --test-threads=1
 
@@ -129,18 +142,25 @@ jobs:
           --test order_stock_drift
           --test order_refunds
           --test inventory_variants
+          --test cart_concurrency
+          --test coupon_delete
+          --test crypto_upgrade_compat
           --no-fail-fast
           -- --test-threads=1
 
-      # Public stock exposure + cart cap pins: not #[ignore]d (they fail
-      # without a database when CI=true), so they cannot join the --ignored
-      # command above. Single-threaded: each test serves its own app on a
-      # fresh port and seeds its own rows.
-      - name: Phase 1 — public stock exposure and cart cap pins
+      # DB-backed pin suites that are not #[ignore]d (they fail without a
+      # database when CI=true), so they cannot join the --ignored command
+      # above. Single-threaded: each test serves its own app on a fresh
+      # port or seeds its own rows.
+      - name: Phase 1 — DB-backed pin suites (not ignored)
         run: >-
           cargo test -p rcommerce-api
           --test public_stock_hidden
           --test cart_line_cap
+          --test order_fulfillment_stock
+          --test removed_routes
+          --test verified_buyer_reviews
+          --test woocommerce_order_write
           --no-fail-fast
           -- --test-threads=1
 
