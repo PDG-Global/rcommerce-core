@@ -148,13 +148,13 @@ impl OrderRepository for PostgresOrderRepository {
             query = query.bind(customer_id);
         }
         if let Some(status) = &filter.status {
-            query = query.bind(format!("{:?}", status).to_lowercase());
+            query = query.bind(status);
         }
         if let Some(payment_status) = &filter.payment_status {
-            query = query.bind(format!("{:?}", payment_status).to_lowercase());
+            query = query.bind(payment_status);
         }
         if let Some(fulfillment_status) = &filter.fulfillment_status {
-            query = query.bind(format!("{:?}", fulfillment_status).to_lowercase());
+            query = query.bind(fulfillment_status);
         }
         if let Some(date_from) = filter.date_from {
             query = query.bind(date_from);
@@ -190,7 +190,7 @@ impl OrderRepository for PostgresOrderRepository {
             query = query.bind(customer_id);
         }
         if let Some(status) = &filter.status {
-            query = query.bind(format!("{:?}", status).to_lowercase());
+            query = query.bind(status);
         }
 
         let count = query
@@ -221,9 +221,9 @@ impl OrderRepository for PostgresOrderRepository {
         .bind(&order.customer_email)
         .bind(order.billing_address_id)
         .bind(order.shipping_address_id)
-        .bind(format!("{:?}", order.status).to_lowercase())
-        .bind(format!("{:?}", order.fulfillment_status).to_lowercase())
-        .bind(format!("{:?}", order.payment_status).to_lowercase())
+        .bind(order.status)
+        .bind(order.fulfillment_status)
+        .bind(order.payment_status)
         .bind(&order.currency)
         .bind(order.subtotal)
         .bind(order.tax_total)
@@ -266,9 +266,9 @@ impl OrderRepository for PostgresOrderRepository {
         .bind(&order.customer_email)
         .bind(order.billing_address_id)
         .bind(order.shipping_address_id)
-        .bind(format!("{:?}", order.status).to_lowercase())
-        .bind(format!("{:?}", order.fulfillment_status).to_lowercase())
-        .bind(format!("{:?}", order.payment_status).to_lowercase())
+        .bind(order.status)
+        .bind(order.fulfillment_status)
+        .bind(order.payment_status)
         .bind(order.subtotal)
         .bind(order.tax_total)
         .bind(order.shipping_total)
@@ -289,7 +289,7 @@ impl OrderRepository for PostgresOrderRepository {
         let order = sqlx::query_as::<_, Order>(
             "UPDATE orders SET status = $1::order_status, updated_at = NOW() WHERE id = $2 RETURNING *",
         )
-        .bind(format!("{:?}", status).to_lowercase())
+        .bind(status)
         .bind(id)
         .fetch_one(&self.db)
         .await
@@ -300,7 +300,7 @@ impl OrderRepository for PostgresOrderRepository {
 
     async fn update_payment_status(&self, id: Uuid, status: PaymentStatus) -> Result<()> {
         sqlx::query("UPDATE orders SET payment_status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(format!("{:?}", status).to_lowercase())
+            .bind(status)
             .bind(id)
             .execute(&self.db)
             .await
@@ -311,7 +311,7 @@ impl OrderRepository for PostgresOrderRepository {
 
     async fn update_fulfillment_status(&self, id: Uuid, status: FulfillmentStatus) -> Result<()> {
         sqlx::query("UPDATE orders SET fulfillment_status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(format!("{:?}", status).to_lowercase())
+            .bind(status)
             .bind(id)
             .execute(&self.db)
             .await
