@@ -117,12 +117,21 @@ pub(crate) fn require_order_write(
 }
 
 /// Guard for Woo read routes: the key needs a read scope for the resource.
-/// Customer-bound keys may read (per-order ownership is enforced by the
-/// handlers that return customer data).
+/// Customer-bound keys are refused on the whole Woo layer — the routes
+/// exist only to emulate WooCommerce for store-level integrations (the ERP),
+/// and refusing them here means no list handler has to scope per-customer
+/// data correctly forever.
 pub(crate) fn require_read(
     auth: &crate::middleware::api_key_auth::ApiKeyAuth,
     resource: rcommerce_core::services::Resource,
 ) -> Option<axum::response::Response> {
+    if auth.customer_id.is_some() {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to view this resource.",
+        ));
+    }
     if !auth.can_read(resource) {
         return Some(super::woocommerce_error(
             403,

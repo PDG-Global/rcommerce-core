@@ -1074,3 +1074,15 @@ async fn system_status_is_operator_only() -> anyhow::Result<()> {
     assert_eq!(wc_get(&app, "/system_status", &admin).await?, 200);
     Ok(())
 }
+
+#[tokio::test]
+async fn customer_key_cannot_read_the_woo_layer() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let key = app
+        .create_api_key(Some(customer.id), &["orders:read", "customers:read"])
+        .await?;
+    assert_eq!(wc_get(&app, "/orders", &key).await?, 403);
+    assert_eq!(wc_get(&app, "/customers", &key).await?, 403);
+    Ok(())
+}
