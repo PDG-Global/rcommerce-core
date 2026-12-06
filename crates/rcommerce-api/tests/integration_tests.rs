@@ -2675,6 +2675,94 @@ async fn test_download_file_path_is_confined_to_the_upload_directory() {
     app.cleanup().await.ok();
 }
 
+/// A product title with a quote and CRLF must not break the
+/// Content-Disposition header: the download still serves the file (200),
+/// the quoted filename is sanitized, the full name is percent-encoded in
+/// filename*, and no injected header exists. The old code unwrapped the
+/// header value and panicked the handler on CR/LF.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_filename_header_is_safe() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Name Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let contents = vec![9u8; 64];
+    let file_name = format!("ben-dl-name-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), &contents).unwrap();
+    sqlx::query(
+        "UPDATE products SET product_type = 'digital', file_url = $1, file_size = $2, title = $3 WHERE id = $4",
+    )
+    .bind(&file_name)
+    .bind(contents.len() as i64)
+    .bind("Evil\"Book\r\nX-Injected: yes")
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    let response = app
+        .http_client
+        .get(format!("{}/api/v1/downloads/{token}", app.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "a weird title must not 500"
+    );
+    assert!(
+        response.headers().get("x-injected").is_none(),
+        "no header may be injected through the title"
+    );
+    let disposition = response
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .expect("disposition present")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disposition.starts_with("attachment; filename=\""));
+    assert!(disposition.contains("filename*=UTF-8''Evil%22Book%0D%0AX-Injected%3A%20yes"));
+    let quoted = disposition
+        .split("filename=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(
+        quoted.chars().all(|c| c.is_ascii_graphic() && c != '\\'),
+        "quoted filename sanitized: {quoted}"
+    );
+    assert_eq!(response.bytes().await.unwrap().to_vec(), contents);
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
 /// Test-webhook refuses internal targets before connecting: a URL pointing
 /// at loopback (literal or resolved), and plain http in production mode,
 /// are 400s and the local listener never sees a connection. The old route
@@ -2705,13 +2793,16 @@ async fn test_test_webhook_refuses_internal_targets_without_connecting() {
         }
     });
 
-    let mut webhook_ids = Vec::new();
-    for url in [
+    // Create refuses internal targets up front: nothing internal is ever
+    // stored for a future dispatcher to inherit.
+    let bad_urls = [
         format!("http://{target_addr}/hook"),  // http + loopback literal
         format!("https://{target_addr}/hook"), // loopback literal under https
         "https://localhost/hook".to_string(),  // resolves to loopback
         "http://example.com/hook".to_string(), // http in production mode
-    ] {
+        "https://[::1]/hook".to_string(),      // IPv6 loopback literal
+    ];
+    for url in &bad_urls {
         let response = app
             .http_client
             .post(format!("{}/api/v1/admin/webhooks", app.base_url()))
@@ -2724,9 +2815,70 @@ async fn test_test_webhook_refuses_internal_targets_without_connecting() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status().as_u16(), 200, "create {url}");
-        let body: serde_json::Value = response.json().await.unwrap();
-        webhook_ids.push(body["id"].as_str().unwrap().to_string());
+        assert_eq!(response.status().as_u16(), 400, "create must refuse {url}");
+    }
+
+    // A public URL passes create and update; an internal one is refused on
+    // update too.
+    let response = app
+        .http_client
+        .post(format!("{}/api/v1/admin/webhooks", app.base_url()))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "name": "ssrf-public",
+            "url": "https://8.8.8.8/hook",
+            "events": ["order.paid"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "public create");
+    let body: serde_json::Value = response.json().await.unwrap();
+    let public_id = body["id"].as_str().unwrap().to_string();
+    let response = app
+        .http_client
+        .put(format!(
+            "{}/api/v1/admin/webhooks/{public_id}",
+            app.base_url()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "url": "https://1.1.1.1/hook" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "public update");
+    for url in ["http://127.0.0.1:9/hook", "https://localhost/hook"] {
+        let response = app
+            .http_client
+            .put(format!(
+                "{}/api/v1/admin/webhooks/{public_id}",
+                app.base_url()
+            ))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({ "url": url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400, "update must refuse {url}");
+    }
+
+    // The delivery gate still holds for rows that predate it: insert the
+    // refused URLs directly, as a legacy row would sit in the DB.
+    let mut webhook_ids = Vec::new();
+    for url in &bad_urls {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO webhooks (id, name, url, secret, events, is_active, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, true, NOW(), NOW())",
+        )
+        .bind(id)
+        .bind("ssrf-legacy")
+        .bind(url)
+        .bind("0000000000000000000000000000000000000000000000000000000000000000")
+        .bind(vec!["order.paid".to_string()])
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+        webhook_ids.push(id.to_string());
     }
 
     // Every test delivery is refused as a client error, with a reason
@@ -2804,7 +2956,7 @@ async fn test_test_webhook_refuses_internal_targets_without_connecting() {
     assert_eq!(response.status().as_u16(), 403);
 
     listener_task.abort();
-    for id in &webhook_ids {
+    for id in webhook_ids.iter().chain(std::iter::once(&public_id)) {
         sqlx::query("DELETE FROM webhook_deliveries WHERE webhook_id = $1::uuid")
             .bind(id)
             .execute(&app.db_pool)

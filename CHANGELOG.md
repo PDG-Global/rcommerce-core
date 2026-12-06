@@ -24,18 +24,26 @@
     caller. It now requires https (http only when `payment.test_mode` is on),
     resolves the host itself and refuses loopback, private, link-local
     (including the cloud metadata address), CGNAT, ULA, multicast,
-    unspecified and IPv4-mapped addresses, connects only to an address it
-    checked (a second DNS answer cannot swap the target), follows no
-    redirects, uses short timeouts, reads at most 64 KiB of the response,
-    and never stores or echoes the body — the answer is the status code and
-    latency only.
+    unspecified, reserved 240/4, 192.0.0/24, 198.18/15, the documentation
+    ranges, and IPv4-mapped addresses; transition mechanisms (NAT64, 6to4,
+    Teredo) are judged by their embedded IPv4. IP literals — IPv6 included —
+    are checked directly. The same gate runs at webhook create and update,
+    so an internal target can never be stored for a future dispatcher.
+    Delivery connects only to an address it checked (a second DNS answer
+    cannot swap the target), follows no redirects, uses short timeouts,
+    reads at most 64 KiB of the response, and never stores or echoes the
+    body — the answer is the status code and latency only.
   Also fixed while wiring the routes: local-storage downloads fed the signed
   URL into the filesystem reader, so every file download answered 500; the
   route now streams the stored file, confined to the upload directory
   (admin-supplied `file_url` text can no longer traverse out with `..`, an
   absolute path, or a symlink — refused with 400). The download response no
   longer carries an unverified "signed" URL: its `download_url` is the token
-  route itself and `expires_at` is the link's own expiry (or null). All
+  route itself and `expires_at` is the link's own expiry (or null). The
+  `Content-Disposition` filename is sanitized to safe ASCII and the full
+  title is carried percent-encoded as `filename*=UTF-8''…` — a quote can no
+  longer break out of the quoted filename and CR/LF in a title can no
+  longer panic the handler. All
   handlers in both files answer via `Error` (their real status, generic 5xx
   messages, details logged), and webhook update failures are no longer
   swallowed.

@@ -29,6 +29,40 @@ fn download_url(token: &str) -> String {
     format!("/api/v1/downloads/{}", token)
 }
 
+/// Build a safe Content-Disposition for a download. Product titles are
+/// admin-supplied text: a `"` must not break out of the quoted filename and
+/// CR/LF must never reach a header value. The quoted filename is sanitized
+/// to ASCII graphics without quotes or backslashes; the full name is also
+/// carried RFC 5987-style as `filename*=UTF-8''<percent-encoded>`. Returns
+/// None when no safe value can be built — the caller sends plain
+/// `attachment` instead of panicking.
+fn content_disposition(file_name: &str) -> Option<header::HeaderValue> {
+    let ascii: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && *c != '"' && *c != '\\')
+        .collect();
+    let mut ext = String::new();
+    for byte in file_name.as_bytes() {
+        let c = *byte as char;
+        if c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '!' | '#' | '$' | '&' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~'
+            )
+        {
+            ext.push(c);
+        } else {
+            ext.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let value = if ascii.is_empty() {
+        format!("attachment; filename*=UTF-8''{ext}")
+    } else {
+        format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{ext}")
+    };
+    header::HeaderValue::from_str(&value).ok()
+}
+
 /// List downloads for an order (its customer, or an admin)
 ///
 /// GET /api/v1/orders/{id}/downloads
@@ -106,16 +140,24 @@ pub async fn download_file(
                 .get_file_stream(&download_response.storage_path)
                 .await
             {
-                Ok(file_data) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .header(
-                        header::CONTENT_DISPOSITION,
-                        format!("attachment; filename=\"{}\"", download_response.file_name),
-                    )
-                    .header(header::CONTENT_LENGTH, file_data.len())
-                    .body(Body::from(file_data))
-                    .unwrap(),
+                Ok(file_data) => {
+                    // A title that cannot be made safe falls back to plain
+                    // `attachment`; no header value is ever unwrapped.
+                    let disposition = content_disposition(&download_response.file_name)
+                        .unwrap_or_else(|| header::HeaderValue::from_static("attachment"));
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CONTENT_DISPOSITION, disposition)
+                        .header(header::CONTENT_LENGTH, file_data.len())
+                        .body(Body::from(file_data))
+                        .unwrap_or_else(|e| {
+                            tracing::error!("Failed to build download response: {}", e);
+                            let mut response = Response::new(Body::from("Download failed"));
+                            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                            response
+                        })
+                }
                 Err(Error::Validation(msg)) => Response::builder()
                     .status(StatusCode::BAD_REQUEST)
                     .body(Body::from(msg))
@@ -237,4 +279,75 @@ pub fn admin_router() -> Router<AppState> {
         "/admin/orders/{id}/items/{item_id}/downloads",
         post(create_download),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_sanitizes_quotes_and_control_chars() {
+        // A quote must not break out of the quoted filename
+        let value = content_disposition("evil\"; filename*=UTF-8''evil.exe; x=\"")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(value.starts_with("attachment; filename=\""));
+        // The quoted part carries no quote, backslash or control character
+        let quoted = value
+            .split("filename=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(!quoted.contains('"') && !quoted.contains('\\'));
+        assert!(quoted.chars().all(|c| c.is_ascii_graphic()));
+        // The full name survives percent-encoded in filename*
+        assert!(value.contains("filename*=UTF-8''evil%22%3B%20"));
+    }
+
+    #[test]
+    fn content_disposition_never_carries_crlf() {
+        let value = content_disposition("book\r\nX-Injected: yes\r\n.pdf")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!value.contains('\r') && !value.contains('\n'));
+        assert!(value.contains("filename*=UTF-8''book%0D%0AX-Injected%3A%20yes%0D%0A.pdf"));
+    }
+
+    #[test]
+    fn content_disposition_keeps_unicode_in_filename_star() {
+        let value = content_disposition("Buch — Prüfung.pdf")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(value.contains("filename*=UTF-8''Buch%20%E2%80%94%20Pr%C3%BCfung.pdf"));
+        // The ASCII fallback drops what it cannot spell safely
+        let quoted = value
+            .split("filename=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(quoted.is_ascii());
+    }
+
+    #[test]
+    fn content_disposition_falls_back_when_nothing_safe_remains() {
+        // Only control characters and quotes: no quoted filename at all
+        let value = content_disposition("\r\n\"\\")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(value.starts_with("attachment; filename*=UTF-8''"));
+        assert!(!value.contains("filename=\""));
+        assert!(!value.contains('\r') && !value.contains('\n'));
+    }
 }

@@ -162,10 +162,9 @@ pub async fn create_webhook(
 ) -> Result<Json<WebhookResponse>, Error> {
     let pool = state.db.pool();
 
-    // Validate URL
-    if !request.url.starts_with("http://") && !request.url.starts_with("https://") {
-        return Err(Error::validation("Webhook URL must use http or https"));
-    }
+    // Validate the URL with the same gate the test delivery uses, so a
+    // future dispatcher cannot inherit an internal target from the DB.
+    resolve_webhook_target(&request.url, state.payment_test_mode).await?;
 
     // Validate events
     if request.events.is_empty() {
@@ -234,9 +233,9 @@ pub async fn update_webhook(
     }
 
     if let Some(url) = request.url {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(Error::validation("Webhook URL must use http or https"));
-        }
+        // Same gate as create and test delivery: no internal target may be
+        // stored for a future dispatcher.
+        resolve_webhook_target(&url, state.payment_test_mode).await?;
         sqlx::query("UPDATE webhooks SET url = $1, updated_at = NOW() WHERE id = $2")
             .bind(&url)
             .bind(id)
@@ -319,10 +318,16 @@ pub async fn delete_webhook(State(state): State<AppState>, Path(id): Path<Uuid>)
 const MAX_TEST_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Whether an address is one a webhook must never reach: loopback, private,
-/// link-local (including the 169.254.169.254 metadata address), CGNAT, ULA,
+/// link-local (including the 169.254.169.254 metadata address), CGNAT,
+/// 240.0.0.0/4 (reserved, incl. broadcast), 192.0.0.0/24 (IETF assignments),
+/// 198.18.0.0/15 (benchmarking), the TEST-NET documentation ranges, ULA,
 /// multicast, unspecified, and IPv4-mapped IPv6. The whole 0.0.0.0/8 block
-/// is refused with unspecified (it routes to loopback on some systems), and
-/// deprecated IPv4-compatible IPv6 is judged by its embedded IPv4 address.
+/// is refused with unspecified (it routes to loopback on some systems).
+/// Transition mechanisms are judged by their embedded IPv4: IPv4-compatible
+/// (deprecated), NAT64 64:ff9b::/96, 6to4 2002::/16, Teredo 2001::/32 (server
+/// and de-obfuscated client address); the NAT64 local-use 64:ff9b:1::/48
+/// block (variable embedding) and 2001:db8::/32 documentation are refused
+/// outright.
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_v4(v4),
@@ -333,22 +338,45 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 return true;
             }
             let segments = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+            };
             // IPv4-compatible IPv6 (::a.b.c.d, deprecated): judge the
             // embedded IPv4 address (::1 and :: fall out as forbidden too).
             if segments[..6].iter().all(|&s| s == 0) {
-                let embedded = Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    segments[6] as u8,
-                    (segments[7] >> 8) as u8,
-                    segments[7] as u8,
-                );
-                return is_forbidden_v4(embedded);
+                return is_forbidden_v4(embedded(segments[6], segments[7]));
+            }
+            // NAT64 well-known prefix 64:ff9b::/96: judge the embedded IPv4
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2..6].iter().all(|&s| s == 0)
+            {
+                return is_forbidden_v4(embedded(segments[6], segments[7]));
+            }
+            // NAT64 local-use prefix 64:ff9b:1::/48: the embedding varies
+            // with the prefix length, so refuse the whole local-use block
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 2002::/16: the embedded IPv4 is the host's own address
+            if segments[0] == 0x2002 {
+                return is_forbidden_v4(embedded(segments[1], segments[2]));
+            }
+            // Teredo 2001::/32: the server IPv4 sits in bytes 4..8 and the
+            // client IPv4 is obfuscated (XOR 0xFF) in the last 4 bytes;
+            // judge both
+            if segments[0] == 0x2001 && segments[1] == 0x0000 {
+                let server = embedded(segments[2], segments[3]);
+                let client =
+                    Ipv4Addr::from(u32::from(embedded(segments[6], segments[7])) ^ 0xffff_ffff);
+                return is_forbidden_v4(server) || is_forbidden_v4(client);
             }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (segments[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8) // docs 2001:db8::/32
         }
     }
 }
@@ -363,6 +391,12 @@ fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
         || v4.is_unspecified()
         || octets[0] == 0 // 0.0.0.0/8 "this network"
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+        || octets[0] >= 240 // 240.0.0.0/4 reserved, incl. 255.255.255.255
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) // 192.0.0.0/24 IETF
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) // 198.18.0.0/15 benchmark
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2) // TEST-NET-1
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100) // TEST-NET-2
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113) // TEST-NET-3
 }
 
 /// Parse and check a webhook URL before any connection is made: https only
@@ -393,10 +427,17 @@ async fn resolve_webhook_target(
         .port_or_known_default()
         .ok_or_else(|| Error::validation("Webhook URL has no port"))?;
 
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|_| Error::validation("Webhook host does not resolve"))?
-        .collect();
+    // IP literals are checked directly and pinned: host_str() keeps the
+    // brackets on IPv6, which would fail resolution and refuse the address
+    // on the wrong branch. Only domain names go through DNS.
+    let addresses: Vec<SocketAddr> = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
+        Some(url::Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
+        _ => tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|_| Error::validation("Webhook host does not resolve"))?
+            .collect(),
+    };
     if addresses.is_empty() {
         return Err(Error::validation("Webhook host does not resolve"));
     }
@@ -673,6 +714,27 @@ mod tests {
             "::ffff:8.8.8.8",
             "::127.0.0.1",
             "::10.0.0.1",
+            // Reserved / IETF / benchmarking / documentation
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            // NAT64: well-known /96 judged by the embedded IPv4, local-use
+            // /48 refused outright
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            // 6to4: judged by the embedded IPv4
+            "2002:7f00:1::",
+            "2002:a00:1::",
+            // Teredo: server IPv4, and the de-obfuscated client IPv4
+            "2001:0:7f00:1::1",
+            "2001:0:808:808:0:0:80ff:fffe",
         ];
         for ip in forbidden {
             let parsed: IpAddr = ip.parse().unwrap();
@@ -689,8 +751,18 @@ mod tests {
             "169.255.1.1",
             "223.255.255.255",
             "2606:4700::1111",
-            "2001:db8::1",
             "fbff::1",
+            // Just outside the reserved / IETF / benchmark / doc blocks
+            "192.0.1.1",
+            "192.0.3.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "198.51.101.1",
+            "203.0.114.1",
+            // Transition mechanisms embedding a PUBLIC IPv4 are fine
+            "64:ff9b::808:808",
+            "2002:808:808::",
+            "2001:0:808:808:0:0:fefd:fcfb",
         ];
         for ip in allowed {
             let parsed: IpAddr = ip.parse().unwrap();
@@ -733,6 +805,22 @@ mod tests {
         assert!(resolve_webhook_target("https://[::1]/", false)
             .await
             .is_err());
+        // IPv6 literals reach the ADDRESS gate, not the resolver: the
+        // bracketed host_str used to fail lookup and refuse on the wrong
+        // branch. The refusal must name the forbidden address...
+        let err = resolve_webhook_target("https://[::1]/", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Validation(m) if m.contains("forbidden address")),
+            "{err}"
+        );
+        // ...and a PUBLIC IPv6 literal is checked directly and pinned
+        let (host, addr) = resolve_webhook_target("https://[2606:4700::1111]/", false)
+            .await
+            .expect("public IPv6 literal must pass");
+        assert_eq!(addr.ip().to_string(), "2606:4700::1111");
+        assert_eq!(host, "[2606:4700::1111]");
         assert!(resolve_webhook_target("https://169.254.169.254/", true)
             .await
             .is_err());

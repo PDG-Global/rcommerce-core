@@ -577,12 +577,16 @@ POST   /v1/admin/webhooks/:id/test        # Test webhook delivery
 GET    /v1/admin/webhooks/:id/deliveries  # Get delivery history
 ```
 
-Test deliveries are SSRF-hardened: https only (http only when
+Webhook URLs pass the same SSRF gate at create and update time, so an
+internal target can never be stored for a future dispatcher. Test
+deliveries are SSRF-hardened: https only (http only when
 `payment.test_mode` is on), internal addresses (loopback, private,
-link-local, CGNAT, ULA, multicast, unspecified, IPv4-mapped) are refused
-before connecting, the connection is pinned to the checked address, no
-redirects are followed, and the answer carries only the status code and
-latency — never the response body.
+link-local, CGNAT, ULA, multicast, unspecified, reserved 240/4,
+192.0.0/24, 198.18/15, documentation ranges, IPv4-mapped, and transition
+mechanisms — NAT64, 6to4, Teredo — judged by their embedded IPv4) are
+refused before connecting, the connection is pinned to the checked
+address, no redirects are followed, and the answer carries only the
+status code and latency — never the response body.
 
 ### Digital Downloads
 
@@ -596,10 +600,14 @@ POST   /v1/admin/orders/:id/items/:item_id/downloads       # New download link f
 The customer-facing list requires a paid, unrefunded order owned by the
 caller; anything else answers 404. The download count is incremented
 atomically, so parallel requests cannot exceed the product's download
-limit; expired and exhausted links answer 400. The streamed file is
-confined to the storage upload directory: a product `file_url` that
-traverses outside it (parent path, absolute path, or symlink) is refused
-with 400.
+limit; expired and exhausted links answer 400. The count is consumed even
+if reading the file afterwards fails (for example an admin misconfigured
+the product's file path). The streamed file is confined to the storage
+upload directory: a product `file_url` that traverses outside it (parent
+path, absolute path, or symlink) is refused with 400. The
+`Content-Disposition` filename is sanitized (ASCII, no quotes or control
+characters) and the full product title is carried percent-encoded as
+`filename*=UTF-8''…`.
 
 **Webhook Events:**
 - `order.created` - New order placed
