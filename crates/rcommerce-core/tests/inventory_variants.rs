@@ -237,7 +237,10 @@ async fn inventory_commit_reservation_no_matching_row_does_not_fail() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(status, "committed", "reservation must still be committed");
+    assert_eq!(
+        status, "active",
+        "reservation must stay active so it cannot become a stuck committed claim"
+    );
 
     cleanup(&pool, product_id, location_id).await;
 }

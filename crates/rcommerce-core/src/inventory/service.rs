@@ -13,6 +13,26 @@ pub struct InventoryService {
     config: InventoryConfig,
 }
 
+/// Outcome of a release attempt on one reservation.
+///
+/// `changed` is true when the claim's status or quantity moved (including a
+/// status-only flip of an ACTIVE/EXPIRED claim, which moves no stock).
+/// `units_moved` is how many units of physical stock the restock actually
+/// moved under the row lock — the caller's requested quantity clamped to the
+/// reservation's remaining quantity. Callers that mirror the restock elsewhere
+/// (products count, stock movement) must use THIS number, not their snapshot.
+pub struct ReleaseOutcome {
+    pub changed: bool,
+    pub units_moved: i32,
+}
+
+impl ReleaseOutcome {
+    const UNCHANGED: ReleaseOutcome = ReleaseOutcome {
+        changed: false,
+        units_moved: 0,
+    };
+}
+
 impl Clone for InventoryService {
     fn clone(&self) -> Self {
         Self {
@@ -146,23 +166,24 @@ impl InventoryService {
         quantity: i32,
     ) -> Result<bool> {
         let mut tx = self.db.pool().begin().await?;
-        let released = self
+        let outcome = self
             .release_reservation_on(reservation_id, quantity, &mut tx)
             .await?;
         tx.commit().await?;
-        Ok(released)
+        Ok(outcome.changed)
     }
 
     /// Transaction-aware core of [`Self::release_reservation`]: runs the
     /// balanced restock on the caller's connection so it can join an existing
     /// transaction (e.g. `reconcile_order_refund`'s atomic rollback). The
     /// restock logic lives here only — release is the single restock authority.
+    /// Returns whether the claim changed and the units actually moved.
     pub async fn release_reservation_on(
         &self,
         reservation_id: uuid::Uuid,
         quantity: i32,
         conn: &mut sqlx::PgConnection,
-    ) -> Result<bool> {
+    ) -> Result<ReleaseOutcome> {
         let reservation = sqlx::query_as::<_, StockReservation>(
             "SELECT * FROM stock_reservations WHERE id = $1 FOR UPDATE",
         )
@@ -170,13 +191,13 @@ impl InventoryService {
         .fetch_optional(&mut *conn)
         .await?;
         let Some(reservation) = reservation else {
-            return Ok(false);
+            return Ok(ReleaseOutcome::UNCHANGED);
         };
         match reservation.status {
             ReservationStatus::Committed => {
                 let units = quantity.min(reservation.quantity);
                 if units <= 0 {
-                    return Ok(false);
+                    return Ok(ReleaseOutcome::UNCHANGED);
                 }
                 let updated = sqlx::query(
                     r#"
@@ -204,7 +225,7 @@ impl InventoryService {
                         "release_reservation matched no inventory_levels row; \
                          claim left committed so no phantom restock is logged"
                     );
-                    return Ok(false);
+                    return Ok(ReleaseOutcome::UNCHANGED);
                 }
                 if units >= reservation.quantity {
                     sqlx::query(
@@ -222,7 +243,10 @@ impl InventoryService {
                     .execute(&mut *conn)
                     .await?;
                 }
-                Ok(true)
+                Ok(ReleaseOutcome {
+                    changed: true,
+                    units_moved: units,
+                })
             }
             ReservationStatus::Active | ReservationStatus::Expired => {
                 sqlx::query(
@@ -231,9 +255,14 @@ impl InventoryService {
                 .bind(reservation_id)
                 .execute(&mut *conn)
                 .await?;
-                Ok(true)
+                Ok(ReleaseOutcome {
+                    changed: true,
+                    units_moved: 0,
+                })
             }
-            ReservationStatus::Released | ReservationStatus::Fulfilled => Ok(false),
+            ReservationStatus::Released | ReservationStatus::Fulfilled => {
+                Ok(ReleaseOutcome::UNCHANGED)
+            }
         }
     }
 
@@ -345,6 +374,10 @@ impl InventoryService {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(reservation) = reservation else {
+            tracing::info!(
+                reservation_id = %reservation_id,
+                "commit_reservation found no active reservation; nothing committed"
+            );
             return Ok(false);
         };
 
@@ -365,14 +398,10 @@ impl InventoryService {
         .execute(&mut *tx)
         .await?;
 
-        // Mark reservation as committed
-        sqlx::query(
-            "UPDATE stock_reservations SET status = 'committed', updated_at = NOW() WHERE id = $1 AND status = 'active'",
-        )
-        .bind(reservation_id)
-        .execute(&mut *tx)
-        .await?;
-
+        // If no level row matched, leave the reservation ACTIVE rather than
+        // committing it: release and fulfil refuse to flip a claim whose level
+        // row is missing, so a committed claim here could never clear and would
+        // be flagged by the drift report forever.
         if result.rows_affected() == 0 {
             tracing::warn!(
                 reservation_id = %reservation_id,
@@ -381,13 +410,21 @@ impl InventoryService {
                 location_id = %reservation.location_id,
                 quantity = reservation.quantity,
                 "commit_reservation matched no inventory_levels row; \
-                 reservation committed but stock was not decremented \
-                 (e.g. NULL-variant reservation on a variants-only product)"
+                 reservation left active so it cannot become a stuck committed claim"
             );
+            return Ok(false);
         }
 
+        // Mark reservation as committed
+        sqlx::query(
+            "UPDATE stock_reservations SET status = 'committed', updated_at = NOW() WHERE id = $1 AND status = 'active'",
+        )
+        .bind(reservation_id)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
     /// Update inventory levels (receiving new stock)
