@@ -124,9 +124,6 @@ jobs:
           --test e2e_test_suite
           --test integration_tests
           --test payment_authorization
-          --test inventory_levels_on_write
-          --test order_paging
-          --test address_defaults
           --no-fail-fast
           -- --ignored --test-threads=1
 
@@ -161,6 +158,9 @@ jobs:
           --test removed_routes
           --test verified_buyer_reviews
           --test woocommerce_order_write
+          --test inventory_levels_on_write
+          --test order_paging
+          --test address_defaults
           --no-fail-fast
           -- --test-threads=1
 
