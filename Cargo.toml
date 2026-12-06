@@ -9,7 +9,7 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/PDG-Global/rcommerce-core"
 homepage = "https://rcommerce.app"
-rust-version = "1.89.0"
+rust-version = "1.94.0"
 
 [workspace.dependencies]
 # rustls with ring crypto provider (avoids aws-lc-sys for cross-compilation)
@@ -29,7 +29,7 @@ http = "1.0"
 tower-http = { version = "0.5", features = ["trace", "cors", "compression-br", "compression-deflate", "compression-gzip"] }
 
 # Database
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "json", "rust_decimal", "derive"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "json", "rust_decimal", "derive"] }
 deepool = { version = "0.6", features = ["rt_tokio_1"] }
 deepool-postgres = "0.6"
 migration = "0.3"

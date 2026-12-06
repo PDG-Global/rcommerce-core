@@ -137,7 +137,8 @@ impl BundleService {
             param_count + 2
         );
 
-        let mut query_builder = sqlx::query_as::<_, BundleComponent>(&query);
+        let mut query_builder =
+            sqlx::query_as::<_, BundleComponent>(sqlx::AssertSqlSafe(query.as_str()));
 
         if let Some(quantity) = request.quantity {
             query_builder = query_builder.bind(quantity);

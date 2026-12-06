@@ -16,7 +16,7 @@ provides guidelines for contributing to the project.
 
 ## Prerequisites
 
-- Rust 1.89.0 or later
+- Rust 1.94.0 or later
 - PostgreSQL 14+
 - Git
 

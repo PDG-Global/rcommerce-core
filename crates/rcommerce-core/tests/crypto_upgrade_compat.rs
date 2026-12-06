@@ -69,9 +69,8 @@ fn pre_upgrade_jwt_is_still_accepted() {
     let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.validate_aud = false; // same setting as AuthService::verify_token
 
-    let token = format!(
-        "{PRE_UPGRADE_JWT_HEADER}.{PRE_UPGRADE_JWT_PAYLOAD}.{PRE_UPGRADE_JWT_SIGNATURE}"
-    );
+    let token =
+        format!("{PRE_UPGRADE_JWT_HEADER}.{PRE_UPGRADE_JWT_PAYLOAD}.{PRE_UPGRADE_JWT_SIGNATURE}");
     let data = decode::<JwtClaims>(&token, &key, &validation)
         .expect("a token issued with jsonwebtoken 9 must decode under 12");
     assert_eq!(

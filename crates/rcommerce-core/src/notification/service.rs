@@ -209,21 +209,28 @@ impl NotificationService {
         since: Option<DateTime<Utc>>,
     ) -> Result<DeliveryStats> {
         let mut query = String::from("SELECT status, COUNT(*) FROM delivery_attempts WHERE 1=1");
+        let mut param_count = 0;
 
-        if let Some(ch) = channel {
-            query.push_str(&format!(
-                " AND channel = '{}'",
-                format!("{:?}", ch).to_lowercase()
-            ));
+        if channel.is_some() {
+            param_count += 1;
+            query.push_str(&format!(" AND channel = ${}", param_count));
         }
 
-        if let Some(date) = since {
-            query.push_str(&format!(" AND created_at >= '{}'", date));
+        if since.is_some() {
+            param_count += 1;
+            query.push_str(&format!(" AND created_at >= ${}", param_count));
         }
 
         query.push_str(" GROUP BY status");
 
-        let rows = sqlx::query(&query).fetch_all(self.db()).await?;
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(query.as_str()));
+        if let Some(ch) = channel {
+            q = q.bind(format!("{:?}", ch).to_lowercase());
+        }
+        if let Some(date) = since {
+            q = q.bind(date);
+        }
+        let rows = q.fetch_all(self.db()).await?;
 
         let mut stats = DeliveryStats::default();
 

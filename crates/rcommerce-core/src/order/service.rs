@@ -545,7 +545,7 @@ impl OrderService {
         query.push_str(" ORDER BY created_at DESC");
 
         // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Order>(&query);
+        let mut query_builder = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(query.as_str()));
 
         if let Some(customer_id) = filter.customer_id {
             query_builder = query_builder.bind(customer_id);
