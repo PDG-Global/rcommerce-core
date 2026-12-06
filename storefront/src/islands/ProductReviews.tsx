@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Review, ReviewSummary, ReviewableOrder, ReviewableOrdersResponse } from '../lib/types';
 import { apiFetchAuthenticated, getAuthToken, ApiError } from '../lib/api';
-import { formatDate } from '../lib/date';
+import { formatDate, formatDateShort } from '../lib/date';
 
 interface Props {
   productId: string;
@@ -221,7 +221,7 @@ export default function ProductReviews({ productId, initialReviews, initialAvera
                 <form onSubmit={handleSubmit} className="space-y-4">
                   {eligibleOrders.length === 1 ? (
                     <p className="border border-rcommerce-200 bg-white px-3 py-2.5 text-sm text-rcommerce-600">
-                      Reviewing order {eligibleOrders[0].order_number}, ordered {formatDate(eligibleOrders[0].created_at)}
+                      Reviewing order {eligibleOrders[0].order_number}, ordered {formatDateShort(eligibleOrders[0].created_at)}
                     </p>
                   ) : (
                     <div>
@@ -237,7 +237,7 @@ export default function ProductReviews({ productId, initialReviews, initialAvera
                       >
                         {eligibleOrders.map((o) => (
                           <option key={o.id} value={o.id}>
-                            {o.order_number} · ordered {formatDate(o.created_at)}
+                            {o.order_number} · ordered {formatDateShort(o.created_at)}
                           </option>
                         ))}
                       </select>
