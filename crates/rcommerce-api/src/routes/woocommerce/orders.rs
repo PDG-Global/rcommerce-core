@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::middleware::api_key_auth::ApiKeyAuth;
 use crate::state::AppState;
+use rcommerce_core::services::Resource;
 
 use super::pagination;
 use super::types::*;
@@ -867,12 +868,41 @@ pub async fn get_order(
 }
 
 /// PUT /wp-json/wc/v3/orders/:id
+/// Allowed order-status transitions for the Woo write path. Cancel and
+/// refund are refused before this is consulted (they must go through the
+/// dedicated flows); terminal states accept no change; re-sending the
+/// current status is a no-op so idempotent ERP updates keep working.
+/// `completed` is only reachable once the order is being prepared or held —
+/// never straight from `pending`.
+fn wc_status_transition_allowed(current: &str, target: &str) -> bool {
+    if current == target {
+        return true;
+    }
+    match (current, target) {
+        ("pending", "confirmed") | ("pending", "on_hold") => true,
+        ("confirmed", "on_hold") | ("confirmed", "completed") => true,
+        ("processing", "on_hold") | ("processing", "completed") => true,
+        ("on_hold", "confirmed") | ("on_hold", "processing") | ("on_hold", "completed") => true,
+        _ => false,
+    }
+}
+
 pub async fn update_order(
     State(state): State<AppState>,
     Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
     Json(body): Json<UpdateOrderRequest>,
 ) -> Response {
+    // Writes need an orders-write scope; a read-only accounting key or a
+    // customer key must not change any order
+    if !auth.can_write(Resource::Orders) {
+        return super::super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to update orders.",
+        );
+    }
+
     let order_id = match resolve_order_id(&state, &id).await {
         Ok(uuid) => uuid,
         Err(response) => return response,
@@ -883,20 +913,78 @@ pub async fn update_order(
         // Woo "completed" means shipped; "processing" means being prepared
         let fulfillment_status = fulfillment_for_wc_status(&new_status).map(str::to_string);
 
-        // Transition detection for the shipped notification: only email when
-        // the order was not already shipped. Read-only; does not change the
-        // UPDATE semantics below.
-        let was_shipped: bool = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fulfillment_status::text FROM orders WHERE id = $1",
+        // Read the order's current state once: for the ownership check, the
+        // transition rules, and the shipped-notification detection.
+        let facts = sqlx::query(
+            "SELECT status::text AS status, fulfillment_status::text AS fulfillment_status, customer_id FROM orders WHERE id = $1",
         )
         .bind(order_id)
         .fetch_optional(state.db.pool())
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-        .map(|s| s == "shipped")
-        .unwrap_or(false);
+        .await;
+        let facts = match facts {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return super::super::woocommerce_error(
+                    404,
+                    "woocommerce_rest_invalid_id",
+                    "Invalid ID.",
+                );
+            }
+            Err(e) => {
+                tracing::error!("WC order update read: {}", e);
+                return super::super::woocommerce_error(
+                    500,
+                    "internal_server_error",
+                    "Internal server error.",
+                );
+            }
+        };
+        let current_status: String = {
+            use sqlx::Row;
+            facts.get("status")
+        };
+        let order_customer: Option<uuid::Uuid> = {
+            use sqlx::Row;
+            facts.try_get("customer_id").ok().flatten()
+        };
+        let was_shipped: bool = {
+            use sqlx::Row;
+            facts
+                .try_get::<Option<String>, _>("fulfillment_status")
+                .ok()
+                .flatten()
+                .map(|s| s == "shipped")
+                .unwrap_or(false)
+        };
+
+        // Ownership: a customer key may only touch its own orders
+        if let Some(cid) = auth.customer_id {
+            if order_customer != Some(cid) && !auth.is_admin() {
+                return super::super::woocommerce_error(
+                    403,
+                    "woocommerce_rest_forbidden",
+                    "Sorry, you are not allowed to update this order.",
+                );
+            }
+        }
+
+        // Cancel and refund must go through the dedicated flows (stock and
+        // payment side effects); terminal states accept no further change;
+        // anything else follows the transition table.
+        if matches!(rcommerce_status.as_str(), "cancelled" | "refunded") {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "Cancelling or refunding an order must go through the cancel/refund endpoints.",
+            );
+        }
+        if !wc_status_transition_allowed(&current_status, &rcommerce_status) {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "Invalid order status transition.",
+            );
+        }
 
         let result = sqlx::query(
             "UPDATE orders SET status = $1::order_status, \
@@ -928,6 +1016,56 @@ pub async fn update_order(
 
     // Return updated order
     get_order(State(state), Extension(auth), Path(order_id.to_string())).await
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::wc_status_transition_allowed;
+
+    #[test]
+    fn erp_forward_chain_is_allowed() {
+        assert!(wc_status_transition_allowed("pending", "confirmed"));
+        assert!(wc_status_transition_allowed("confirmed", "completed"));
+        assert!(wc_status_transition_allowed("processing", "completed"));
+        assert!(wc_status_transition_allowed("confirmed", "on_hold"));
+        assert!(wc_status_transition_allowed("on_hold", "confirmed"));
+        assert!(wc_status_transition_allowed("on_hold", "processing"));
+        assert!(wc_status_transition_allowed("on_hold", "completed"));
+        assert!(wc_status_transition_allowed("processing", "on_hold"));
+    }
+
+    #[test]
+    fn resending_the_current_status_is_a_noop() {
+        for status in ["pending", "confirmed", "processing", "on_hold", "completed"] {
+            assert!(wc_status_transition_allowed(status, status));
+        }
+    }
+
+    #[test]
+    fn pending_cannot_jump_to_completed() {
+        // The abuse shape from the incident: an unpaid order marked done
+        assert!(!wc_status_transition_allowed("pending", "completed"));
+    }
+
+    #[test]
+    fn terminal_states_accept_no_change() {
+        for current in ["completed", "cancelled", "refunded"] {
+            for target in ["pending", "confirmed", "processing", "on_hold"] {
+                assert!(
+                    !wc_status_transition_allowed(current, target),
+                    "{current} must not move to {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backwards_moves_are_refused() {
+        assert!(!wc_status_transition_allowed("confirmed", "pending"));
+        assert!(!wc_status_transition_allowed("processing", "pending"));
+        assert!(!wc_status_transition_allowed("processing", "confirmed"));
+        assert!(!wc_status_transition_allowed("on_hold", "pending"));
+    }
 }
 
 #[cfg(test)]
