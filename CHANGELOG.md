@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-06
 
+- Reserved stock now stays consistent when a paid order is cancelled,
+  refunded or fulfilled. Migration 025 adds the `fulfilled` reservation
+  status; the read-only report
+  `crates/rcommerce-core/sql/reserved_drift_report.sql` lists reservations
+  that disagree with their orders.
+- The WooCommerce-compatible authentication middleware no longer writes
+  consumer credentials to the logs.
 - Removed unused legacy write endpoints: `POST /api/v1/orders`,
   `POST /api/v1/payments`, `POST /api/v1/payments/:id/complete`,
   `POST /api/v1/payments/methods`, and the saved-card routes
