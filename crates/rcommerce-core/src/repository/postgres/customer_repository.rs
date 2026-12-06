@@ -8,6 +8,21 @@ use crate::{
     Result,
 };
 
+/// The e-mail unique constraint refusing a second account is a client error:
+/// two sign-ups can both pass the service's existence check and race here.
+/// Match the constraint by name so an unrelated unique violation is never
+/// reported as a duplicate e-mail.
+fn duplicate_email(e: sqlx::Error) -> crate::Error {
+    match &e {
+        sqlx::Error::Database(db)
+            if db.is_unique_violation() && db.constraint() == Some("customers_email_key") =>
+        {
+            crate::Error::validation("Email already exists")
+        }
+        _ => crate::Error::Database(e),
+    }
+}
+
 #[derive(Clone)]
 pub struct PostgresCustomerRepository {
     db: PostgresDb,
@@ -43,7 +58,8 @@ impl PostgresCustomerRepository {
         .bind(request.accepts_marketing)
         .bind(request.currency)
         .fetch_one(self.db.pool())
-        .await?;
+        .await
+        .map_err(duplicate_email)?;
 
         Ok(customer)
     }
@@ -68,7 +84,8 @@ impl PostgresCustomerRepository {
         .bind(request.currency)
         .bind(password_hash)
         .fetch_one(self.db.pool())
-        .await?;
+        .await
+        .map_err(duplicate_email)?;
 
         Ok(customer)
     }
@@ -291,7 +308,8 @@ impl CustomerRepositoryTrait for PostgresCustomerRepository {
         .bind(request.accepts_marketing)
         .bind(request.currency)
         .fetch_one(self.db.pool())
-        .await?;
+        .await
+        .map_err(duplicate_email)?;
 
         Ok(customer)
     }
@@ -381,6 +399,110 @@ impl PostgresCustomerRepository {
         .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped
+    /// without it locally, failed without it in CI (see `skip_db_test`).
+    async fn test_pool() -> Option<sqlx::PgPool> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
+                return None;
+            }
+        };
+        if let Err(e) = crate::ensure_test_migrations(&pool).await {
+            crate::skip_db_test(format!("migration failed: {e}"));
+            return None;
+        }
+        Some(pool)
+    }
+
+    fn request(email: &str) -> CreateCustomerRequest {
+        CreateCustomerRequest {
+            email: email.to_string(),
+            first_name: "Twice".to_string(),
+            last_name: "Registered".to_string(),
+            phone: None,
+            accepts_marketing: false,
+            currency: crate::models::Currency::USD,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_account_for_an_email_is_a_validation_error() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresCustomerRepository::new(PostgresDb::new(pool.clone()));
+        let email = format!("twice_{}@example.com", Uuid::new_v4());
+        repo.create_with_password(request(&email), "hash".to_string())
+            .await
+            .unwrap();
+        let again = repo
+            .create_with_password(request(&email), "hash".to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&again, crate::Error::Validation(msg) if msg == "Email already exists"),
+            "the same client error the service's existence check gives: {again:?}"
+        );
+        let again = repo.create_with_request(request(&email)).await.unwrap_err();
+        assert!(
+            matches!(&again, crate::Error::Validation(msg) if msg == "Email already exists"),
+            "{again:?}"
+        );
+        let again = repo.create(request(&email)).await.unwrap_err();
+        assert!(
+            matches!(&again, crate::Error::Validation(msg) if msg == "Email already exists"),
+            "{again:?}"
+        );
+        sqlx::query("DELETE FROM customers WHERE email = $1")
+            .bind(&email)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// A unique violation on a different constraint (here the primary key)
+    /// must stay a database error — never be relabelled "Email already exists".
+    #[tokio::test]
+    async fn other_unique_violations_stay_database_errors() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let repo = PostgresCustomerRepository::new(PostgresDb::new(pool.clone()));
+        let email = format!("pkcol_{}@example.com", Uuid::new_v4());
+        let first = repo.create_with_request(request(&email)).await.unwrap();
+        let other_email = format!("pkcol_{}@example.com", Uuid::new_v4());
+        let err = sqlx::query(
+            "INSERT INTO customers (id, email, first_name, last_name) VALUES ($1, $2, 'P', 'K')",
+        )
+        .bind(first.id)
+        .bind(&other_email)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(duplicate_email(err), crate::Error::Database(_)),
+            "a primary-key collision is not a duplicate e-mail"
+        );
+        sqlx::query("DELETE FROM customers WHERE email = $1")
+            .bind(&email)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }
 

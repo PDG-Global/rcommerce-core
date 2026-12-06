@@ -2167,6 +2167,123 @@ async fn test_concurrent_cancellations_cancel_an_order_once() {
     app.cleanup().await.ok();
 }
 
+/// Sign-ups racing for one e-mail: one account is created, the others are
+/// refused as a client error (no server error)
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_simultaneous_registrations_of_one_email() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let email = format!("race_{}@example.com", Uuid::new_v4());
+    let register = || {
+        app.http_client
+            .post(format!("{}/api/v1/auth/register", app.base_url()))
+            .json(&serde_json::json!({
+                "email": email, "password": "RacePassword123!",
+                "first_name": "Race", "last_name": "Test"
+            }))
+            .send()
+    };
+    let (a, b, c, d) = tokio::join!(register(), register(), register(), register());
+    let statuses: Vec<u16> = [a, b, c, d]
+        .into_iter()
+        .map(|r| r.expect("Failed to register").status().as_u16())
+        .collect();
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 201).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(
+        statuses.iter().all(|s| *s == 201 || *s == 400),
+        "{statuses:?}"
+    );
+    app.cleanup().await.ok();
+}
+
+/// Merging a guest cart that holds a product the customer's cart already has
+/// adds the quantities on ONE line (2 + 3 = 5), below the 50 cap. Regression
+/// pin: a merge that kept the larger quantity instead of adding would pass
+/// the cap test (50 + 50 → 50) but fail here.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_cart_merge_adds_quantities_of_the_same_product() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let token = app.login(&customer.email, &password).await.unwrap();
+    let shared = app
+        .create_test_product("Merge shared", Decimal::new(1000, 2), 100)
+        .await
+        .unwrap();
+    let guest_only = app
+        .create_test_product("Merge guest only", Decimal::new(250, 2), 100)
+        .await
+        .unwrap();
+
+    // The customer's cart: 2 of the shared product
+    let mine: CartWithItems = app
+        .http_client
+        .get(format!("{}/api/v1/carts/me", app.base_url()))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    app.add_item_to_cart(mine.cart.id, shared, 2, &token)
+        .await
+        .unwrap();
+
+    // A guest cart: 3 of the shared product and 1 other (guest UUID access,
+    // no Authorization header — the current guest-cart model)
+    let (guest_id, session_token) = app.create_guest_cart().await.unwrap();
+    for (product, quantity) in [(shared, 3), (guest_only, 1)] {
+        let response = app
+            .http_client
+            .post(format!(
+                "{}/api/v1/carts/{}/items",
+                app.base_url(),
+                guest_id
+            ))
+            .json(&serde_json::json!({
+                "product_id": product, "quantity": quantity
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "guest add: {}",
+            response.status()
+        );
+    }
+
+    let response = app
+        .http_client
+        .post(format!("{}/api/v1/carts/merge", app.base_url()))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "session_token": session_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let merged: CartWithItems = response.json().await.unwrap();
+    assert_eq!(merged.cart.id, mine.cart.id);
+    let quantity = |product| {
+        merged
+            .items
+            .iter()
+            .filter(|i| i.product_id == product)
+            .map(|i| i.quantity)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(quantity(shared), vec![5], "one line, quantities added");
+    assert_eq!(quantity(guest_only), vec![1]);
+    // 5 x 10.00 + 2.50
+    assert_eq!(merged.cart.subtotal, Decimal::new(5250, 2));
+    app.cleanup().await.ok();
+}
+
 /// Helper macro for running tests with reporting
 #[macro_export]
 macro_rules! test_with_report {
