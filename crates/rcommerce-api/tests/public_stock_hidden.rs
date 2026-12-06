@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use rcommerce_api::middleware::optional_auth_middleware;
+use rcommerce_api::middleware::{client_ip_middleware, optional_auth_middleware};
 use rcommerce_api::state::{AppState, AppStateParams};
 use rcommerce_core::config::RateLimitConfig;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService};
@@ -39,7 +39,7 @@ use rcommerce_core::{Config, FileUploadService, StripeGateway};
 
 fn test_database_url() -> String {
     std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://jeremy@localhost:5432/rcommerce_scratch".to_string())
+        .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string())
 }
 
 async fn test_pool() -> Option<PgPool> {
@@ -161,7 +161,13 @@ fn public_app(state: AppState) -> Router {
             state.clone(),
             optional_auth_middleware,
         ));
-    Router::new().nest("/api/v1", routes).with_state(state)
+    Router::new()
+        .nest("/api/v1", routes)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            client_ip_middleware,
+        ))
+        .with_state(state)
 }
 
 fn client() -> reqwest::Client {

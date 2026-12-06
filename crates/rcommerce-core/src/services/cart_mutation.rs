@@ -6,7 +6,10 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    models::{AddToCartInput, Cart, CartItem, UpdateCartItemInput},
+    models::{
+        cart_line_cap_message, AddToCartInput, Cart, CartItem, UpdateCartItemInput,
+        MAX_CART_LINE_QUANTITY,
+    },
     repository::{CouponRepository, Database},
     services::{
         cart_service::{BundleCartDetails, ProductDetails},
@@ -59,6 +62,7 @@ impl PostgresCartMutation {
             .map_or(0, |item| item.quantity)
             .checked_add(input.quantity)
             .ok_or_else(|| Error::validation("Quantity is too large"))?;
+        ensure_line_cap(requested, &product_details.title)?;
         ensure_stock(
             &mut tx,
             input.product_id,
@@ -137,6 +141,9 @@ impl PostgresCartMutation {
             .map_or(0, |item| item.quantity)
             .checked_add(quantity)
             .ok_or_else(|| Error::validation("Quantity is too large"))?;
+        // The cap counts bundles ordered, not the component units they
+        // expand to (a 16-set pack may legitimately put 800 sets in the cart).
+        ensure_line_cap(parent_quantity, &bundle_details.title)?;
 
         for component in &bundle_details.components {
             if component.quantity <= 0 {
@@ -158,13 +165,15 @@ impl PostgresCartMutation {
                 .map_or(0, |item| item.quantity)
                 .checked_add(increment)
                 .ok_or_else(|| Error::validation("Bundle component quantity is too large"))?;
+            // Name what the customer ordered (the bundle), never the short
+            // component: which component is low is itself a stock signal.
             ensure_stock(
                 &mut tx,
                 component.product_id,
                 None,
                 requested,
                 1,
-                &component.title,
+                &bundle_details.title,
             )
             .await?;
         }
@@ -300,6 +309,7 @@ impl PostgresCartMutation {
                 if original.quantity <= 0 {
                     return Err(Error::internal("Bundle parent has an invalid quantity"));
                 }
+                ensure_line_cap(input.quantity, &item.title)?;
                 for child in children {
                     if child.quantity % original.quantity != 0 {
                         return Err(Error::internal("Bundle component quantity is inconsistent"));
@@ -310,13 +320,14 @@ impl PostgresCartMutation {
                     })?;
                     // Bundle components reserve stock in units of the component
                     // product; pack multipliers apply to standalone lines only.
+                    // The refusal names the bundle the customer is updating.
                     ensure_stock(
                         &mut tx,
                         child.product_id,
                         child.variant_id,
                         requested,
                         1,
-                        &child.title,
+                        &item.title,
                     )
                     .await?;
                 }
@@ -331,6 +342,7 @@ impl PostgresCartMutation {
         } else if input.quantity > 0 {
             // Regular line: quantity counts packs; convert inside this same
             // locked transaction using the CURRENT stored pack size.
+            ensure_line_cap(input.quantity, &item.title)?;
             let pack_size = line_pack_size(&mut tx, item.product_id, item.variant_id).await?;
             ensure_stock(
                 &mut tx,
@@ -362,6 +374,150 @@ impl PostgresCartMutation {
         };
         tx.commit().await?;
         Ok(stored)
+    }
+
+    /// Merge the guest cart's lines into the customer cart under the line cap.
+    ///
+    /// Matching lines (same product + variant) are combined and clamped to
+    /// MAX_CART_LINE_QUANTITY, so repeated merges can never accumulate past
+    /// the cap and no duplicate lines are created. Bundle parents merge as
+    /// ordered packs; their component lines are regenerated from the merged
+    /// parent quantity so parent and children stay consistent. Merge never
+    /// reads stock — checkout gates that — and conflicts with existing bundle
+    /// lines are refused exactly like the add path.
+    pub(crate) async fn merge_items(&self, from_cart_id: Uuid, to_cart_id: Uuid) -> Result<()> {
+        let mut tx = self.db.pool().begin().await?;
+        // Lock both carts in a stable order so concurrent merges cannot deadlock.
+        let (first, second) = if from_cart_id < to_cart_id {
+            (from_cart_id, to_cart_id)
+        } else {
+            (to_cart_id, from_cart_id)
+        };
+        lock_cart(&mut tx, first).await?;
+        lock_cart(&mut tx, second).await?;
+        let guest_items = lock_items(&mut tx, from_cart_id).await?;
+        let items = lock_items(&mut tx, to_cart_id).await?;
+
+        for guest in &guest_items {
+            if guest.quantity <= 0 {
+                continue;
+            }
+            // Component lines are regenerated from their merged parent.
+            if is_bundle_component(guest) {
+                continue;
+            }
+            if is_bundle_parent(guest) {
+                let bundle_id = bundle_parent_product_id(guest)?;
+                let parent = items
+                    .iter()
+                    .find(|item| item.product_id == guest.product_id && item.variant_id.is_none());
+                if let Some(item) = parent {
+                    ensure_bundle_parent(item, bundle_id)?;
+                    if item.quantity <= 0 {
+                        return Err(Error::internal("Bundle parent has an invalid quantity"));
+                    }
+                }
+                let merged = parent
+                    .map_or(0, |item| item.quantity)
+                    .checked_add(guest.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?
+                    .min(MAX_CART_LINE_QUANTITY);
+
+                // Per-pack multipliers: the customer's existing children win;
+                // components only the guest knows about use the guest's ratio.
+                let mut multipliers: Vec<(Uuid, i32, &CartItem)> = Vec::new();
+                for child in items.iter().filter(|child| {
+                    is_bundle_component(child)
+                        && bundle_component_parent_id(child).ok() == Some(bundle_id)
+                }) {
+                    let parent_quantity = parent.map_or(guest.quantity, |item| item.quantity);
+                    if child.quantity % parent_quantity != 0 {
+                        return Err(Error::internal("Bundle component quantity is inconsistent"));
+                    }
+                    multipliers.push((child.product_id, child.quantity / parent_quantity, child));
+                }
+                let guest_only: Vec<&CartItem> = guest_items
+                    .iter()
+                    .filter(|child| {
+                        is_bundle_component(child)
+                            && bundle_component_parent_id(child).ok() == Some(bundle_id)
+                            && !multipliers.iter().any(|(id, _, _)| *id == child.product_id)
+                    })
+                    .collect();
+                for child in guest_only {
+                    if child.quantity % guest.quantity != 0 {
+                        return Err(Error::internal("Bundle component quantity is inconsistent"));
+                    }
+                    multipliers.push((child.product_id, child.quantity / guest.quantity, child));
+                }
+
+                match parent {
+                    Some(item) => {
+                        update_quantity(&mut tx, item, merged).await?;
+                    }
+                    None => {
+                        let mut item = guest.clone();
+                        item.id = Uuid::new_v4();
+                        item.cart_id = to_cart_id;
+                        item.quantity = merged;
+                        item.calculate_totals();
+                        item.created_at = Utc::now();
+                        item.updated_at = Utc::now();
+                        insert_item(&mut tx, &item).await?;
+                    }
+                }
+
+                for (product_id, multiplier, source) in multipliers {
+                    let requested = multiplier.checked_mul(merged).ok_or_else(|| {
+                        Error::validation("Bundle component quantity is too large")
+                    })?;
+                    let existing = items
+                        .iter()
+                        .find(|item| item.product_id == product_id && item.variant_id.is_none());
+                    if let Some(item) = existing {
+                        ensure_bundle_component(item, bundle_id)?;
+                        update_quantity(&mut tx, item, requested).await?;
+                    } else {
+                        let mut item = source.clone();
+                        item.id = Uuid::new_v4();
+                        item.cart_id = to_cart_id;
+                        item.quantity = requested;
+                        item.calculate_totals();
+                        item.created_at = Utc::now();
+                        item.updated_at = Utc::now();
+                        insert_item(&mut tx, &item).await?;
+                    }
+                }
+            } else {
+                let existing = items.iter().find(|item| {
+                    item.product_id == guest.product_id && item.variant_id == guest.variant_id
+                });
+                if let Some(item) = existing {
+                    ensure_regular(item)?;
+                }
+                let merged = existing
+                    .map_or(0, |item| item.quantity)
+                    .checked_add(guest.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?
+                    .min(MAX_CART_LINE_QUANTITY);
+                if let Some(item) = existing {
+                    update_quantity(&mut tx, item, merged).await?;
+                } else {
+                    let mut item = guest.clone();
+                    item.id = Uuid::new_v4();
+                    item.cart_id = to_cart_id;
+                    item.quantity = merged;
+                    item.calculate_totals();
+                    item.created_at = Utc::now();
+                    item.updated_at = Utc::now();
+                    insert_item(&mut tx, &item).await?;
+                }
+            }
+        }
+
+        self.recalculate_tx(&mut tx, to_cart_id).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn remove_item(&self, cart_id: Uuid, item_id: Uuid) -> Result<()> {
@@ -560,6 +716,17 @@ async fn update_quantity(
     .bind(total)
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// The per-line order cap, checked before any stock lookup so the
+/// accept/refuse boundary is a fixed policy number, never the on-hand level.
+/// `quantity` is what the customer orders (packs / bundles), not the units a
+/// bundle expands to. The message carries the policy number only — no stock.
+fn ensure_line_cap(quantity: i32, title: &str) -> Result<()> {
+    if quantity > MAX_CART_LINE_QUANTITY {
+        return Err(Error::validation(cart_line_cap_message(title)));
+    }
+    Ok(())
 }
 
 async fn ensure_stock(

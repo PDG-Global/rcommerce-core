@@ -7,7 +7,7 @@
 //! - Cart merging
 //! - Coupon application
 
-use crate::middleware::JwtAuth;
+use crate::middleware::{ClientIp, JwtAuth};
 use crate::state::AppState;
 use axum::{
     extract::{Extension, Path, State},
@@ -18,6 +18,7 @@ use axum::{
 use rcommerce_core::{
     models::{
         AddToCartInput, ApplyCouponInput, CartIdentifier, CartWithItems, UpdateCartItemInput,
+        MAX_CART_LINE_QUANTITY,
     },
     services::cart_service::ProductDetails,
     Error,
@@ -123,9 +124,24 @@ pub struct AddItemRequest {
 pub async fn add_item_to_cart(
     State(state): State<AppState>,
     Extension(auth): Extension<Option<JwtAuth>>,
+    Extension(client_ip): Extension<ClientIp>,
     Path(cart_id): Path<Uuid>,
     Json(request): Json<AddItemRequest>,
 ) -> Result<Json<rcommerce_core::models::CartItem>, Error> {
+    // Per-IP cart budget, on top of the general limiter and independent of
+    // the cart: fresh guest carts must not reset it. Every add counts,
+    // including refusals — this is what makes halving probes expensive.
+    if !state
+        .cart_rate_limiter
+        .check_and_increment(client_ip.ip())
+        .await
+    {
+        return Err(Error::HttpError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many cart requests. Please try again later.".to_string(),
+        ));
+    }
+
     let cart_with_items = get_cart_for_request(&state, cart_id, auth.as_ref()).await?;
 
     // Validate quantity
@@ -144,6 +160,16 @@ pub async fn add_item_to_cart(
         return Err(Error::not_found("Product not found"));
     }
 
+    // Per-line order cap, before any stock lookup: the accept/refuse boundary
+    // sits at a fixed policy number, never at the on-hand level. The locked
+    // cart mutation re-checks it authoritatively (existing line + increment).
+    if request.quantity > MAX_CART_LINE_QUANTITY {
+        return Err(Error::validation(format!(
+            "You can order up to {} of '{}' at a time",
+            MAX_CART_LINE_QUANTITY, product_detail.product.title
+        )));
+    }
+
     // Bundle products are expanded into their components.
     if product_detail.product.product_type == rcommerce_core::models::ProductType::Bundle {
         let components = state
@@ -155,6 +181,27 @@ pub async fn add_item_to_cart(
             return Err(Error::validation(
                 "This bundle has no components configured",
             ));
+        }
+
+        // The cap counts bundles ordered (existing parent line + this add),
+        // not the component units they expand to.
+        let existing_bundles = cart_with_items
+            .items
+            .iter()
+            .filter(|item| item.product_id == request.product_id && item.variant_id.is_none())
+            .try_fold(0_i32, |total, item| {
+                total
+                    .checked_add(item.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))
+            })?;
+        let requested_bundles = existing_bundles
+            .checked_add(request.quantity)
+            .ok_or_else(|| Error::validation("Quantity is too large"))?;
+        if requested_bundles > MAX_CART_LINE_QUANTITY {
+            return Err(Error::validation(format!(
+                "You can order up to {} of '{}' at a time",
+                MAX_CART_LINE_QUANTITY, product_detail.product.title
+            )));
         }
 
         // Validate component stock availability.
@@ -185,15 +232,17 @@ pub async fn add_item_to_cart(
                 .get_product_inventory(component_product.id)
                 .await?;
             if inventory.total_available <= 0 {
+                // Name what the customer ordered (the bundle), never the
+                // short component: which component is low is a stock signal.
                 return Err(Error::validation(format!(
                     "'{}' is out of stock",
-                    component_product.title
+                    product_detail.product.title
                 )));
             }
             if required > inventory.total_available {
                 return Err(Error::validation(format!(
                     "Not enough stock for '{}'",
-                    component_product.title
+                    product_detail.product.title
                 )));
             }
         }
@@ -289,20 +338,9 @@ pub async fn add_item_to_cart(
             )
         };
 
-    // Check real-time inventory availability. When a variant is selected,
-    // validate against that variant's stock only — never another variant's.
-    let total_available = if let Some(variant_id) = request.variant_id {
-        state
-            .inventory_service
-            .get_available_stock_for_product(request.product_id, Some(variant_id))
-            .await?
-    } else {
-        state
-            .inventory_service
-            .get_product_inventory(target_product_id)
-            .await?
-            .total_available
-    };
+    // Cross-line cap: the same product+variant already in the cart counts
+    // toward the limit, so adding 50 twice never reaches 100. Checked before
+    // any stock lookup; the locked mutation re-checks authoritatively.
     let existing_quantity = cart_with_items
         .items
         .iter()
@@ -317,6 +355,27 @@ pub async fn add_item_to_cart(
     let requested_total = existing_quantity
         .checked_add(request.quantity)
         .ok_or_else(|| Error::validation("Quantity is too large"))?;
+    if requested_total > MAX_CART_LINE_QUANTITY {
+        return Err(Error::validation(format!(
+            "You can order up to {} of '{}' at a time",
+            MAX_CART_LINE_QUANTITY, product_detail.product.title
+        )));
+    }
+
+    // Check real-time inventory availability. When a variant is selected,
+    // validate against that variant's stock only — never another variant's.
+    let total_available = if let Some(variant_id) = request.variant_id {
+        state
+            .inventory_service
+            .get_available_stock_for_product(request.product_id, Some(variant_id))
+            .await?
+    } else {
+        state
+            .inventory_service
+            .get_product_inventory(target_product_id)
+            .await?
+            .total_available
+    };
 
     if total_available <= 0 {
         return Err(Error::validation(format!(
@@ -408,14 +467,38 @@ pub struct UpdateItemRequest {
 pub async fn update_cart_item(
     State(state): State<AppState>,
     Extension(auth): Extension<Option<JwtAuth>>,
+    Extension(client_ip): Extension<ClientIp>,
     Path((cart_id, item_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<UpdateItemRequest>,
 ) -> Result<Json<rcommerce_core::models::CartItem>, Error> {
-    get_cart_for_request(&state, cart_id, auth.as_ref()).await?;
+    // Same per-IP budget as add: probing by updating counts too.
+    if !state
+        .cart_rate_limiter
+        .check_and_increment(client_ip.ip())
+        .await
+    {
+        return Err(Error::HttpError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many cart requests. Please try again later.".to_string(),
+        ));
+    }
+
+    let cart_with_items = get_cart_for_request(&state, cart_id, auth.as_ref()).await?;
 
     // Validate quantity (0 is allowed - removes item)
     if request.quantity < 0 {
         return Err(Error::validation("Quantity cannot be negative"));
+    }
+
+    // Cap pre-check before the mutation's stock lookup; the locked mutation
+    // re-checks authoritatively. An unknown item still gets the mutation's 404.
+    if let Some(item) = cart_with_items.items.iter().find(|i| i.id == item_id) {
+        if request.quantity > MAX_CART_LINE_QUANTITY {
+            return Err(Error::validation(format!(
+                "You can order up to {} of '{}' at a time",
+                MAX_CART_LINE_QUANTITY, item.title
+            )));
+        }
     }
 
     // Create update input

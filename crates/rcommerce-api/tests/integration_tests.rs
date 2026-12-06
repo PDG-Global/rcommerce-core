@@ -297,6 +297,10 @@ impl TestApp {
             .route("/health", get(|| async { "OK" }))
             .nest("/api/v1", api_routes(app_state.clone()))
             .layer(tower_http::trace::TraceLayer::new_for_http())
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                rcommerce_api::middleware::client_ip_middleware,
+            ))
             .with_state(app_state)
     }
 

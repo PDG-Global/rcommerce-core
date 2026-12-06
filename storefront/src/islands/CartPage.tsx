@@ -9,6 +9,9 @@ export default function CartPage() {
   const [coupon, setCoupon] = useState('');
   const [couponError, setCouponError] = useState<string | null>(null);
   const [couponLoading, setCouponLoading] = useState(false);
+  // Per-row refusal messages (stock / order cap): a failed quantity update
+  // must never fail silently — the customer sees the API's reason.
+  const [updateErrors, setUpdateErrors] = useState<Record<string, string>>({});
 
   const refreshCart = async () => {
     const c = await getOrCreateCart();
@@ -27,12 +30,25 @@ export default function CartPage() {
 
   const handleUpdate = async (itemId: string, qty: number) => {
     if (!cart) return;
-    if (qty <= 0) {
-      await removeCartItem(cart.id, itemId);
-    } else {
-      await updateCartItem(cart.id, itemId, qty);
+    setUpdateErrors((prev) => {
+      if (!(itemId in prev)) return prev;
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    try {
+      if (qty <= 0) {
+        await removeCartItem(cart.id, itemId);
+      } else {
+        await updateCartItem(cart.id, itemId, qty);
+      }
+      await refreshCart();
+    } catch (err: any) {
+      setUpdateErrors((prev) => ({
+        ...prev,
+        [itemId]: err?.message || 'Could not update the quantity',
+      }));
     }
-    await refreshCart();
   };
 
   const handleCoupon = async (e: React.FormEvent) => {
@@ -104,12 +120,15 @@ export default function CartPage() {
                   <p className="mt-1 text-sm text-rcommerce-600">{cart.currency} {formatMoney(item.unit_price)}</p>
                 </div>
               </div>
-              <div className="sm:col-span-2 flex sm:justify-center">
+              <div className="sm:col-span-2 flex flex-col items-center sm:justify-center">
                 <div className="inline-flex items-center border border-rcommerce-300">
                   <button onClick={() => handleUpdate(item.id, item.quantity - 1)} aria-label="Decrease quantity" className="w-9 h-9 flex items-center justify-center text-rcommerce-600 hover:bg-rcommerce-100">−</button>
                   <span className="w-10 text-center text-sm font-medium">{item.quantity}</span>
                   <button onClick={() => handleUpdate(item.id, item.quantity + 1)} aria-label="Increase quantity" className="w-9 h-9 flex items-center justify-center text-rcommerce-600 hover:bg-rcommerce-100">+</button>
                 </div>
+                {updateErrors[item.id] && (
+                  <p role="alert" className="mt-1 text-xs text-rcommerce-danger text-center">{updateErrors[item.id]}</p>
+                )}
               </div>
               <div className="sm:col-span-2 sm:text-right font-semibold text-rcommerce-900">
                 {cart.currency} {formatMoney(item.total)}

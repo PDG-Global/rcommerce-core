@@ -132,14 +132,15 @@ jobs:
           --no-fail-fast
           -- --test-threads=1
 
-      # Public stock exposure pins: not #[ignore]d (they fail without a
-      # database when CI=true), so they cannot join the --ignored command
-      # above. Single-threaded: each test serves its own app on a fresh
-      # port and seeds its own rows.
-      - name: Phase 1 — public stock exposure pins
+      # Public stock exposure + cart cap pins: not #[ignore]d (they fail
+      # without a database when CI=true), so they cannot join the --ignored
+      # command above. Single-threaded: each test serves its own app on a
+      # fresh port and seeds its own rows.
+      - name: Phase 1 — public stock exposure and cart cap pins
         run: >-
           cargo test -p rcommerce-api
           --test public_stock_hidden
+          --test cart_line_cap
           --no-fail-fast
           -- --test-threads=1
 

@@ -153,6 +153,10 @@ fn app_router(state: AppState) -> Router {
             state.clone(),
             rcommerce_api::middleware::optional_auth_middleware,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rcommerce_api::middleware::client_ip_middleware,
+        ))
         .with_state(state)
 }
 

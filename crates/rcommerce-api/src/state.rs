@@ -150,6 +150,10 @@ pub struct AppState {
     pub auth_rate_limiter: AuthRateLimiter,
     /// Contact-form submissions per client IP, independent of auth limits.
     pub contact_rate_limiter: AuthRateLimiter,
+    /// Cart add/update attempts per client IP (30/min), on top of the general
+    /// limiter. Per IP, not per cart: fresh guest carts must not reset it.
+    /// Bounds binary-search stock probing — every attempt costs budget.
+    pub cart_rate_limiter: AuthRateLimiter,
     /// Trusted-proxy-aware client IP resolver (rate limiting, login
     /// throttling, API-key audit).
     pub client_ip_resolver: ClientIpResolver,
@@ -183,6 +187,10 @@ impl AppState {
         let auth_rate_limiter = AuthRateLimiter::new(5, 60, rate_limiting.max_tracked_ips.max(1));
         let contact_rate_limiter =
             AuthRateLimiter::new(5, 60 * 60, rate_limiting.max_tracked_ips.max(1));
+        // Cart add/update: 30 attempts per minute per IP. A halving probe
+        // needs ~16 requests per product; this makes sustained probing
+        // expensive without touching normal shopping.
+        let cart_rate_limiter = AuthRateLimiter::new(30, 60, rate_limiting.max_tracked_ips.max(1));
 
         // Trusted-proxy-aware client IP resolution. Server startup validates
         // the configured CIDRs before AppState is built; this fallback only
@@ -318,6 +326,7 @@ impl AppState {
             redis: params.redis,
             auth_rate_limiter,
             contact_rate_limiter,
+            cart_rate_limiter,
             client_ip_resolver,
             login_throttle,
             dummy_password_hash,

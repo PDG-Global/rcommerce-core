@@ -26,6 +26,17 @@ export class ApiError extends Error {
   }
 }
 
+// The API wraps error messages in a category prefix ("Validation error: …",
+// "HTTP 429 Too Many Requests error: …", "Not found: …"). Customers see the
+// message itself, not the wrapper — strip it once here so every surface
+// (cart rows, add-to-cart alerts, checkout) renders the plain text.
+export function friendlyErrorMessage(message: string): string {
+  return message.replace(
+    /^(?:Validation error|HTTP \d{3}[^:]*error|Not found|Unauthorized|Forbidden|Rate limit error|Payment error|Shipping error):\s*/,
+    '',
+  );
+}
+
 export async function apiFetchJson<T = unknown>(path: string, options?: RequestInit): Promise<T> {
   const res = await apiFetch(path, options);
   if (!res.ok) {
@@ -47,7 +58,7 @@ export async function apiFetchJson<T = unknown>(path: string, options?: RequestI
     } else if (err.message) {
       message = err.message;
     }
-    const apiErr = new ApiError(message, res.status);
+    const apiErr = new ApiError(friendlyErrorMessage(message), res.status);
     (apiErr as any).code = typeof err.error === 'object' ? err.error?.code : undefined;
     throw apiErr;
   }

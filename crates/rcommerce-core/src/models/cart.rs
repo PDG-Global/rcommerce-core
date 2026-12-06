@@ -93,6 +93,23 @@ pub struct CartItem {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Maximum quantity of one product a customer may order per cart line.
+/// Counts WHAT THE CUSTOMER ORDERS: packs
+/// count as packs, and a bundle counts as the number of bundles ordered —
+/// the component units a bundle expands to are exempt. Enforced on add and
+/// update, before any stock lookup, so the accept/refuse boundary sits at a
+/// fixed policy number instead of the on-hand level: halving the quantity
+/// can then only reveal "at least 50", never the exact stock above it.
+/// Below 50 the exact level is still findable by halving; the per-IP cart
+/// rate limit makes that expensive rather than impossible.
+pub const MAX_CART_LINE_QUANTITY: i32 = 50;
+
+/// The fixed cap refusal, shared by cart add/update, cart merge and the
+/// checkout backstop so every surface says exactly the same thing.
+pub fn cart_line_cap_message(title: &str) -> String {
+    format!("You can order up to {MAX_CART_LINE_QUANTITY} of '{title}' at a time")
+}
+
 /// Input for adding an item to cart
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 pub struct AddToCartInput {
