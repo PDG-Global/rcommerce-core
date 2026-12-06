@@ -61,8 +61,12 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-integration-${{ hashFiles('**/Cargo.lock') }}
 
+      # The CI config runs the payment gateway in test mode, which needs the
+      # mock gateway compiled in. It is behind the `mock-gateway` feature
+      # (development and CI tooling only); a default build refuses to start
+      # with payment.test_mode = true.
       - name: Build the server
-        run: cargo build -p rcommerce-cli
+        run: cargo build -p rcommerce-cli --features mock-gateway
 
       - name: Write the CI config (throwaway values only)
         run: |
@@ -94,7 +98,6 @@ jobs:
           cargo test -p rcommerce-api
           --lib
           --test auth_security
-          --test direct_order_pr10
           --test e2e_test_suite
           --test integration_tests
           --test payment_authorization

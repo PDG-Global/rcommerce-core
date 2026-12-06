@@ -12,6 +12,13 @@ rust-version.workspace = true
 name = "rcommerce"
 path = "src/main.rs"
 
+[features]
+default = []
+# Builds a server that contains the mock payment gateway, so a config with
+# payment.test_mode = true can start. Development and CI tooling only; never
+# enable for a release build.
+mock-gateway = ["rcommerce-api/mock-gateway"]
+
 [dependencies]
 # Core library
 rcommerce-core = { path = "../rcommerce-core" }
@@ -84,3 +91,5 @@ comrak = "0.26"
 [dev-dependencies]
 # E2E tests mount the real API routers in-process
 axum = { workspace = true }
+# The E2E tests register the mock gateway in-process.
+rcommerce-core = { path = "../rcommerce-core", features = ["mock-gateway"] }

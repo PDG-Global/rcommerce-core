@@ -127,3 +127,6 @@ tempfile = "3.8"
 [features]
 default = []
 integration-tests = []
+# Compiles the in-memory mock payment gateway. Development and test tooling
+# only; release builds with default features do not contain it.
+mock-gateway = []

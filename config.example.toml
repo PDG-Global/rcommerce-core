@@ -453,11 +453,14 @@ format = "Json"
 # PAYMENT GATEWAYS
 # =============================================================================
 [payment]
-# Checkout gateway: "mock", "stripe", or "airwallex".
-# Mock requires test_mode = true and must never be used in production.
+# Checkout gateway: "stripe", "airwallex", or "mock".
+# "mock" exists only in builds compiled with the `mock-gateway` cargo feature
+# (development and test tooling) and additionally requires test_mode = true.
+# A release build (default features) does not contain it and refuses to start
+# with test_mode = true or default_gateway = "mock".
 default_gateway = "mock"
 
-# Enable the mock gateway for local development and test servers.
+# Register the mock gateway (development/test builds only, see above).
 # For production, set test_mode = false, select "airwallex" or "stripe",
 # and enable that gateway with valid credentials below.
 test_mode = true
