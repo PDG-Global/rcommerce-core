@@ -588,6 +588,74 @@ impl TestApp {
         Ok((status_code, body))
     }
 
+    /// The WooCommerce integer id the tracking routes take
+    pub async fn wc_order_int(&self, order_id: Uuid) -> anyhow::Result<i64> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT abs(('x' || encode(substring(uuid_send(id) from 1 for 8), 'hex'))::bit(64)::bigint) FROM orders WHERE id = $1",
+        )
+        .bind(order_id)
+        .fetch_one(&self.db_pool)
+        .await?;
+        Ok(n)
+    }
+
+    /// Current fulfillment status straight from the DB
+    pub async fn fulfillment_status(&self, order_id: Uuid) -> anyhow::Result<Option<String>> {
+        let s: Option<String> =
+            sqlx::query_scalar("SELECT fulfillment_status::text FROM orders WHERE id = $1")
+                .bind(order_id)
+                .fetch_one(&self.db_pool)
+                .await?;
+        Ok(s)
+    }
+
+    /// POST a shipment tracking (Woo Shipment Tracking plugin shape)
+    pub async fn wc_create_tracking(
+        &self,
+        wc_order_int: i64,
+        key: &(String, String),
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let response = self
+            .http_client
+            .post(format!(
+                "{}/wp-json/wc/v3/orders/{}/shipment-trackings",
+                self.base_url(),
+                wc_order_int
+            ))
+            .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
+            .json(&serde_json::json!({
+                "tracking_number": "1Z-TEST-1",
+                "tracking_provider": "DHL",
+                "tracking_link": "https://tracking.example/1Z-TEST-1",
+            }))
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        Ok((status, body))
+    }
+
+    /// POST an order note
+    pub async fn wc_create_note(
+        &self,
+        order_id: Uuid,
+        key: &(String, String),
+        note: &str,
+    ) -> anyhow::Result<u16> {
+        let response = self
+            .http_client
+            .post(format!(
+                "{}/wp-json/wc/v3/orders/{}/notes",
+                self.base_url(),
+                order_id
+            ))
+            .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
+            .json(&serde_json::json!({ "note": note }))
+            .send()
+            .await?;
+        Ok(response.status().as_u16())
+    }
+
     /// Current order status straight from the DB
     pub async fn order_status(&self, order_id: Uuid) -> anyhow::Result<String> {
         let status: String = sqlx::query_scalar("SELECT status::text FROM orders WHERE id = $1")
@@ -807,5 +875,135 @@ async fn erp_chain_works() -> anyhow::Result<()> {
         .wc_update_order_status(order_id, &erp, "completed")
         .await?;
     assert_eq!(status, 200, "re-sending the current status must be a no-op");
+    Ok(())
+}
+
+#[tokio::test]
+async fn exports_key_cannot_push_tracking_or_notes() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let (order_id, _) = confirmed_order(&app, &customer).await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    // A read-only accounting key, even with exports:read, must not flip an
+    // order to shipped or annotate it
+    let key = app.create_api_key(None, &["exports:read"]).await?;
+
+    let (status, _) = app.wc_create_tracking(wc_int, &key).await?;
+    assert_eq!(status, 403, "an exports key must not push tracking");
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("pending")
+    );
+
+    let status = app.wc_create_note(order_id, &key, "hello").await?;
+    assert_eq!(status, 403, "an exports key must not add notes");
+    Ok(())
+}
+
+#[tokio::test]
+async fn customer_key_cannot_push_tracking_or_notes() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let (order_id, _) = confirmed_order(&app, &customer).await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let key = app
+        .create_api_key(Some(customer.id), &["orders:read", "orders:write"])
+        .await?;
+
+    let (status, _) = app.wc_create_tracking(wc_int, &key).await?;
+    assert_eq!(status, 403, "a customer key must not push tracking");
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("pending")
+    );
+
+    let status = app.wc_create_note(order_id, &key, "hello").await?;
+    assert_eq!(status, 403, "a customer key must not add notes");
+    Ok(())
+}
+
+#[tokio::test]
+async fn erp_key_pushes_tracking_and_order_ships() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let (order_id, _) = confirmed_order(&app, &customer).await?;
+    let wc_int = app.wc_order_int(order_id).await?;
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    let (status, body) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(
+        status == 200 || status == 201,
+        "ERP tracking push must work: {body}"
+    );
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("shipped"),
+        "the tracking push marks the order shipped"
+    );
+
+    // A repeat push succeeds but does not re-transition (and so does not
+    // re-email — the email fires only on the real transition)
+    let (status, _) = app.wc_create_tracking(wc_int, &erp).await?;
+    assert!(status == 200 || status == 201);
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("shipped")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_status_refused_with_clear_error() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let (order_id, _) = confirmed_order(&app, &customer).await?;
+    let key = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    let (status, body) = app
+        .wc_update_order_status(order_id, &key, "frobnicate")
+        .await?;
+    assert_eq!(status, 400, "an unknown status must be refused");
+    assert_eq!(
+        body["code"].as_str(),
+        Some("woocommerce_rest_invalid_status"),
+        "with the invalid-status code, not a misleading transition error: {body}"
+    );
+    assert_eq!(app.order_status(order_id).await?, "confirmed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn delivered_order_is_not_downgraded_to_shipped() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let order_id = app
+        .create_order_full(
+            Some(&customer),
+            product_id,
+            "completed",
+            "paid",
+            "delivered",
+        )
+        .await?;
+    let key = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+
+    // Re-sending completed (idempotent ERP retry) must not drag the
+    // fulfilment back to shipped
+    let (status, _) = app
+        .wc_update_order_status(order_id, &key, "completed")
+        .await?;
+    assert_eq!(status, 200);
+    assert_eq!(
+        app.fulfillment_status(order_id).await?.as_deref(),
+        Some("delivered"),
+        "a delivered order must not be downgraded"
+    );
     Ok(())
 }

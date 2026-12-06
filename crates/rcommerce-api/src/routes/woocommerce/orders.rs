@@ -15,7 +15,6 @@ use serde::Deserialize;
 
 use crate::middleware::api_key_auth::ApiKeyAuth;
 use crate::state::AppState;
-use rcommerce_core::services::Resource;
 
 use super::pagination;
 use super::types::*;
@@ -748,10 +747,13 @@ async fn notify_customer_shipped(state: &AppState, order_id: uuid::Uuid) {
 /// text column, one `[timestamp] text` line per note.
 pub async fn create_order_note(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
     Json(body): Json<CreateOrderNoteRequest>,
 ) -> Response {
+    if let Some(refusal) = super::require_order_write(&auth) {
+        return refusal;
+    }
     let order_id = match resolve_order_id(&state, &id).await {
         Ok(uuid) => uuid,
         Err(response) => return response,
@@ -773,7 +775,7 @@ pub async fn create_order_note(
     let note_id = existing
         .as_deref()
         .map(str::lines)
-        .map(|mut l| l.filter(|line| !line.trim().is_empty()).count() as i64)
+        .map(|l| l.filter(|line| !line.trim().is_empty()).count() as i64)
         .unwrap_or(0)
         + 1;
 
@@ -878,13 +880,18 @@ fn wc_status_transition_allowed(current: &str, target: &str) -> bool {
     if current == target {
         return true;
     }
-    match (current, target) {
-        ("pending", "confirmed") | ("pending", "on_hold") => true,
-        ("confirmed", "on_hold") | ("confirmed", "completed") => true,
-        ("processing", "on_hold") | ("processing", "completed") => true,
-        ("on_hold", "confirmed") | ("on_hold", "processing") | ("on_hold", "completed") => true,
-        _ => false,
-    }
+    matches!(
+        (current, target),
+        ("pending", "confirmed")
+            | ("pending", "on_hold")
+            | ("confirmed", "on_hold")
+            | ("confirmed", "completed")
+            | ("processing", "on_hold")
+            | ("processing", "completed")
+            | ("on_hold", "confirmed")
+            | ("on_hold", "processing")
+            | ("on_hold", "completed")
+    )
 }
 
 pub async fn update_order(
@@ -893,14 +900,9 @@ pub async fn update_order(
     Path(id): Path<String>,
     Json(body): Json<UpdateOrderRequest>,
 ) -> Response {
-    // Writes need an orders-write scope; a read-only accounting key or a
-    // customer key must not change any order
-    if !auth.can_write(Resource::Orders) {
-        return super::super::woocommerce_error(
-            403,
-            "woocommerce_rest_forbidden",
-            "Sorry, you are not allowed to update orders.",
-        );
+    // Writes need an orders-write scope from a store-level key
+    if let Some(refusal) = super::require_order_write(&auth) {
+        return refusal;
     }
 
     let order_id = match resolve_order_id(&state, &id).await {
@@ -909,6 +911,23 @@ pub async fn update_order(
     };
 
     if let Some(new_status) = body.status {
+        // Unknown Woo statuses must not silently become "pending"
+        if !matches!(
+            new_status.as_str(),
+            "pending"
+                | "processing"
+                | "on-hold"
+                | "completed"
+                | "cancelled"
+                | "refunded"
+                | "failed"
+        ) {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "Invalid order status.",
+            );
+        }
         let rcommerce_status = unmap_order_status(&new_status);
         // Woo "completed" means shipped; "processing" means being prepared
         let fulfillment_status = fulfillment_for_wc_status(&new_status).map(str::to_string);
@@ -947,25 +966,16 @@ pub async fn update_order(
             use sqlx::Row;
             facts.get("payment_status")
         };
-        let was_shipped: bool = {
+        // Already shipped or further (delivered): neither downgrade nor re-email
+        let already_beyond: bool = {
             use sqlx::Row;
             facts
                 .try_get::<Option<String>, _>("fulfillment_status")
                 .ok()
                 .flatten()
-                .map(|s| s == "shipped")
+                .map(|s| matches!(s.as_str(), "shipped" | "delivered"))
                 .unwrap_or(false)
         };
-
-        // Status changes come only from store-level keys: a customer-bound
-        // key may not move any order, not even its own
-        if auth.customer_id.is_some() {
-            return super::super::woocommerce_error(
-                403,
-                "woocommerce_rest_forbidden",
-                "Sorry, you are not allowed to update orders.",
-            );
-        }
 
         // Cancel and refund must go through the dedicated flows (stock and
         // payment side effects); terminal states accept no further change;
@@ -1004,7 +1014,9 @@ pub async fn update_order(
         // rows and a 409 instead of silently overwriting it
         let result = sqlx::query(
             "UPDATE orders SET status = $1::order_status, \
-             fulfillment_status = COALESCE($2::fulfillment_status, fulfillment_status), \
+             fulfillment_status = CASE WHEN fulfillment_status IN ('shipped', 'delivered') \
+                 THEN fulfillment_status \
+                 ELSE COALESCE($2::fulfillment_status, fulfillment_status) END, \
              updated_at = NOW() WHERE id = $3 AND status = $4::order_status",
         )
         .bind(&rcommerce_status)
@@ -1033,7 +1045,7 @@ pub async fn update_order(
             }
         }
 
-        if fulfillment_status.as_deref() == Some("shipped") && !was_shipped {
+        if fulfillment_status.as_deref() == Some("shipped") && !already_beyond {
             notify_customer_shipped(&state, order_id).await;
         }
     }

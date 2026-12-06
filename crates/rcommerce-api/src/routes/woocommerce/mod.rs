@@ -91,6 +91,31 @@ pub fn wc_v3_routes() -> Router<AppState> {
 
 /// Mount the WooCommerce compatibility layer onto the main router.
 ///
+/// Guard for every Woo write route: the key needs an orders-write scope,
+/// and customer-bound keys may not write at all — these routes change store
+/// state and can send store-branded email to customers. Returns the refusal
+/// response, or None when the write may proceed.
+pub(crate) fn require_order_write(
+    auth: &crate::middleware::api_key_auth::ApiKeyAuth,
+) -> Option<axum::response::Response> {
+    use rcommerce_core::services::Resource;
+    if !auth.can_write(Resource::Orders) {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to update orders.",
+        ));
+    }
+    if auth.customer_id.is_some() {
+        return Some(super::woocommerce_error(
+            403,
+            "woocommerce_rest_forbidden",
+            "Sorry, you are not allowed to update orders.",
+        ));
+    }
+    None
+}
+
 /// Adds routes under `/wp-json/wc/v3/` with the WooCommerce auth middleware.
 pub fn mount_wc_compat(
     mut app: Router<AppState>,

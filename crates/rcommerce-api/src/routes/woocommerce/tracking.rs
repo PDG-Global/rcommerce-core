@@ -59,10 +59,13 @@ impl ShipmentTracking {
 /// POST /wp-json/wc/v3/orders/:order_id/shipment-trackings
 pub async fn create_tracking(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(order_id): Path<String>,
     Json(body): Json<CreateTrackingRequest>,
 ) -> Response {
+    if let Some(refusal) = super::require_order_write(&auth) {
+        return refusal;
+    }
     let order_id_int: i64 = match order_id.parse() {
         Ok(n) => n,
         Err(_) => {
@@ -120,17 +123,23 @@ pub async fn create_tracking(
                 .bind(order_uuid)
                 .execute(state.db.pool())
                 .await;
+                // Email only on the real transition into shipped: a repeat
+                // push (or a tracking added after the order already shipped
+                // through the status route) must not re-email the customer
+                let transitioned = matches!(updated.as_ref(), Ok(r) if r.rows_affected() > 0);
                 if let Err(e) = updated {
                     tracing::warn!("[WC] Failed to mark order {} shipped: {}", order_uuid, e);
                 }
-                crate::routes::email_helpers::send_order_shipped_email(
-                    &state,
-                    order_uuid,
-                    &body.tracking_number,
-                    body.tracking_provider.as_deref(),
-                    body.tracking_link.as_deref(),
-                )
-                .await;
+                if transitioned {
+                    crate::routes::email_helpers::send_order_shipped_email(
+                        &state,
+                        order_uuid,
+                        &body.tracking_number,
+                        body.tracking_provider.as_deref(),
+                        body.tracking_link.as_deref(),
+                    )
+                    .await;
+                }
             }
 
             Json(record.to_wc_json()).into_response()
@@ -184,10 +193,13 @@ pub async fn list_trackings(
 /// PUT /wp-json/wc/v3/orders/:order_id/shipment-trackings/:id
 pub async fn update_tracking(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path((order_id, tracking_id)): Path<(String, String)>,
     Json(body): Json<UpdateTrackingRequest>,
 ) -> Response {
+    if let Some(refusal) = super::require_order_write(&auth) {
+        return refusal;
+    }
     let tracking_uuid = match uuid::Uuid::parse_str(&tracking_id) {
         Ok(u) => u,
         Err(_) => {
