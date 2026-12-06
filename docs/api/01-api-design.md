@@ -86,8 +86,57 @@ Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...
 ```
 
 **Token expiration:**
-- Access token: 24 hours (configurable via `security.jwt.expiry_hours`)
-- Refresh token: 7 days (configurable)
+- Access token: 30 minutes by default (`security.jwt.expiry_minutes`); the legacy
+  `security.jwt.expiry_hours`, when set, overrides it in whole hours. `expires_in`
+  reports the configured lifetime in seconds.
+- Refresh token: 7 days (`security.jwt.refresh_expiry_hours`), 30 days with
+  `"remember_me": true`
+
+**Sessions and refresh rotation:** each login opens a session (`auth_sessions`).
+A refresh token works once: `POST /api/v1/auth/refresh` returns a new
+`refresh_token` with the new access token, and the client must keep the new one.
+Presenting a refresh token that was already used ends its session, so a copied
+token and the original both stop working (`401`). Clients must therefore not
+refresh twice in parallel with the same token; the storefront serialises
+refreshes across tabs (Web Locks, with a localStorage-lease fallback). Rotation
+does not extend the session: it ends at the time fixed at login.
+
+```bash
+POST /api/v1/auth/refresh
+{ "refresh_token": "..." }
+```
+```json
+{ "access_token": "...", "refresh_token": "...", "token_type": "Bearer", "expires_in": 1800 }
+```
+
+- `POST /api/v1/auth/logout` with `{ "refresh_token": "..." }` ends that session
+  (`204`).
+- `POST /api/v1/customers/me/password` (JWT) with
+  `{ "current_password": "...", "new_password": "..." }` changes the password
+  (8 to 128 bytes). A wrong current password is a validation error (not
+  `401`), counted by the login throttle. Every session of the account ends and
+  the response carries fresh tokens, in the refresh response's shape.
+- A password reset (`POST /api/v1/auth/password-reset/confirm`) also ends every
+  session and is single-use: a reset token issued at or before the last
+  `password_changed_at` is refused (a reset requested in the same second as a
+  password change is simply re-requested). Both change and reset stamp that field, so
+  refresh refuses any token issued before it, **including legacy tokens that
+  carry no session**. The password is capped at 128 bytes everywhere (login,
+  registration, change, reset).
+- Access tokens are not looked up per request: one already issued stays valid
+  until it expires, even after logout or a password change. The 30-minute
+  default bounds that window; apps refresh quietly in the background.
+- Refresh tokens issued before sessions existed are exchanged exactly once
+  (recorded in `legacy_refresh_used`) for a session that ends when the old token
+  would have expired. A replay is refused; the session the first exchange opened
+  keeps working, so every device upgrades without logging in again.
+- Expired and revoked session rows are deleted at the customer's next login,
+  plus a bounded global sweep (500 rows per login) for customers who never
+  return; used-token records older than the longest refresh lifetime are
+  deleted at the same point.
+- Upgrading a legacy password hash (PHPass/bcrypt) at login is not a password
+  change: it does not stamp `password_changed_at`, so other devices keep their
+  sessions.
 
 **Token types:** only access tokens authenticate API requests. Refresh tokens are
 accepted by `POST /api/v1/auth/refresh` only, and password-reset and e-mail
@@ -224,7 +273,8 @@ admin > write > read
 |--------|------|-------------|
 | POST | `/api/v1/auth/login` | User login |
 | POST | `/api/v1/auth/register` | User registration |
-| POST | `/api/v1/auth/refresh` | Refresh access token |
+| POST | `/api/v1/auth/refresh` | Refresh access token (rotates the refresh token) |
+| POST | `/api/v1/auth/logout` | End the session of a refresh token |
 | POST | `/api/v1/carts/guest` | Create guest cart |
 | * | `/api/v1/carts/:id` and item/coupon subroutes | Guest UUID access, or matching owner JWT for customer carts |
 | POST | `/api/v1/checkout/*` | Guest or matching cart-owner JWT |
@@ -237,6 +287,7 @@ and checkout operation. Guest cart UUIDs are bearer capabilities.
 | Method | Path | Auth Type | Description |
 |--------|------|-----------|-------------|
 | GET | `/api/v1/carts/me` | JWT | Get customer cart |
+| POST | `/api/v1/customers/me/password` | JWT | Change password; ends every session |
 | POST | `/api/v1/carts/merge` | JWT | Merge guest cart |
 | GET | `/api/v1/customers` | JWT | List customers |
 | GET | `/api/v1/orders` | JWT | List orders (orders are created through checkout) |

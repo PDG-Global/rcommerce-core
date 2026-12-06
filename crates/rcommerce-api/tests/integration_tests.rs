@@ -2460,3 +2460,613 @@ async fn test_product_cost_price_is_admin_only() {
 
     app.cleanup().await.ok();
 }
+
+// ---- Refresh-token sessions (redo of tranKILL #36) ----
+
+/// POST a JSON body, optionally with a bearer token; returns the status and JSON body
+async fn post_json(
+    app: &TestApp,
+    path: &str,
+    body: serde_json::Value,
+    bearer: Option<&str>,
+) -> (u16, serde_json::Value) {
+    let mut request = app
+        .http_client
+        .post(format!("{}/api/v1{}", app.base_url(), path))
+        .json(&body);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.expect("request failed");
+    let status = response.status().as_u16();
+    let body = response.json().await.unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+/// Sign in and return (access token, refresh token)
+async fn sign_in(app: &TestApp, email: &str, password: &str) -> (String, String) {
+    let body = serde_json::json!({ "email": email, "password": password });
+    let (status, auth) = post_json(app, "/auth/login", body, None).await;
+    assert_eq!(status, 200, "login failed: {auth}");
+    let field = |name: &str| auth[name].as_str().expect("token").to_string();
+    (field("access_token"), field("refresh_token"))
+}
+
+/// Exchange a refresh token; returns the status and the new refresh token, if any
+async fn refresh(app: &TestApp, token: &str) -> (u16, Option<String>) {
+    let body = serde_json::json!({ "refresh_token": token });
+    let (status, body) = post_json(app, "/auth/refresh", body, None).await;
+    (status, body["refresh_token"].as_str().map(str::to_string))
+}
+
+/// Mint a pre-upgrade refresh token: valid signature, type and expiry, but no
+/// session claims — exactly what a client holding an old token presents.
+fn legacy_refresh_token(customer_id: Uuid, iat: i64, exp: i64) -> String {
+    let claims = rcommerce_core::services::JwtClaims {
+        sub: customer_id,
+        email: String::new(),
+        token_type: rcommerce_core::services::TokenType::Refresh,
+        permissions: vec!["refresh".to_string()],
+        exp,
+        iat,
+        iss: "rcommerce".to_string(),
+        aud: "rcommerce-api".to_string(),
+        sid: None,
+        jti: None,
+    };
+    let secret = TestConfig::default().jwt_secret;
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Refresh tokens work once; replaying one ends the session; logout ends it too
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_refresh_tokens_rotate_and_sessions_end() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+
+    let (_, first) = sign_in(&app, &customer.email, &password).await;
+    let (status, second) = refresh(&app, &first).await;
+    assert_eq!(status, 200);
+    let second = second.expect("rotated refresh token");
+    assert_ne!(second, first);
+
+    // Replaying the used token ends the session, so its successor stops working too
+    assert_eq!(refresh(&app, &first).await.0, 401);
+    assert_eq!(refresh(&app, &second).await.0, 401);
+
+    // Logout ends only that session
+    let (_, kept) = sign_in(&app, &customer.email, &password).await;
+    let (_, ended) = sign_in(&app, &customer.email, &password).await;
+    let body = serde_json::json!({ "refresh_token": ended });
+    assert_eq!(post_json(&app, "/auth/logout", body, None).await.0, 204);
+    assert_eq!(refresh(&app, &ended).await.0, 401);
+    let (status, kept) = refresh(&app, &kept).await;
+    assert_eq!(status, 200);
+
+    // An access token is not a refresh token
+    let (access, _) = sign_in(&app, &customer.email, &password).await;
+    assert_eq!(refresh(&app, &access).await.0, 401);
+    drop(kept);
+    app.cleanup().await.ok();
+}
+
+/// Changing or resetting the password ends every session
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_password_change_and_reset_end_sessions() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let (access, other_device) = sign_in(&app, &customer.email, &password).await;
+
+    // The current password is required
+    let wrong = serde_json::json!({ "current_password": "nope-nope-nope", "new_password": "N3w-password!" });
+    let (status, _) = post_json(&app, "/customers/me/password", wrong, Some(&access)).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "status {status}"
+    );
+    let anonymous =
+        serde_json::json!({ "current_password": password, "new_password": "N3w-password!" });
+    let (status, _) = post_json(&app, "/customers/me/password", anonymous.clone(), None).await;
+    assert_eq!(status, 401);
+
+    let (status, fresh) = post_json(&app, "/customers/me/password", anonymous, Some(&access)).await;
+    assert_eq!(status, 200, "change failed: {fresh}");
+    assert_eq!(refresh(&app, &other_device).await.0, 401);
+    // The other device's session ROW is revoked, not just refused by the
+    // password-changed-at check (which can mask a missing revoke when the
+    // tokens were issued in an earlier second).
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_sessions \
+         WHERE customer_id = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(customer.id)
+    .fetch_one(app.app_state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(live, 1, "only the caller's fresh session may stay live");
+    let fresh = fresh["refresh_token"].as_str().unwrap().to_string();
+    let (status, fresh) = refresh(&app, &fresh).await;
+    assert_eq!(status, 200);
+    let body = serde_json::json!({ "email": customer.email, "password": password });
+    assert_eq!(post_json(&app, "/auth/login", body, None).await.0, 401);
+
+    // A password reset ends the sessions opened since. The reset token must
+    // be issued in a LATER second than the change's stamp: `iat <= stamp`
+    // refuses same-second resets (they are simply re-requested).
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let token = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(customer.id, &customer.email)
+        .unwrap();
+    let body = serde_json::json!({ "token": token, "password": "Reset-password-2!" });
+    let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(refresh(&app, &fresh.unwrap()).await.0, 401);
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_sessions \
+         WHERE customer_id = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(customer.id)
+    .fetch_one(app.app_state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(live, 0, "a reset leaves no live session");
+    sign_in(&app, &customer.email, "Reset-password-2!").await;
+    app.cleanup().await.ok();
+}
+
+/// A pre-upgrade token (no session) is exchanged once, but after a password
+/// reset it is refused even though no session row ever existed for it.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_legacy_refresh_token_refused_after_reset() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    // A legacy token is exchanged exactly once for a session.
+    let legacy = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600);
+    let (status, exchanged) = refresh(&app, &legacy).await;
+    assert_eq!(status, 200, "legacy exchange failed");
+    let exchanged = exchanged.expect("session refresh token");
+
+    // Replaying the SAME legacy token is refused (it was used up)...
+    assert_eq!(refresh(&app, &legacy).await.0, 401);
+    // ...but the session the first exchange opened keeps working: a replay
+    // does not log the upgraded device out.
+    assert_eq!(refresh(&app, &exchanged).await.0, 200);
+
+    // A DIFFERENT legacy token (another device, different expiry claim) also
+    // gets its one exchange — nobody is forced to log in again.
+    let legacy2 = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600 + 3600);
+    assert_eq!(refresh(&app, &legacy2).await.0, 200);
+
+    // Two concurrent exchanges of one legacy token: exactly one winner, and
+    // the winner's session survives (unlike sid reuse, the loser's attempt
+    // writes nothing).
+    let legacy3 = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600 + 7200);
+    let body = serde_json::json!({ "refresh_token": legacy3 });
+    let url = format!("{}/api/v1/auth/refresh", app.base_url());
+    let (a, b) = tokio::join!(
+        app.http_client.post(&url).json(&body).send(),
+        app.http_client.post(&url).json(&body).send()
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    let statuses = [a.status().as_u16(), b.status().as_u16()];
+    assert!(
+        statuses.contains(&200) && statuses.contains(&401),
+        "expected one winner and one refusal, got {statuses:?}"
+    );
+    let winner = if a.status().as_u16() == 200 { a } else { b };
+    let wbody: serde_json::Value = winner.json().await.unwrap();
+    let winner_token = wbody["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(refresh(&app, &winner_token).await.0, 200);
+
+    // Reset the password (the stolen-token scenario).
+    let token = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(customer.id, &customer.email)
+        .unwrap();
+    let body = serde_json::json!({ "token": token, "password": "Reset-password-3!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body, None)
+            .await
+            .0,
+        200
+    );
+
+    // Every exchanged session is dead (sessions revoked)...
+    assert_eq!(refresh(&app, &exchanged).await.0, 401);
+    assert_eq!(refresh(&app, &winner_token).await.0, 401);
+    // ...and a legacy token issued before the reset is refused outright by
+    // the password_changed_at check, even though it carries no session to
+    // revoke and was never exchanged (distinct expiry claim = distinct hash).
+    let stolen = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600 + 10800);
+    assert_eq!(refresh(&app, &stolen).await.0, 401);
+
+    // A legacy token inside the signature-verification expiry leeway (exp
+    // already past) must not open an already-expired session. Fresh
+    // customer: no password stamp may mask the check.
+    let (cl, _) = app.create_test_customer().await.unwrap();
+    let now2 = chrono::Utc::now().timestamp();
+    let stale = legacy_refresh_token(cl.id, now2 - 3600, now2 - 30);
+    let (st, bd) = refresh(&app, &stale).await;
+    assert_eq!(
+        st, 401,
+        "expired-within-leeway legacy token accepted: {bd:?}"
+    );
+
+    // The new password signs in normally.
+    sign_in(&app, &customer.email, "Reset-password-3!").await;
+    let _ = password;
+    app.cleanup().await.ok();
+}
+
+/// Two concurrent refreshes with one token: exactly one wins; the loser's
+/// attempt counts as reuse and ends the session family, so the winner's
+/// successor is dead too. Clients must not refresh in parallel (the
+/// storefront serialises across tabs).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_concurrent_refresh_has_one_winner() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let (_, token) = sign_in(&app, &customer.email, &password).await;
+
+    let body = serde_json::json!({ "refresh_token": token });
+    let url = format!("{}/api/v1/auth/refresh", app.base_url());
+    let (a, b) = tokio::join!(
+        app.http_client.post(&url).json(&body).send(),
+        app.http_client.post(&url).json(&body).send()
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    let statuses = [a.status().as_u16(), b.status().as_u16()];
+    assert!(
+        statuses.contains(&200) && statuses.contains(&401),
+        "expected one winner and one refusal, got {statuses:?}"
+    );
+    let winner = if a.status().as_u16() == 200 { a } else { b };
+    let body: serde_json::Value = winner.json().await.unwrap();
+    let successor = body["refresh_token"].as_str().unwrap();
+    // The loser's attempt revoked the family.
+    assert_eq!(refresh(&app, successor).await.0, 401);
+    app.cleanup().await.ok();
+}
+
+/// Expired and revoked session rows are cleaned up at the next login.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_expired_and_revoked_sessions_are_cleaned_up() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let pool = app.app_state.db.pool();
+
+    let (_, ended) = sign_in(&app, &customer.email, &password).await;
+    let body = serde_json::json!({ "refresh_token": ended });
+    assert_eq!(post_json(&app, "/auth/logout", body, None).await.0, 204);
+
+    // An expired row from long ago.
+    sqlx::query(
+        "INSERT INTO auth_sessions (id, customer_id, current_token_id, expires_at) \
+         VALUES ($1, $2, $3, NOW() - interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(customer.id)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_sessions WHERE customer_id = $1")
+            .bind(customer.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+
+    // Used-token records: one older than the longest refresh lifetime (30
+    // days), one recent. The next login sweeps only the old one.
+    sqlx::query(
+        "INSERT INTO legacy_refresh_used (token_hash, customer_id, used_at) \
+         VALUES ($1, $2, NOW() - interval '31 days'), ($3, $2, NOW())",
+    )
+    .bind("a".repeat(64))
+    .bind(customer.id)
+    .bind("b".repeat(64))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // The next login sweeps both and leaves only the new session.
+    sign_in(&app, &customer.email, &password).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_sessions WHERE customer_id = $1")
+            .bind(customer.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    let old: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM legacy_refresh_used WHERE token_hash = $1")
+            .bind("a".repeat(64))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        old, 0,
+        "used-token record past the longest lifetime survives"
+    );
+    let recent: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM legacy_refresh_used WHERE token_hash = $1")
+            .bind("b".repeat(64))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(recent, 1, "recent used-token record was swept too early");
+    app.cleanup().await.ok();
+}
+
+/// The access-token window is short (30 min by default) and honest: after a
+/// reset the other client's refresh dies immediately, while its already-issued
+/// access token keeps working until it expires (access tokens stay stateless).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_reset_kills_refresh_and_access_window_is_short() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+
+    let body = serde_json::json!({ "email": customer.email, "password": password });
+    let (status, auth) = post_json(&app, "/auth/login", body, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(auth["expires_in"].as_i64(), Some(30 * 60));
+
+    // Client B signs in on another device.
+    let (b_access, b_refresh) = sign_in(&app, &customer.email, &password).await;
+
+    // Client A resets the password.
+    let token = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(customer.id, &customer.email)
+        .unwrap();
+    let body = serde_json::json!({ "token": token, "password": "Reset-password-4!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body, None)
+            .await
+            .0,
+        200
+    );
+
+    // B's refresh is refused at once.
+    assert_eq!(refresh(&app, &b_refresh).await.0, 401);
+    // B's access token still authenticates until its own expiry — the
+    // documented stateless window, bounded by the 30-minute default.
+    let url = format!("{}/api/v1/customers/me", app.base_url());
+    let resp = app
+        .http_client
+        .get(&url)
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    app.cleanup().await.ok();
+}
+
+/// Upgrading a legacy (bcrypt) hash at login is NOT a password change: it must
+/// not stamp password_changed_at, so the customer's other devices keep their
+/// sessions.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_rehash_on_login_keeps_other_sessions() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let pool = app.app_state.db.pool();
+
+    // Another device signs in while the hash is still modern.
+    let (_, other_device) = sign_in(&app, &customer.email, &password).await;
+
+    // Store the SAME password as a legacy bcrypt hash (imported customer).
+    let legacy_hash = bcrypt::hash(&password, 4).unwrap();
+    sqlx::query("UPDATE customers SET password_hash = $1 WHERE id = $2")
+        .bind(&legacy_hash)
+        .bind(customer.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Login verifies the bcrypt hash and upgrades it to the modern format.
+    sign_in(&app, &customer.email, &password).await;
+
+    let stamped: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT password_changed_at FROM customers WHERE id = $1")
+            .bind(customer.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        stamped.is_none(),
+        "rehash-on-login stamped password_changed_at"
+    );
+
+    // The other device's refresh still works.
+    assert_eq!(refresh(&app, &other_device).await.0, 200);
+    app.cleanup().await.ok();
+}
+
+/// Password caps are BYTES everywhere (a char count would accept CJK passwords
+/// login then refuses), and a reset token is single-use.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_password_byte_caps_and_reset_single_use() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let (access, _) = sign_in(&app, &customer.email, &password).await;
+
+    // 60 CJK characters = 180 bytes: over the 128-byte login cap. Accepted
+    // here, the customer could never log in again.
+    let cjk = "密".repeat(60);
+    let body = serde_json::json!({ "current_password": password, "new_password": cjk });
+    let (status, resp) = post_json(&app, "/customers/me/password", body, Some(&access)).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "180-byte password accepted: {status} {resp}"
+    );
+
+    // 129 ASCII bytes: over the cap on change AND on reset confirm.
+    let long = "a".repeat(129);
+    let body = serde_json::json!({ "current_password": password, "new_password": long });
+    let (status, _) = post_json(&app, "/customers/me/password", body, Some(&access)).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "129-byte change password accepted: {status}"
+    );
+    let token = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(customer.id, &customer.email)
+        .unwrap();
+    let body = serde_json::json!({ "token": token, "password": long });
+    let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "129-byte reset password accepted: {status}"
+    );
+
+    // A valid reset works once; the same token a second time is refused —
+    // even in the SAME second as the confirm (`iat <= stamp`).
+    let token = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(customer.id, &customer.email)
+        .unwrap();
+    let body = serde_json::json!({ "token": token, "password": "Reset-once-3!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body.clone(), None)
+            .await
+            .0,
+        200
+    );
+    let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
+    assert_eq!(status, 401, "reset token replayed successfully");
+
+    // The comparison is `<=`, deterministically: stamp a fresh customer
+    // exactly at a fresh token's issue second (no fraction) — equal refuses.
+    let (c3, _) = app.create_test_customer().await.unwrap();
+    let token3 = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(c3.id, &c3.email)
+        .unwrap();
+    #[derive(serde::Deserialize)]
+    struct IatOnly {
+        iat: i64,
+    }
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.validate_aud = false;
+    let iat = jsonwebtoken::decode::<IatOnly>(
+        &token3,
+        &jsonwebtoken::DecodingKey::from_secret(b"test-secret-do-not-use-in-production-32-bytes")
+            .unwrap(),
+        &validation,
+    )
+    .unwrap()
+    .claims
+    .iat;
+    sqlx::query("UPDATE customers SET password_changed_at = to_timestamp($1) WHERE id = $2")
+        .bind(iat as f64)
+        .bind(c3.id)
+        .execute(app.app_state.db.pool())
+        .await
+        .unwrap();
+    let body3 = serde_json::json!({ "token": token3, "password": "Reset-once-3!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body3, None)
+            .await
+            .0,
+        401,
+        "token issued at the stamp second must be refused (<=, not <)"
+    );
+
+    // Two concurrent confirms with ONE token: the FOR UPDATE row lock means
+    // exactly one wins.
+    let (c4, _) = app.create_test_customer().await.unwrap();
+    let token4 = app
+        .app_state
+        .auth_service
+        .generate_password_reset_token(c4.id, &c4.email)
+        .unwrap();
+    let body4 = serde_json::json!({ "token": token4, "password": "Reset-once-3!" });
+    let (a, b) = tokio::join!(
+        post_json(&app, "/auth/password-reset/confirm", body4.clone(), None),
+        post_json(&app, "/auth/password-reset/confirm", body4, None)
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 401], "concurrent confirms: {statuses:?}");
+    app.cleanup().await.ok();
+}
+
+/// The global sweep removes expired/revoked rows of customers who never log in
+/// again, bounded per login (500), and never touches live sessions.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_global_sweep_is_bounded_and_spares_live_sessions() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let (absent, _) = app.create_test_customer().await.unwrap();
+    let pool = app.app_state.db.pool();
+
+    // 600 expired rows + 1 live row for a customer who will not log in again.
+    sqlx::query(
+        "INSERT INTO auth_sessions (id, customer_id, current_token_id, expires_at) \
+         SELECT gen_random_uuid(), $1, gen_random_uuid(), NOW() - interval '1 day' \
+         FROM generate_series(1, 600)",
+    )
+    .bind(absent.id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_sessions (id, customer_id, current_token_id, expires_at) \
+         VALUES ($1, $2, $3, NOW() + interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(absent.id)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Someone else's login sweeps at most 500 of them.
+    sign_in(&app, &customer.email, &password).await;
+    let expired_left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_sessions WHERE customer_id = $1 AND expires_at < NOW()",
+    )
+    .bind(absent.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(expired_left, 100, "sweep is not bounded at 500 per login");
+    let live_left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_sessions \
+         WHERE customer_id = $1 AND expires_at > NOW() AND revoked_at IS NULL",
+    )
+    .bind(absent.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(live_left, 1, "sweep touched a live session");
+    app.cleanup().await.ok();
+}

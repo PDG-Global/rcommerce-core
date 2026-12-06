@@ -394,7 +394,7 @@ store = "cache"              # "cache" or "database"
 # JWT settings (for admin sessions)
 [security.jwt]
 secret = "your_jwt_secret_key_here_32_chars_min"
-expiry_hours = 24
+expiry_minutes = 30
 issuer = "rcommerce"
 audience = "rcommerce-api"
 

@@ -55,6 +55,10 @@ pub struct Customer {
     pub is_imported: bool,
     pub email_verified: bool,
     pub last_login_at: Option<DateTime<Utc>>,
+    /// When the password last changed (change or reset). Refresh tokens
+    /// issued before this are refused. Not part of the public JSON shape.
+    #[serde(skip_serializing)]
+    pub password_changed_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing)]
     pub role: CustomerRole,
 }

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Sessions for refresh tokens: each login opens a session, every refresh
+  token works once and is rotated, and presenting a used token ends the
+  session (a copied token and the original both stop working). Pre-upgrade
+  tokens with no session are exchanged exactly once (recorded in
+  `legacy_refresh_used`); a replay is refused and the upgraded device keeps
+  working. New `POST /auth/logout` ends a session;
+  `POST /customers/me/password` (signed-in) changes the password under the
+  login throttle, ends every session and returns fresh tokens. A password
+  reset also ends every session and is single-use. Both change and reset
+  stamp `password_changed_at`: refresh refuses any token issued before it,
+  including pre-upgrade tokens with no session. Upgrading a legacy password
+  hash at login is not a change and ends nothing. Passwords are capped at
+  128 bytes everywhere. Access tokens stay stateless; their default lifetime
+  is now 30 minutes (`security.jwt.expiry_minutes`; a configured
+  `expiry_hours` still overrides and warns at startup above 1 h). Expired
+  and revoked sessions are cleaned up at the next login plus a bounded
+  global sweep. The storefront keeps the rotated refresh token and
+  serialises refreshes across tabs.
+  **Release order: the storefront build that stores the rotated refresh
+  token must be live on every store BEFORE the API with rotation** —
+  otherwise logged-in customers are bounced at their first refresh. At the
+  same release, remove `expiry_hours` from store configs so the 30-minute
+  default applies.
+
 - The customer order list pages for real: `GET /orders?page&per_page`
   (defaults 1 and 10, per_page capped at 50, invalid values refused) slices
   newest-first in SQL, scoped to the signed-in customer. `meta.total` is

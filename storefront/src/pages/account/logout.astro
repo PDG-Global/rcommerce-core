@@ -17,8 +17,21 @@ import Footer from '../../components/Footer.astro';
   </main>
   <Footer />
   <script>
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem('rcommerce_token');
+    import { apiFetchJson, clearAuth, getRefreshToken } from '../../lib/api';
+    // Full sign-out, same as the account menu's logout: clear BOTH tokens
+    // and end the server session so the refresh token dies immediately.
+    // Best-effort — local sign-out must work even if the API is unreachable.
+    const refreshToken = getRefreshToken();
+    if (refreshToken) {
+      apiFetchJson('/auth/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      })
+        .catch(() => {})
+        .finally(() => clearAuth());
+    } else {
+      clearAuth();
     }
   </script>
 </Layout>

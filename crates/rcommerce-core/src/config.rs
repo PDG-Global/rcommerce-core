@@ -232,6 +232,21 @@ impl Config {
             ));
         }
 
+        // A configured expiry_hours overrides the 30-minute access-token
+        // default. Long lifetimes widen the window in which an access token
+        // issued before logout or a password change stays usable (access
+        // tokens are stateless and cannot be revoked individually).
+        if let Some(hours) = self.security.jwt.expiry_hours {
+            if hours > 1 {
+                tracing::warn!(
+                    expiry_hours = hours,
+                    "security.jwt.expiry_hours overrides the 30-minute access-token default; \
+                     prefer expiry_minutes — logout and password change cannot revoke \
+                     already-issued access tokens"
+                );
+            }
+        }
+
         Ok(())
     }
 }
@@ -568,18 +583,37 @@ pub struct JwtConfig {
     #[serde(default = "default_jwt_secret")]
     pub secret: String,
 
-    #[serde(default = "default_jwt_expiry")]
-    pub expiry_hours: u64,
+    /// Access-token lifetime in minutes (default 30). Short enough that a
+    /// stolen access token dies quickly after logout or a password change;
+    /// clients refresh quietly in the background.
+    #[serde(default = "default_jwt_expiry_minutes")]
+    pub expiry_minutes: u64,
+
+    /// Legacy explicit override in whole hours. When set it wins over
+    /// `expiry_minutes`, so existing configs keep their configured lifetime.
+    #[serde(default)]
+    pub expiry_hours: Option<u64>,
 
     #[serde(default = "default_jwt_refresh_expiry")]
     pub refresh_expiry_hours: u64,
+}
+
+impl JwtConfig {
+    /// Effective access-token lifetime in minutes
+    pub fn access_lifetime_minutes(&self) -> u64 {
+        match self.expiry_hours {
+            Some(hours) => hours.saturating_mul(60),
+            None => self.expiry_minutes,
+        }
+    }
 }
 
 impl Default for JwtConfig {
     fn default() -> Self {
         Self {
             secret: default_jwt_secret(),
-            expiry_hours: default_jwt_expiry(),
+            expiry_minutes: default_jwt_expiry_minutes(),
+            expiry_hours: None,
             refresh_expiry_hours: default_jwt_refresh_expiry(),
         }
     }
@@ -591,8 +625,8 @@ fn default_jwt_secret() -> String {
     String::new()
 }
 
-fn default_jwt_expiry() -> u64 {
-    24 // hours
+fn default_jwt_expiry_minutes() -> u64 {
+    30
 }
 
 fn default_jwt_refresh_expiry() -> u64 {
@@ -1865,6 +1899,27 @@ pub struct UspsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jwt_access_lifetime_defaults_to_30_minutes_and_hours_override_wins() {
+        let jwt = JwtConfig::default();
+        assert_eq!(jwt.access_lifetime_minutes(), 30);
+
+        // Legacy configs that set whole hours keep their configured lifetime.
+        let toml_str = r#"
+secret = "x"
+expiry_hours = 24
+"#;
+        let jwt: JwtConfig = toml::from_str(toml_str).expect("jwt config parses");
+        assert_eq!(jwt.access_lifetime_minutes(), 24 * 60);
+
+        let toml_str = r#"
+secret = "x"
+expiry_minutes = 15
+"#;
+        let jwt: JwtConfig = toml::from_str(toml_str).expect("jwt config parses");
+        assert_eq!(jwt.access_lifetime_minutes(), 15);
+    }
 
     #[test]
     fn test_branding_defaults_when_section_absent() {
