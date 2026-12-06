@@ -1,4 +1,4 @@
-/** Badge classes for an order status (shared by the order list and page). */
+/** Badge classes for an order status in the account order list. */
 export function statusBadgeClass(status: string): string {
   const s = (status || '').toLowerCase();
   if (s === 'completed' || s === 'paid' || s === 'delivered') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
