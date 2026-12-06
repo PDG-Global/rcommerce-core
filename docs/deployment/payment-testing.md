@@ -186,8 +186,12 @@ api_key = "${AIRWALLEX_API_KEY}"
 webhook_secret = "${AIRWALLEX_WEBHOOK_SECRET}"
 ```
 
-Mock is not registered when `test_mode = false`. Checkout accepts only `mock`,
-`stripe`, or `airwallex` as its default. A selected real gateway must be enabled
+The mock gateway is compiled only with the `mock-gateway` cargo feature
+(`cargo run -p rcommerce-cli --features rcommerce-api/mock-gateway`); the test
+suites enable it automatically. A release build with default features does not
+contain it and refuses to start with `test_mode = true` or
+`default_gateway = "mock"`. Mock is not registered when `test_mode = false`.
+Checkout accepts only `mock`, `stripe`, or `airwallex` as its default. A selected real gateway must be enabled
 with credentials; startup fails rather than falling back to another gateway.
 Payment and refund amounts are major-unit decimals, including for Airwallex.
 

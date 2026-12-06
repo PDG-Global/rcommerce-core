@@ -9,6 +9,10 @@
   `DELETE /api/v1/payment-methods/:token`). Orders and payments are created
   through `/api/v1/checkout/*`; payment status, admin refunds, order actions
   and the WooCommerce-compatible API are unchanged.
+- The mock payment gateway is compiled only behind the new `mock-gateway`
+  cargo feature (enabled by the test suites). Release builds no longer
+  contain it and refuse to start with `payment.test_mode = true` or
+  `default_gateway = "mock"`.
 
 ## 0.2.2 — 2026-11-15
 

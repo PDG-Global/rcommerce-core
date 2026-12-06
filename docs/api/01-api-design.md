@@ -499,8 +499,9 @@ stored on the payment, with no fallback. Airwallex amounts use major currency
 units.
 
 Checkout's default gateway is strictly `mock`, `stripe`, or `airwallex`. Mock is
-registered only with `payment.test_mode = true`; a real selection must be
-enabled with credentials. Invalid selections fail at startup without fallback,
+compiled only with the `mock-gateway` cargo feature (development and test
+tooling) and registered only with `payment.test_mode = true`; a release build
+refuses both. A real selection must be enabled with credentials. Invalid selections fail at startup without fallback,
 and production uses `test_mode = false`.
 
 **Supported Payment Gateways:**

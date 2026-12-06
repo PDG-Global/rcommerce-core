@@ -511,6 +511,12 @@ async fn setup_payment_gateways(mut config: Config) -> Result<Config, String> {
             config.payment.default_gateway = "stripe".to_string();
         } else if test_mode {
             config.payment.default_gateway = "mock".to_string();
+            println!(
+                "{}",
+                "ℹ️  The mock gateway exists only in builds with the `mock-gateway` cargo feature \
+                 (development/test tooling); a release build will refuse test_mode = true."
+                    .dimmed()
+            );
         }
 
         println!("{}", "✓ Payment gateways configured".green());

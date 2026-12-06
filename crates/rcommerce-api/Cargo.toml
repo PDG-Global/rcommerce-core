@@ -16,6 +16,9 @@ path = "src/lib.rs"
 default = []
 # letsencrypt feature disabled by default for cross-compilation compatibility
 letsencrypt = ["dep:rustls-acme", "dep:futures"]
+# Allows payment.test_mode to register the mock payment gateway. Development
+# and test tooling only; never enable for a release build.
+mock-gateway = ["rcommerce-core/mock-gateway"]
 
 [dependencies]
 # Core library
@@ -101,6 +104,8 @@ rcgen = "0.13"
 
 # For E2E tests
 [dev-dependencies]
+# The test suites register the mock gateway in-process.
+rcommerce-core = { path = "../rcommerce-core", features = ["mock-gateway"] }
 # Additional test dependencies
 async-trait = { workspace = true }
 redis = { workspace = true }

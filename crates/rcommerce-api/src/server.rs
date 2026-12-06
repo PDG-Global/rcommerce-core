@@ -28,6 +28,7 @@ use rcommerce_core::payment::gateways::alipay_agnostic::AliPayAgnosticGateway;
 use rcommerce_core::payment::gateways::stripe::StripeGateway;
 use rcommerce_core::payment::gateways::stripe_agnostic::StripeAgnosticGateway;
 use rcommerce_core::payment::gateways::wechatpay_agnostic::WeChatPayAgnosticGateway;
+#[cfg(feature = "mock-gateway")]
 use rcommerce_core::payment::gateways::MockPaymentGateway;
 use rcommerce_core::repository::{
     create_pool, CustomerRepository, Database, PgCartRepository, PgCouponRepository,
@@ -459,6 +460,28 @@ fn validate_enabled_gateway_webhook_secrets(
     Ok(())
 }
 
+/// Whether this build includes the mock payment gateway. It is compiled in
+/// only with the `mock-gateway` cargo feature (development and test tooling);
+/// a release build with default features cannot register it.
+const MOCK_GATEWAY_AVAILABLE: bool = cfg!(feature = "mock-gateway");
+
+const MOCK_GATEWAY_UNAVAILABLE: &str = "the mock payment gateway is not included in this build \
+     (it requires the `mock-gateway` cargo feature, which is for development and test tooling \
+     only); set payment.test_mode = false and select a real default gateway";
+
+/// `payment.test_mode = true` registers the mock gateway, so it is only valid
+/// in a build that contains it. Checked before anything else at startup.
+fn validate_test_mode(config: &Config, mock_available: bool) -> Result<()> {
+    if config.payment.test_mode && !mock_available {
+        return Err(rcommerce_core::Error::Config(format!(
+            "payment.test_mode = true is not supported by this build: {}",
+            MOCK_GATEWAY_UNAVAILABLE
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 enum LegacyGatewaySelection {
     Mock,
     Stripe {
@@ -476,7 +499,18 @@ fn resolve_legacy_gateway(
     config: &Config,
     credentials: &PaymentCredentials,
 ) -> Result<LegacyGatewaySelection> {
+    resolve_legacy_gateway_with(config, credentials, MOCK_GATEWAY_AVAILABLE)
+}
+
+fn resolve_legacy_gateway_with(
+    config: &Config,
+    credentials: &PaymentCredentials,
+    mock_available: bool,
+) -> Result<LegacyGatewaySelection> {
     match config.payment.default_gateway.as_str() {
+        "mock" if !mock_available => Err(rcommerce_core::Error::Config(
+            MOCK_GATEWAY_UNAVAILABLE.to_string(),
+        )),
         "mock" if config.payment.test_mode => Ok(LegacyGatewaySelection::Mock),
         "mock" => Err(rcommerce_core::Error::Config(
             "The mock payment gateway requires payment.test_mode = true".to_string(),
@@ -523,7 +557,8 @@ fn resolve_legacy_gateway(
             })
         }
         selected => Err(rcommerce_core::Error::Config(format!(
-            "Unsupported checkout gateway '{}'; select mock (test mode), stripe, or airwallex",
+            "Unsupported checkout gateway '{}'; select stripe or airwallex \
+             (or mock with test_mode = true in a build with the mock-gateway feature)",
             selected
         ))),
     }
@@ -531,9 +566,16 @@ fn resolve_legacy_gateway(
 
 fn build_legacy_gateway(
     selection: &LegacyGatewaySelection,
-) -> Box<dyn rcommerce_core::payment::PaymentGateway> {
-    match selection {
+) -> Result<Box<dyn rcommerce_core::payment::PaymentGateway>> {
+    Ok(match selection {
+        #[cfg(feature = "mock-gateway")]
         LegacyGatewaySelection::Mock => Box::new(MockPaymentGateway::new()),
+        #[cfg(not(feature = "mock-gateway"))]
+        LegacyGatewaySelection::Mock => {
+            return Err(rcommerce_core::Error::Config(
+                MOCK_GATEWAY_UNAVAILABLE.to_string(),
+            ))
+        }
         LegacyGatewaySelection::Stripe {
             secret_key,
             webhook_secret,
@@ -550,8 +592,22 @@ fn build_legacy_gateway(
             api_key.clone(),
             webhook_secret.clone(),
         )),
+    })
+}
+
+/// Register the mock gateway when `payment.test_mode` asks for it. Only a
+/// build with the `mock-gateway` feature contains the gateway; elsewhere
+/// `validate_test_mode` has already refused such a configuration.
+#[cfg(feature = "mock-gateway")]
+fn register_mock_gateway(payment_service: &mut PaymentService, config: &Config) {
+    if config.payment.test_mode {
+        payment_service.register_gateway("mock".to_string(), Box::new(MockPaymentGateway::new()));
+        warn!("Mock payment gateway enabled (test mode)");
     }
 }
+
+#[cfg(not(feature = "mock-gateway"))]
+fn register_mock_gateway(_payment_service: &mut PaymentService, _config: &Config) {}
 
 fn refund_gateway(
     gateway: &str,
@@ -559,6 +615,7 @@ fn refund_gateway(
     credentials: &PaymentCredentials,
 ) -> Option<Arc<dyn rcommerce_core::payment::PaymentGateway>> {
     match gateway {
+        #[cfg(feature = "mock-gateway")]
         "mock" if config.payment.test_mode => Some(Arc::new(MockPaymentGateway::new())),
         "stripe" if config.payment.stripe.enabled => Some(Arc::new(StripeGateway::new(
             credentials.stripe_secret_key.clone()?,
@@ -575,6 +632,7 @@ fn refund_gateway(
 
 /// Create application state
 async fn create_app_state(config: &Config) -> Result<AppState> {
+    validate_test_mode(config, MOCK_GATEWAY_AVAILABLE)?;
     let payment_credentials = PaymentCredentials::resolve(config);
     validate_enabled_gateway_webhook_secrets(config, &payment_credentials)?;
     let legacy_gateway_selection = resolve_legacy_gateway(config, &payment_credentials)?;
@@ -624,11 +682,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     let default_gateway = config.payment.default_gateway.clone();
     let mut payment_service = PaymentService::new(default_gateway);
 
-    if config.payment.test_mode {
-        let mock_gateway = Box::new(MockPaymentGateway::new());
-        payment_service.register_gateway("mock".to_string(), mock_gateway);
-        warn!("Mock payment gateway enabled (test mode)");
-    }
+    register_mock_gateway(&mut payment_service, config);
 
     // Register Stripe gateway if enabled and API key is available
     if config.payment.stripe.enabled {
@@ -781,7 +835,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     let inventory_service = InventoryService::new(db.clone(), inventory_config);
     let event_dispatcher = OrderEventDispatcher::new();
 
-    let order_payment_gateway = build_legacy_gateway(&legacy_gateway_selection);
+    let order_payment_gateway = build_legacy_gateway(&legacy_gateway_selection)?;
     let refund_config = config.clone();
     let refund_credentials = payment_credentials.clone();
     let order_service = Arc::new(
@@ -825,7 +879,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
         ..CheckoutConfig::default()
     };
     let checkout_payment_gateway: Arc<dyn rcommerce_core::payment::PaymentGateway> =
-        Arc::from(build_legacy_gateway(&legacy_gateway_selection));
+        Arc::from(build_legacy_gateway(&legacy_gateway_selection)?);
     let checkout_service = Arc::new(CheckoutService::with_coupon_service(
         cart_service.clone(),
         tax_service.clone(),
@@ -1434,13 +1488,41 @@ mod tests {
     fn mock_gateway_requires_explicit_test_mode() {
         let mut config = Config::default();
         let credentials = PaymentCredentials::default();
-        assert!(resolve_legacy_gateway(&config, &credentials).is_err());
+        assert!(resolve_legacy_gateway_with(&config, &credentials, true).is_err());
 
         config.payment.test_mode = true;
+        assert!(validate_test_mode(&config, true).is_ok());
         assert!(validate_enabled_gateway_webhook_secrets(&config, &credentials).is_ok());
         assert!(matches!(
-            resolve_legacy_gateway(&config, &credentials),
+            resolve_legacy_gateway_with(&config, &credentials, true),
             Ok(LegacyGatewaySelection::Mock)
+        ));
+    }
+
+    #[test]
+    fn builds_without_the_mock_gateway_refuse_test_mode_and_mock_selection() {
+        let mut config = Config::default();
+        let credentials = PaymentCredentials::default();
+        assert!(validate_test_mode(&config, false).is_ok());
+
+        // Selecting mock is refused even before test_mode is considered.
+        let error = resolve_legacy_gateway_with(&config, &credentials, false).unwrap_err();
+        assert!(error.to_string().contains("mock-gateway"));
+
+        config.payment.test_mode = true;
+        let error = validate_test_mode(&config, false).unwrap_err();
+        assert!(error.to_string().contains("payment.test_mode"));
+        assert!(error.to_string().contains("mock-gateway"));
+        let error = resolve_legacy_gateway_with(&config, &credentials, false).unwrap_err();
+        assert!(error.to_string().contains("mock-gateway"));
+
+        // A real gateway is unaffected by the flag.
+        config.payment.test_mode = false;
+        config.payment.stripe.enabled = true;
+        config.payment.default_gateway = "stripe".to_string();
+        assert!(matches!(
+            resolve_legacy_gateway_with(&config, &real_credentials(), false),
+            Ok(LegacyGatewaySelection::Stripe { .. })
         ));
     }
 

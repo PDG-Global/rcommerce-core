@@ -84,3 +84,5 @@ comrak = "0.26"
 [dev-dependencies]
 # E2E tests mount the real API routers in-process
 axum = { workspace = true }
+# The E2E tests register the mock gateway in-process.
+rcommerce-core = { path = "../rcommerce-core", features = ["mock-gateway"] }
