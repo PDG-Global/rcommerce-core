@@ -224,6 +224,11 @@ impl Migrator {
                 "reservation_fulfilled_status",
                 include_str!("../../migrations/025_reservation_fulfilled_status.sql"),
             ),
+            (
+                26,
+                "verified_buyer_reviews",
+                include_str!("../../migrations/026_verified_buyer_reviews.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

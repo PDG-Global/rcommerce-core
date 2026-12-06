@@ -1,7 +1,9 @@
 //! Product review routes
 //!
-//! - GET  /api/v1/products/:id/reviews              (public)
-//! - POST /api/v1/products/:id/reviews              (JWT required)
+//! - GET  /api/v1/products/:id/reviews              (public, approved only)
+//! - POST /api/v1/products/:id/reviews              (JWT required, verified buyer)
+//! - POST /api/v1/admin/products/:id/reviews/:review_id/approve (admin)
+//! - POST /api/v1/admin/products/:id/reviews/:review_id/reject  (admin)
 //! - DELETE /api/v1/admin/products/:id/reviews/:review_id (admin)
 
 use axum::{
@@ -14,7 +16,7 @@ use uuid::Uuid;
 
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
-use rcommerce_core::models::CreateProductReviewRequest;
+use rcommerce_core::models::{CreateProductReviewRequest, ProductReview};
 use rcommerce_core::repository::{Database, PostgresProductReviewRepository};
 use rcommerce_core::services::ReviewService;
 use rcommerce_core::Error;
@@ -23,6 +25,19 @@ fn review_service(state: &AppState) -> ReviewService {
     ReviewService::new(PostgresProductReviewRepository::new(Database::new(
         state.db.pool().clone(),
     )))
+}
+
+fn review_json(review: &ProductReview) -> serde_json::Value {
+    serde_json::json!({
+        "id": review.id,
+        "order_id": review.order_id,
+        "author_name": review.author_name,
+        "rating": review.rating,
+        "title": review.title,
+        "content": review.content,
+        "status": review.status,
+        "created_at": review.created_at,
+    })
 }
 
 /// GET /api/v1/products/:id/reviews - List approved reviews for a product
@@ -49,10 +64,12 @@ pub async fn list_product_reviews(
     })))
 }
 
-/// POST /api/v1/products/:id/reviews - Create or update the customer's review
+/// POST /api/v1/products/:id/reviews - Submit a verified-buyer review
 ///
-/// One review per customer per product: if the customer already reviewed the
-/// product, their existing review is updated instead (200 either way).
+/// The request names the qualifying order: it must belong to the caller, be
+/// paid and delivered, and contain the product. One review per product per
+/// order; a second submission for the same pair is refused. New reviews are
+/// held for moderation (`status: "pending"`).
 pub async fn create_product_review(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
@@ -86,28 +103,80 @@ pub async fn create_product_review(
     .await?
     .ok_or_else(|| Error::not_found("Customer not found"))?;
 
-    let author_name = format!("{} {}", customer.first_name, customer.last_name)
+    // Public display name: "First L." — the surname is abbreviated to its
+    // initial. When the customer has no name at all, a neutral label is used
+    // instead of falling back to their email address.
+    let first = customer.first_name.trim();
+    let last_initial = customer
+        .last_name
         .trim()
-        .to_string();
-    let author_name = if author_name.is_empty() {
-        customer.email.clone()
-    } else {
-        author_name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().next().unwrap_or(c));
+    let author_name = match (first.is_empty(), last_initial) {
+        (true, None) => "Verified buyer".to_string(),
+        (true, Some(initial)) => format!("{}.", initial),
+        (false, None) => first.to_string(),
+        (false, Some(initial)) => format!("{} {}.", first, initial),
     };
 
     let review = service
-        .create_or_update(product_id, auth.customer_id, &author_name, request)
+        .create_for_order(product_id, auth.customer_id, &author_name, request)
         .await?;
 
     Ok(Json(serde_json::json!({
-        "review": {
-            "id": review.id,
-            "author_name": review.author_name,
-            "rating": review.rating,
-            "title": review.title,
-            "content": review.content,
-            "created_at": review.created_at,
-        }
+        "review": review_json(&review)
+    })))
+}
+
+/// GET /api/v1/products/:id/reviewable-orders - The caller's orders eligible
+/// to review this product (paid, shipped or delivered, containing the
+/// product, not already reviewed). The storefront uses this to offer the
+/// order picker on the review form.
+pub async fn list_reviewable_orders(
+    State(state): State<AppState>,
+    Extension(auth): Extension<JwtAuth>,
+    Path(product_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let product_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM products WHERE id = $1)")
+            .bind(product_id)
+            .fetch_one(state.db.pool())
+            .await?;
+    if !product_exists {
+        return Err(Error::not_found("Product not found"));
+    }
+
+    let order_ids = review_service(&state)
+        .list_reviewable_orders(product_id, auth.customer_id)
+        .await?;
+
+    Ok(Json(serde_json::json!({ "order_ids": order_ids })))
+}
+
+/// POST /api/v1/admin/products/:id/reviews/:review_id/approve - Approve a review
+pub async fn approve_product_review(
+    State(state): State<AppState>,
+    Path((product_id, review_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let review = review_service(&state)
+        .approve_review(product_id, review_id)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "review": review_json(&review)
+    })))
+}
+
+/// POST /api/v1/admin/products/:id/reviews/:review_id/reject - Reject a review
+pub async fn reject_product_review(
+    State(state): State<AppState>,
+    Path((product_id, review_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let review = review_service(&state)
+        .reject_review(product_id, review_id)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "review": review_json(&review)
     })))
 }
 
@@ -131,13 +200,27 @@ pub fn public_router() -> Router<AppState> {
 
 /// Router for review routes requiring JWT authentication
 pub fn protected_router() -> Router<AppState> {
-    Router::new().route("/products/{id}/reviews", post(create_product_review))
+    Router::new()
+        .route("/products/{id}/reviews", post(create_product_review))
+        .route(
+            "/products/{id}/reviewable-orders",
+            get(list_reviewable_orders),
+        )
 }
 
 /// Router for admin review routes (mounted under the admin middleware layer)
 pub fn admin_router() -> Router<AppState> {
-    Router::new().route(
-        "/admin/products/{id}/reviews/{review_id}",
-        delete(delete_product_review),
-    )
+    Router::new()
+        .route(
+            "/admin/products/{id}/reviews/{review_id}",
+            delete(delete_product_review),
+        )
+        .route(
+            "/admin/products/{id}/reviews/{review_id}/approve",
+            post(approve_product_review),
+        )
+        .route(
+            "/admin/products/{id}/reviews/{review_id}/reject",
+            post(reject_product_review),
+        )
 }

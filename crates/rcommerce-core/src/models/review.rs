@@ -11,6 +11,9 @@ pub struct ProductReview {
     pub product_id: Uuid,
     /// Nullable: imported reviews may not map to a local customer account
     pub customer_id: Option<Uuid>,
+    /// The order that qualifies this review (verified purchase). NULL for
+    /// imported reviews and storefront reviews that predate verified-buyer.
+    pub order_id: Option<Uuid>,
     /// Denormalized display name (customer first + last name at submit time)
     pub author_name: String,
     pub rating: i32,
@@ -25,13 +28,17 @@ pub struct ProductReview {
 /// Create product review request (storefront submission)
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 pub struct CreateProductReviewRequest {
+    /// The order this review is attached to. It must belong to the caller,
+    /// be paid and delivered, and contain the product being reviewed.
+    pub order_id: Uuid,
+
     #[validate(range(min = 1, max = 5))]
     pub rating: i32,
 
     #[validate(length(max = 500))]
     pub title: Option<String>,
 
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1, max = 5000))]
     pub content: String,
 }
 
