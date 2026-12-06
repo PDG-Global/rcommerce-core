@@ -26,16 +26,18 @@
   same release, remove `expiry_hours` from store configs so the 30-minute
   default applies.
 
-- Fixed latent enum binds in the unwired order/inventory repository and
-  service methods (order list/count filters, create/update/update_status,
-  service list_orders/update_order_status/process_payment, inventory
+- Enum binds go through `sqlx::Type` (database labels) in the order and
+  inventory repositories and order service: order list/count filters,
+  create/update/update_status, update_payment_status,
+  update_fulfillment_status, service list_orders/process_payment, inventory
   create_reservation/update_reservation_status/record_movement via
-  adjust_stock): they bound `format!("{:?}").to_lowercase()` strings, which
-  Postgres refuses as text against enum columns — every call would have
-  failed at runtime. They now bind through `sqlx::Type` with the database
-  labels (including `cancelled` for the lifecycle enum's `Canceled`). The
-  `status_db_label` workaround helper is gone. New `enum_binds` DB suite
-  (7 pins, each mutation-verified red) runs in CI.
+  adjust_stock. The UNWIRED methods bound `format!("{:?}").to_lowercase()`
+  strings, which Postgres refuses as text against enum columns — those
+  calls would have failed at runtime. The wired `update_order_status` path
+  was already correct via the `status_db_label` helper + cast; it now binds
+  the enum directly and the helper is gone (labels include `cancelled` for
+  the lifecycle enum's `Canceled`). New `enum_binds` DB suite (9 pins, each
+  mutation-verified red) runs in CI.
 
 - The customer order list pages for real: `GET /orders?page&per_page`
   (defaults 1 and 10, per_page capped at 50, invalid values refused) slices

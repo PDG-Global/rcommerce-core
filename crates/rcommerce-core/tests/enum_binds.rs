@@ -309,6 +309,44 @@ async fn repo_update_status_uses_enum_labels() {
     assert_eq!(labels(&pool, id).await.0, "cancelled");
 }
 
+/// Repository update_payment_status binds the enum (a string bind is
+/// refused as text against the enum column).
+#[tokio::test]
+async fn repo_update_payment_status_uses_enum_labels() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let id = seed_order(&pool, customer, "confirmed", "pending", "pending").await;
+    repo(&pool)
+        .update_payment_status(id, PaymentStatus::Paid)
+        .await
+        .unwrap();
+    assert_eq!(labels(&pool, id).await.1, "paid");
+    repo(&pool)
+        .update_payment_status(id, PaymentStatus::Refunded)
+        .await
+        .unwrap();
+    assert_eq!(labels(&pool, id).await.1, "refunded");
+}
+
+/// Repository update_fulfillment_status binds the enum, including the
+/// renamed Canceled -> 'cancelled'.
+#[tokio::test]
+async fn repo_update_fulfillment_status_uses_enum_labels() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let id = seed_order(&pool, customer, "confirmed", "paid", "pending").await;
+    repo(&pool)
+        .update_fulfillment_status(id, FulfillmentStatus::Partial)
+        .await
+        .unwrap();
+    assert_eq!(labels(&pool, id).await.2, "partial");
+    repo(&pool)
+        .update_fulfillment_status(id, FulfillmentStatus::Canceled)
+        .await
+        .unwrap();
+    assert_eq!(labels(&pool, id).await.2, "cancelled");
+}
+
 /// Service list_orders filter binds the lifecycle enum (whose Debug spelling
 /// 'canceled' is not the Postgres 'cancelled'; OnHold is 'on_hold').
 #[tokio::test]
