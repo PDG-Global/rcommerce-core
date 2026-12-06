@@ -119,7 +119,7 @@ lru = "0.19"
 
 # PDF generation (invoices)
 printpdf = { version = "0.13", default-features = false, features = ["images"] }
-png = "0.17"
+png = "0.18"
 
 [dev-dependencies]
 tempfile = "3.8"

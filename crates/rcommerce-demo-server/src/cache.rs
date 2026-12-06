@@ -163,7 +163,7 @@ impl CacheBackend for RedisCache {
     async fn health_check(&self) -> bool {
         let mut conn = self.client.clone();
         redis::cmd("PING")
-            .query_async::<_, String>(&mut conn)
+            .query_async::<String>(&mut conn)
             .await
             .is_ok()
     }
