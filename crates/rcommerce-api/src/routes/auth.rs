@@ -464,7 +464,7 @@ async fn start_session(
     }
     // Bounded global sweep: expired/revoked rows of customers who never log
     // in again must not accumulate for ever.
-    if let Err(e) = auth_session::sweep_expired(state.db.pool(), 500).await {
+    if let Err(e) = auth_session::sweep_expired(state.db.pool(), auth_session::SWEEP_LIMIT).await {
         tracing::warn!("session sweep failed: {e}");
     }
     state

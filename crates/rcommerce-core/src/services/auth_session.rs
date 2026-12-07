@@ -258,6 +258,10 @@ where
     Ok(done.rows_affected())
 }
 
+/// Rows deleted per sweep call. Public so the login path and the test
+/// pin the same number instead of drifting apart.
+pub const SWEEP_LIMIT: i64 = 500;
+
 /// Sweep up to `limit` expired or revoked rows of ANY customer, so the table
 /// cannot grow for ever through customers who never log in again. Bounded per
 /// call (one login); the per-customer cleanup in `start` handles the rest.
