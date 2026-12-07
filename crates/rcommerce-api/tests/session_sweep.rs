@@ -94,8 +94,8 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
          SELECT gen_random_uuid(), $1, gen_random_uuid(), NOW() - interval '1 day' \
          FROM generate_series(1, $2)",
     )
-    .bind(SWEEP_LIMIT + 100)
     .bind(absent.id)
+    .bind(SWEEP_LIMIT + 100)
     .execute(&pool)
     .await
     .unwrap();
