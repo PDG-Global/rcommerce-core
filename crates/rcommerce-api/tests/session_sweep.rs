@@ -5,6 +5,7 @@
 
 use rcommerce_core::models::{CreateCustomerRequest, Currency};
 use rcommerce_core::repository::{CustomerRepository, CustomerRepositoryTrait, Database};
+use rcommerce_core::services::auth_session::SWEEP_LIMIT;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
 use uuid::Uuid;
@@ -85,12 +86,15 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
         .await
         .expect("create customer");
 
-    // 600 expired rows + 1 live row for a customer who will not log in again.
+    // SWEEP_LIMIT + 100 expired rows + 1 live row for a customer who will
+    // not log in again. Derived from SWEEP_LIMIT so changing the constant
+    // keeps the test meaningful instead of passing by accident.
     sqlx::query(
         "INSERT INTO auth_sessions (id, customer_id, current_token_id, expires_at) \
          SELECT gen_random_uuid(), $1, gen_random_uuid(), NOW() - interval '1 day' \
-         FROM generate_series(1, 600)",
+         FROM generate_series(1, $2)",
     )
+    .bind(SWEEP_LIMIT + 100)
     .bind(absent.id)
     .execute(&pool)
     .await
@@ -106,11 +110,15 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
     .await
     .unwrap();
 
-    // One sweep deletes exactly 500 of the 600 expired rows.
-    let swept = rcommerce_core::services::auth_session::sweep_expired(&pool, rcommerce_core::services::auth_session::SWEEP_LIMIT)
+    // One sweep deletes exactly SWEEP_LIMIT of the SWEEP_LIMIT + 100
+    // expired rows.
+    let swept = rcommerce_core::services::auth_session::sweep_expired(&pool, SWEEP_LIMIT)
         .await
         .expect("sweep");
-    assert_eq!(swept, 500, "a sweep must be bounded at the limit");
+    assert_eq!(
+        swept, SWEEP_LIMIT as u64,
+        "a sweep must be bounded at the limit"
+    );
 
     let expired_left: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM auth_sessions WHERE customer_id = $1 AND expires_at < NOW()",
@@ -119,7 +127,10 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(expired_left, 100, "exactly 100 of 600 must remain");
+    assert_eq!(
+        expired_left, 100,
+        "exactly 100 of SWEEP_LIMIT + 100 must remain"
+    );
 
     let live_left: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM auth_sessions WHERE customer_id = $1 AND expires_at >= NOW()",
@@ -132,7 +143,7 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
 
     // A second sweep clears the rest; accumulated runs converge, they do not
     // stall and they do not overshoot.
-    let swept2 = rcommerce_core::services::auth_session::sweep_expired(&pool, rcommerce_core::services::auth_session::SWEEP_LIMIT)
+    let swept2 = rcommerce_core::services::auth_session::sweep_expired(&pool, SWEEP_LIMIT)
         .await
         .expect("second sweep");
     assert_eq!(swept2, 100);

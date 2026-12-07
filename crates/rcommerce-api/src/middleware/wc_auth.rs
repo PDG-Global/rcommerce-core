@@ -313,7 +313,10 @@ mod tests {
     #[test]
     fn malformed_headers_are_ignored() {
         assert_eq!(extract_basic_auth(&headers_with("Bearer xyz")), None);
-        assert_eq!(extract_basic_auth(&headers_with("Basic !!!not-base64!!!")), None);
+        assert_eq!(
+            extract_basic_auth(&headers_with("Basic !!!not-base64!!!")),
+            None
+        );
         use base64::Engine;
         let no_colon = format!(
             "Basic {}",
@@ -330,18 +333,16 @@ mod tests {
 
     #[test]
     fn query_credentials_extracted_and_empty_rejected() {
-        let uri: Uri =
-            "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
-                .parse()
-                .unwrap();
+        let uri: Uri = "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+            .parse()
+            .unwrap();
         assert_eq!(
             extract_query_credentials(&uri),
             Some(("ck_q".to_string(), "cs_q".to_string()))
         );
-        let empty: Uri =
-            "https://shop.example/wc/v3/orders?consumer_key=&consumer_secret=cs_q"
-                .parse()
-                .unwrap();
+        let empty: Uri = "https://shop.example/wc/v3/orders?consumer_key=&consumer_secret=cs_q"
+            .parse()
+            .unwrap();
         assert_eq!(extract_query_credentials(&empty), None);
         let missing: Uri = "https://shop.example/wc/v3/orders".parse().unwrap();
         assert_eq!(extract_query_credentials(&missing), None);
@@ -353,10 +354,9 @@ mod tests {
         // over valid URL credentials; the query rule applies to the header
         // path too.
         let headers = headers_with("Basic Og==");
-        let uri: Uri =
-            "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
-                .parse()
-                .unwrap();
+        let uri: Uri = "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+            .parse()
+            .unwrap();
         assert_eq!(
             extract_credentials(&headers, &uri),
             Some(("ck_q".to_string(), "cs_q".to_string()))
@@ -386,4 +386,3 @@ mod tests {
         );
     }
 }
-

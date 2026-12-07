@@ -319,7 +319,6 @@ impl TestApp {
     }
 
     async fn reset_and_migrate(pool: &Pool<Postgres>) -> anyhow::Result<()> {
-
         // Clean up existing objects first to ensure a fresh database state.
         // This is necessary because tests may share the same database.
         // Drop tables first: CASCADE removes their indexes automatically, and
@@ -4039,4 +4038,3 @@ async fn test_password_byte_caps_and_reset_single_use() {
     assert_eq!(statuses, [200, 401], "concurrent confirms: {statuses:?}");
     app.cleanup().await.ok();
 }
-
