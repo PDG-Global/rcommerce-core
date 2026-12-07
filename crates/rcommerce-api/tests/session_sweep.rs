@@ -107,7 +107,7 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
     .unwrap();
 
     // One sweep deletes exactly 500 of the 600 expired rows.
-    let swept = rcommerce_core::services::auth_session::sweep_expired(&pool, 500)
+    let swept = rcommerce_core::services::auth_session::sweep_expired(&pool, rcommerce_core::services::auth_session::SWEEP_LIMIT)
         .await
         .expect("sweep");
     assert_eq!(swept, 500, "a sweep must be bounded at the limit");
@@ -132,7 +132,7 @@ async fn sweep_is_bounded_and_spares_live_sessions() {
 
     // A second sweep clears the rest; accumulated runs converge, they do not
     // stall and they do not overshoot.
-    let swept2 = rcommerce_core::services::auth_session::sweep_expired(&pool, 500)
+    let swept2 = rcommerce_core::services::auth_session::sweep_expired(&pool, rcommerce_core::services::auth_session::SWEEP_LIMIT)
         .await
         .expect("second sweep");
     assert_eq!(swept2, 100);
