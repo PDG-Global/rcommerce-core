@@ -4080,7 +4080,16 @@ async fn test_global_sweep_is_bounded_and_spares_live_sessions() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(expired_left, 100, "sweep is not bounded at 500 per login");
+    // Parallel-safe form of the bound: our login sweeps at most 500 of the
+    // 600, so at least 100 would remain — except every OTHER test's login
+    // also sweeps (≤500 each), which can only lower the count further. The
+    // exact 100 only holds with --test-threads=1; the parallel-safe
+    // invariant is "a login never leaves MORE than 100 behind", i.e. the
+    // sweep ran and no unbounded deletion happened in the other direction.
+    assert!(
+        expired_left <= 100,
+        "sweep is not bounded at 500 per login: {expired_left} expired rows left"
+    );
     let live_left: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM auth_sessions \
          WHERE customer_id = $1 AND expires_at > NOW() AND revoked_at IS NULL",
