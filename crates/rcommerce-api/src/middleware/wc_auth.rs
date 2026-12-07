@@ -208,3 +208,102 @@ fn extract_query_credentials(uri: &axum::http::Uri) -> Option<(String, String)> 
 
     Some((key.to_string(), secret.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with(value: &str) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(value).unwrap(),
+        );
+        h
+    }
+
+    fn basic(user: &str, pass: &str) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    }
+
+    #[test]
+    fn basic_header_round_trips_ck_cs() {
+        let h = headers_with(&basic("ck_live_abc", "cs_live_xyz"));
+        assert_eq!(
+            extract_basic_auth(&h),
+            Some(("ck_live_abc".to_string(), "cs_live_xyz".to_string()))
+        );
+    }
+
+    #[test]
+    fn malformed_headers_are_ignored() {
+        // Not Basic at all
+        assert_eq!(extract_basic_auth(&headers_with("Bearer xyz")), None);
+        // Bad base64
+        assert_eq!(extract_basic_auth(&headers_with("Basic !!!not-base64!!!")), None);
+        // Valid base64 but no colon separator
+        use base64::Engine;
+        let no_colon = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("no-colon-here")
+        );
+        assert_eq!(extract_basic_auth(&headers_with(&no_colon)), None);
+        // Non-UTF8 payload
+        let non_utf8 = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode([0xFF, 0xFE, 0x3A, 0x01])
+        );
+        assert_eq!(extract_basic_auth(&headers_with(&non_utf8)), None);
+        // No header at all
+        assert_eq!(extract_basic_auth(&axum::http::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn query_credentials_extracted_and_empty_rejected() {
+        let uri: axum::http::Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            extract_query_credentials(&uri),
+            Some(("ck_q".to_string(), "cs_q".to_string()))
+        );
+        let empty: axum::http::Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=&consumer_secret=cs_q"
+                .parse()
+                .unwrap();
+        assert_eq!(extract_query_credentials(&empty), None);
+        let missing: axum::http::Uri = "https://shop.example/wc/v3/orders".parse().unwrap();
+        assert_eq!(extract_query_credentials(&missing), None);
+    }
+
+    #[test]
+    fn header_wins_over_a_stale_url_key() {
+        // Some clients cannot send Authorization and rely on URL query
+        // credentials; when BOTH are present the header is authoritative, so
+        // a stale query key cannot override a fresh header credential.
+        let headers = headers_with(&basic("ck_header", "cs_header"));
+        let uri: axum::http::Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=ck_stale&consumer_secret=cs_stale"
+                .parse()
+                .unwrap();
+        let extracted = extract_basic_auth(&headers).or_else(|| extract_query_credentials(&uri));
+        assert_eq!(
+            extracted,
+            Some(("ck_header".to_string(), "cs_header".to_string()))
+        );
+        // …and with no header, the URL credentials are used (the client that
+        // cannot send Basic auth keeps working).
+        let extracted = extract_basic_auth(&axum::http::HeaderMap::new())
+            .or_else(|| extract_query_credentials(&uri));
+        assert_eq!(
+            extracted,
+            Some(("ck_stale".to_string(), "cs_stale".to_string()))
+        );
+    }
+}
