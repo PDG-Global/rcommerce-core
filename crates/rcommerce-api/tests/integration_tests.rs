@@ -22,7 +22,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 // Static lock to prevent concurrent migration runs (causes deadlocks)
-static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Reset + migrate runs EXACTLY ONCE per test binary. Every test in this
+/// suite shares one database; with the default parallel test threads a
+/// second reset would drop the schema out from under tests already running
+/// (16/22 failures on a fresh database: `relation "customers" does not
+/// exist`, `type named product_type not found`). Tests isolate their rows
+/// with random UUIDs, so a single shared schema is safe.
+static MIGRATION_ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 // Test reporter module
 mod test_reporter;
@@ -304,10 +310,17 @@ impl TestApp {
             .with_state(app_state)
     }
 
-    /// Reset the schema and run the database migrations
+    /// Reset the schema and run the database migrations (once per binary —
+    /// see MIGRATION_ONCE)
     async fn run_migrations(pool: &Pool<Postgres>) -> anyhow::Result<()> {
-        // Acquire lock to prevent concurrent migrations (causes deadlocks)
-        let _guard = MIGRATION_LOCK.lock().await;
+        let pool = pool.clone();
+        MIGRATION_ONCE
+            .get_or_try_init(|| async move { Self::reset_and_migrate(&pool).await })
+            .await?;
+        Ok(())
+    }
+
+    async fn reset_and_migrate(pool: &Pool<Postgres>) -> anyhow::Result<()> {
 
         // Clean up existing objects first to ensure a fresh database state.
         // This is necessary because tests may share the same database.
@@ -664,30 +677,16 @@ impl TestApp {
         Ok(())
     }
 
-    /// Clean up test data
+    /// Clean up test data.
+    ///
+    /// Under the shared-schema model (reset once via MIGRATION_ONCE, tests
+    /// isolated by random UUIDs) per-test cleanup is a RACE: deleting every
+    /// row matching a pattern or time window deletes rows that slower,
+    /// concurrently running tests still reference (observed as
+    /// orders_customer_id_fkey violations), and closing the shared pool
+    /// kills their connections. The schema is reset once at suite start;
+    /// the test database is disposable, so rows are simply left behind.
     pub async fn cleanup(&self) -> anyhow::Result<()> {
-        if self.config.cleanup_after {
-            // Clean up test data
-            sqlx::query("DELETE FROM order_items WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM orders WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM cart_items WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM carts WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM customers WHERE email LIKE 'test_%@example.com'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM products WHERE slug LIKE 'test-product-%'")
-                .execute(&self.db_pool)
-                .await?;
-        }
-        self.db_pool.close().await;
         Ok(())
     }
 }
