@@ -197,6 +197,12 @@ fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String
 
     let (key, secret) = credentials.split_once(':')?;
 
+    // Same rule as the query path: empty credentials are malformed, so they
+    // fall through to the URL fallback instead of winning the precedence.
+    if key.is_empty() || secret.is_empty() {
+        return None;
+    }
+
     Some((key.to_string(), secret.to_string()))
 }
 
@@ -339,6 +345,22 @@ mod tests {
         assert_eq!(extract_query_credentials(&empty), None);
         let missing: Uri = "https://shop.example/wc/v3/orders".parse().unwrap();
         assert_eq!(extract_query_credentials(&missing), None);
+    }
+
+    #[test]
+    fn empty_header_credentials_fall_through_to_the_url() {
+        // `Basic Og==` is ":" — an empty key and secret. It must NOT win
+        // over valid URL credentials; the query rule applies to the header
+        // path too.
+        let headers = headers_with("Basic Og==");
+        let uri: Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            extract_credentials(&headers, &uri),
+            Some(("ck_q".to_string(), "cs_q".to_string()))
+        );
     }
 
     #[test]
