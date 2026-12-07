@@ -4040,5 +4040,3 @@ async fn test_password_byte_caps_and_reset_single_use() {
     app.cleanup().await.ok();
 }
 
-/// The global sweep removes expired/revoked rows of customers who never log in
-/// again, bounded per login (500), and never touches live sessions.
