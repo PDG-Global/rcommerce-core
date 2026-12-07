@@ -66,8 +66,7 @@ pub async fn wc_auth_middleware(
         request_log_line(request.method(), request.uri(), request.headers())
     );
 
-    let credentials =
-        extract_basic_auth(request.headers()).or_else(|| extract_query_credentials(request.uri()));
+    let credentials = extract_credentials(request.headers(), request.uri());
 
     let (ck, cs) = match credentials {
         Some(creds) => creds,
@@ -173,6 +172,16 @@ fn redacted_key(key: &str) -> String {
     format!("{prefix}…")
 }
 
+/// Credential extraction the middleware uses: a well-formed Authorization
+/// header wins over URL query credentials, so a stale query key cannot
+/// override a fresh header credential.
+fn extract_credentials(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> Option<(String, String)> {
+    extract_basic_auth(headers).or_else(|| extract_query_credentials(uri))
+}
+
 /// Extract ck_xxx:cs_xxx from Basic Auth header
 fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
     let header = headers
@@ -268,4 +277,91 @@ mod tests {
         );
         assert!(!request_log_line(&Method::GET, &uri, &HeaderMap::new()).contains("cs_b"));
     }
+
+    fn headers_with(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(value).unwrap(),
+        );
+        h
+    }
+
+    fn basic(user: &str, pass: &str) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    }
+
+    #[test]
+    fn basic_header_round_trips_ck_cs() {
+        let h = headers_with(&basic("ck_live_abc", "cs_live_xyz"));
+        assert_eq!(
+            extract_basic_auth(&h),
+            Some(("ck_live_abc".to_string(), "cs_live_xyz".to_string()))
+        );
+    }
+
+    #[test]
+    fn malformed_headers_are_ignored() {
+        assert_eq!(extract_basic_auth(&headers_with("Bearer xyz")), None);
+        assert_eq!(extract_basic_auth(&headers_with("Basic !!!not-base64!!!")), None);
+        use base64::Engine;
+        let no_colon = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("no-colon-here")
+        );
+        assert_eq!(extract_basic_auth(&headers_with(&no_colon)), None);
+        let non_utf8 = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode([0xFF, 0xFE, 0x3A, 0x01])
+        );
+        assert_eq!(extract_basic_auth(&headers_with(&non_utf8)), None);
+        assert_eq!(extract_basic_auth(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn query_credentials_extracted_and_empty_rejected() {
+        let uri: Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            extract_query_credentials(&uri),
+            Some(("ck_q".to_string(), "cs_q".to_string()))
+        );
+        let empty: Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=&consumer_secret=cs_q"
+                .parse()
+                .unwrap();
+        assert_eq!(extract_query_credentials(&empty), None);
+        let missing: Uri = "https://shop.example/wc/v3/orders".parse().unwrap();
+        assert_eq!(extract_query_credentials(&missing), None);
+    }
+
+    #[test]
+    fn header_wins_over_a_stale_url_key() {
+        // Some clients cannot send Authorization and rely on URL query
+        // credentials; when BOTH are present the header is authoritative.
+        // Tests the same extract_credentials the middleware calls, so the
+        // precedence cannot drift.
+        let headers = headers_with(&basic("ck_header", "cs_header"));
+        let uri: Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=ck_stale&consumer_secret=cs_stale"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            extract_credentials(&headers, &uri),
+            Some(("ck_header".to_string(), "cs_header".to_string()))
+        );
+        // With no header, the URL credentials are used (the client that
+        // cannot send Basic auth keeps working).
+        assert_eq!(
+            extract_credentials(&HeaderMap::new(), &uri),
+            Some(("ck_stale".to_string(), "cs_stale".to_string()))
+        );
+    }
 }
+
