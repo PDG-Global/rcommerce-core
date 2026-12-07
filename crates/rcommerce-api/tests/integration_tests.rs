@@ -25,7 +25,7 @@ use std::time::Duration;
 /// Reset + migrate runs EXACTLY ONCE per test binary. Every test in this
 /// suite shares one database; with the default parallel test threads a
 /// second reset would drop the schema out from under tests already running
-/// (16/22 failures on a fresh database: `relation "customers" does not
+/// (13/20 failures on a fresh database: `relation "customers" does not
 /// exist`, `type named product_type not found`). Tests isolate their rows
 /// with random UUIDs, so a single shared schema is safe.
 static MIGRATION_ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -77,7 +77,6 @@ pub struct TestConfig {
     pub database_url: String,
     pub server_port: u16,
     pub jwt_secret: String,
-    pub cleanup_after: bool,
 }
 
 impl Default for TestConfig {
@@ -88,7 +87,6 @@ impl Default for TestConfig {
             }),
             server_port: 0, // Random available port
             jwt_secret: "test-secret-do-not-use-in-production-32-bytes".to_string(),
-            cleanup_after: true,
         }
     }
 }
