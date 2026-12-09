@@ -371,6 +371,9 @@ pub async fn register(
     Json(payload): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<RegisterResponse>), Error> {
     payload.validate()?;
+    // Before any lookup or insert: the answer is the same whether or not the
+    // address is registered, so this adds no enumeration signal.
+    state.disposable_email.check(&payload.email)?;
 
     let password_hash = state.auth_service.hash_password(&payload.password)?;
 
@@ -674,6 +677,11 @@ async fn replace_password(
 /// Generates a reset token and sends it via email
 ///
 /// Security note: the token is never returned in the response in production.
+///
+/// No disposable-domain check here (nor on resend-verification or login):
+/// these neither store nor change an address, accounts on such domains that
+/// predate the check must stay recoverable, and the answer stays the same
+/// generic one for every address.
 pub async fn request_password_reset(
     State(state): State<AppState>,
     Json(payload): Json<PasswordResetRequest>,

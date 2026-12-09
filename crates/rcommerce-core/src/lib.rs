@@ -3,6 +3,7 @@ pub mod cache;
 pub mod common;
 pub mod config;
 pub mod db;
+pub mod disposable_email;
 pub mod email_address;
 pub mod error;
 pub mod html_sanitize;

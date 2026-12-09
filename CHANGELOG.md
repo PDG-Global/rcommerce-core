@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Refuse disposable / temporary-inbox e-mail domains for new customer
+  addresses: `POST /auth/register`, `POST /checkout/complete`
+  (`customer_email`), `POST /newsletter/subscribe` and `POST /contact`
+  answer `400` with "Please use a permanent email address" and store
+  nothing. The built-in list is the CC0 disposable-email-domains project
+  list (10,829 domains, embedded; `scripts/update-disposable-email-blocklist.sh`
+  refreshes it). Domains are lowercased, stripped of trailing dots and
+  IDNA-mapped to ASCII before matching, and a listed domain covers its
+  subdomains. New `[disposable_email]` config section: `enabled` (default
+  true), `blocked_domains` and `allowed_domains` (the allowlist wins).
+  Existing customers and orders are untouched: login, password reset and
+  resend-verification are not checked (their answers are unchanged), a
+  signed-in customer may check out with the address already on their
+  account, and admin callers may use any address.
+
 - Download and webhook hardening follow-ups from the #33 redo review:
   a status-only refund (the admin status route writes `status` alone,
   leaving `payment_status = 'paid'`) is now pinned to block both the

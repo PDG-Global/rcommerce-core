@@ -57,6 +57,9 @@ pub struct AppStateParams {
     /// `payment.test_mode`: true only on test/dev configurations. Outgoing
     /// webhook tests may use plain http only when this is true.
     pub payment_test_mode: bool,
+    /// `[disposable_email]`: refusal of new customer addresses on disposable
+    /// domains. On by default (also in tests built with `new`).
+    pub disposable_email: rcommerce_core::config::DisposableEmailConfig,
 }
 
 impl AppStateParams {
@@ -71,6 +74,15 @@ impl AppStateParams {
     /// the production default, from `new`).
     pub fn with_payment_test_mode(mut self, test_mode: bool) -> Self {
         self.payment_test_mode = test_mode;
+        self
+    }
+
+    /// Set the disposable e-mail domain policy (`[disposable_email]`).
+    pub fn with_disposable_email(
+        mut self,
+        config: rcommerce_core::config::DisposableEmailConfig,
+    ) -> Self {
+        self.disposable_email = config;
         self
     }
 }
@@ -131,6 +143,7 @@ impl AppStateParams {
             airwallex_config,
             rate_limiting: rcommerce_core::config::RateLimitConfig::default(),
             payment_test_mode: false,
+            disposable_email: Default::default(),
         }
     }
 }
@@ -189,6 +202,9 @@ pub struct AppState {
     /// `payment.test_mode`: outgoing webhook tests may use plain http only
     /// when this is true (production configurations set false).
     pub payment_test_mode: bool,
+    /// Disposable e-mail domain policy, checked wherever a customer offers a
+    /// new address (registration, checkout, newsletter, contact form).
+    pub disposable_email: Arc<rcommerce_core::disposable_email::DisposableEmailPolicy>,
     /// Airwallex settlement reconciliation client (None when unconfigured)
     pub settlement_sync: Option<Arc<rcommerce_core::accounting::SettlementSync>>,
 }
@@ -354,6 +370,11 @@ impl AppState {
             accounting: params.accounting,
             default_currency: params.default_currency,
             payment_test_mode: params.payment_test_mode,
+            disposable_email: Arc::new(
+                rcommerce_core::disposable_email::DisposableEmailPolicy::from_config(
+                    &params.disposable_email,
+                ),
+            ),
             settlement_sync,
         }
     }

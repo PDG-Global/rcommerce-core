@@ -62,6 +62,11 @@ pub struct Config {
     #[serde(default)]
     pub subscriptions: SubscriptionsConfig,
 
+    /// Refusal of customer e-mail addresses on disposable / temporary-inbox
+    /// domains (registration, guest checkout, newsletter, contact form).
+    #[serde(default)]
+    pub disposable_email: DisposableEmailConfig,
+
     /// Store base currency (ISO code, e.g. "USD", "AUD") used when creating
     /// carts and anywhere a money amount needs a default currency.
     #[serde(default = "default_currency_string")]
@@ -103,6 +108,36 @@ impl Default for SubscriptionsConfig {
 
 fn default_subscription_billing_interval_minutes() -> u64 {
     60
+}
+
+/// Disposable e-mail domain policy. The built-in list (see
+/// `crate::disposable_email`) applies unless `enabled = false`; operators can
+/// add domains and exempt domains. A domain also covers its subdomains, and
+/// an allowlisted domain wins over every block entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisposableEmailConfig {
+    /// Refuse new addresses on disposable domains (default: true)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Extra domains to refuse on top of the built-in list
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+
+    /// Domains always accepted, even when the built-in list or
+    /// `blocked_domains` names them (or a parent domain)
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+impl Default for DisposableEmailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            blocked_domains: Vec::new(),
+            allowed_domains: Vec::new(),
+        }
+    }
 }
 
 /// Order lifecycle settings
@@ -1947,6 +1982,32 @@ allowed_origins = ["https://shop.example.com"]
         assert_eq!(cors.allowed_methods, default_allowed_methods());
         assert_eq!(cors.allowed_headers, default_allowed_headers());
         assert!(cors.enabled);
+    }
+
+    #[test]
+    fn disposable_email_is_on_by_default_and_reads_its_lists() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert!(config.disposable_email.enabled);
+        assert!(config.disposable_email.blocked_domains.is_empty());
+        assert!(config.disposable_email.allowed_domains.is_empty());
+        assert_eq!(config.disposable_email, DisposableEmailConfig::default());
+
+        let toml_str = r#"
+[disposable_email]
+enabled = false
+blocked_domains = ["spam.example"]
+allowed_domains = ["partner.example"]
+"#;
+        let config: Config = toml::from_str(toml_str).expect("config parses");
+        assert!(!config.disposable_email.enabled);
+        assert_eq!(config.disposable_email.blocked_domains, ["spam.example"]);
+        assert_eq!(config.disposable_email.allowed_domains, ["partner.example"]);
+
+        // Only the lists set: the switch keeps its default (on).
+        let config: Config =
+            toml::from_str("[disposable_email]\nallowed_domains = [\"a.example\"]\n")
+                .expect("config parses");
+        assert!(config.disposable_email.enabled);
     }
 
     #[test]

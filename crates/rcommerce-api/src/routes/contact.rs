@@ -53,6 +53,14 @@ pub async fn submit_contact(
             Json(serde_json::json!({"error": "Valid email is required"})),
         ));
     }
+    if state.disposable_email.is_disposable_email(email) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": rcommerce_core::disposable_email::PERMANENT_EMAIL_REQUIRED
+            })),
+        ));
+    }
     if body.name.trim().is_empty() || body.name.len() > 200 || has_header_control_chars(&body.name)
     {
         return Err((

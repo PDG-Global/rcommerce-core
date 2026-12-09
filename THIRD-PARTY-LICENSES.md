@@ -164,6 +164,16 @@ document lists the third-party software included in or used by R Commerce.
 - **Copyright**: futures-rs Contributors
 - **Repository**: https://github.com/rust-lang/futures-rs
 
+## Data
+
+### disposable-email-domains
+- **License**: CC0 1.0 Universal (public domain dedication)
+- **Copyright**: none claimed (disposable-email-domains contributors)
+- **Repository**: https://github.com/disposable-email-domains/disposable-email-domains
+- **Used as**: `crates/rcommerce-core/assets/disposable_email_blocklist.conf`
+  (the upstream `disposable_email_blocklist.conf`; the file header records
+  the upstream commit)
+
 ## CLI
 
 ### clap
