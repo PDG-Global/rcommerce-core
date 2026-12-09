@@ -998,7 +998,8 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
         Some(config.payment.airwallex.clone()),
     )
     .with_rate_limiting(config.rate_limiting.clone())
-    .with_payment_test_mode(config.payment.test_mode);
+    .with_payment_test_mode(config.payment.test_mode)
+    .with_disposable_email(config.disposable_email.clone());
     Ok(AppState::new(params).await)
 }
 

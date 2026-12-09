@@ -508,6 +508,7 @@ pub async fn complete_checkout(
     }
 
     // Authenticated customers must have a verified email to check out.
+    let mut account_email: Option<String> = None;
     if let Some(ref auth) = auth {
         let customer = state
             .customer_service
@@ -530,6 +531,30 @@ pub async fn complete_checkout(
                 })),
             ));
         }
+        account_email = Some(customer.email);
+    }
+
+    // Disposable domains are refused for new addresses only: an operator
+    // (admin) may enter any address, and a signed-in customer may keep using
+    // the address already on their account (accounts that predate the check
+    // are left alone).
+    let own_address = account_email.as_deref().is_some_and(|stored| {
+        stored
+            .trim()
+            .eq_ignore_ascii_case(request.customer_email.trim())
+    });
+    if !is_admin
+        && !own_address
+        && state
+            .disposable_email
+            .is_disposable_email(&request.customer_email)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": rcommerce_core::disposable_email::PERMANENT_EMAIL_REQUIRED
+            })),
+        ));
     }
 
     // Subscriptions require an account (renewals bill a stored-card consent,

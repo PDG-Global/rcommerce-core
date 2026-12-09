@@ -162,6 +162,7 @@ jobs:
           --test inventory_levels_on_write
           --test order_paging
           --test address_defaults
+          --test disposable_email
           --no-fail-fast
           -- --test-threads=1
 

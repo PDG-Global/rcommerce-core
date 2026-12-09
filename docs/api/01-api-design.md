@@ -52,6 +52,15 @@ For customer and admin user sessions. JWT tokens are short-lived (24 hours by de
 `first_name` and `last_name` at most 100 characters, `email` at most 255 and `phone` at most 50.
 Longer values are rejected with `400 Validation error` before the password is hashed.
 
+**Disposable e-mail domains**: registration, checkout (`customer_email`),
+newsletter signup and the contact form refuse addresses on disposable /
+temporary-inbox domains (and their subdomains) with `400` and the message
+"Please use a permanent email address" (prefixed `Validation error: ` on
+routes that answer with the standard error body). Not checked: login,
+password reset and resend-verification (same generic answers as before), a
+signed-in customer checking out with the address already on their account,
+and admin callers. Configure under `[disposable_email]` in the config file.
+
 **Login:**
 ```bash
 POST /api/v1/auth/login

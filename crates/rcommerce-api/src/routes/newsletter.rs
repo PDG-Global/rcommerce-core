@@ -24,6 +24,7 @@ pub async fn subscribe(
     request
         .validate()
         .map_err(|e| Error::validation(format!("Invalid email: {}", e)))?;
+    state.disposable_email.check(&request.email)?;
 
     let service = NewsletterService::new(PostgresNewsletterRepository::new(Database::new(
         state.db.pool().clone(),

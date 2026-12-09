@@ -334,6 +334,30 @@ use_redis = false
 # redis_url = "redis://localhost:6379"
 
 # =============================================================================
+# DISPOSABLE EMAIL DOMAINS
+# =============================================================================
+# New customer addresses on disposable / temporary-inbox domains are refused
+# with "Please use a permanent email address": registration, checkout, the
+# newsletter signup and the contact form. A listed domain also covers its
+# subdomains (inbox.mailinator.com). Existing customers and orders are never
+# re-checked: a signed-in customer may keep checking out with the address on
+# their account, and admins may enter any address.
+#
+# The built-in list is the public disposable-email-domains project list
+# (CC0), embedded at build time; refresh it with
+# scripts/update-disposable-email-blocklist.sh.
+[disposable_email]
+# Refuse disposable domains (default: true)
+enabled = true
+
+# Extra domains to refuse on top of the built-in list (default: [])
+blocked_domains = []
+
+# Domains always accepted, even when the built-in list or blocked_domains
+# names them or a parent domain; the allowlist wins (default: [])
+allowed_domains = []
+
+# =============================================================================
 # FEATURE FLAGS
 # =============================================================================
 [features]
