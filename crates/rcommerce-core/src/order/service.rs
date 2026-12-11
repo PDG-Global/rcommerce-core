@@ -1019,8 +1019,9 @@ impl OrderService {
         // not survive the refund — and releasing it under the walk's row lock
         // closes the commit-during-refund race (a commit racing the refund
         // either precedes the snapshot, so the release restocks it, or follows
-        // the flip to released, so commit's status='active' guard no-ops). The products bump and the stock movement are recorded HERE,
-        // per released reservation, so they stay consistent with the levels
+        // the flip to released, so commit's status='active' guard no-ops).
+        // The products bump and the stock movement are recorded HERE, per
+        // released reservation, so they stay consistent with the levels
         // restock even when two lines share a product and only one carries a
         // reservation. Track which product/variant keys have any reservation row.
         let order_reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
@@ -1068,6 +1069,21 @@ impl OrderService {
             Release(crate::inventory::StockReservation),
             Legacy(crate::order::OrderItem),
         }
+        // Level-key grouping key: product, variant (NULLs last, matching the
+        // reservation SELECTs' ORDER BY), location — the first four components
+        // of the sort key below.
+        fn group_key(
+            product_id: Uuid,
+            variant_id: Option<Uuid>,
+            location_id: Uuid,
+        ) -> (Uuid, bool, Uuid, Uuid) {
+            (
+                product_id,
+                variant_id.is_none(),
+                variant_id.unwrap_or_default(),
+                location_id,
+            )
+        }
         let mut actions: Vec<RestockAction> = order_reservations
             .into_iter()
             .filter(|r| {
@@ -1082,23 +1098,56 @@ impl OrderService {
             .collect();
         actions.sort_unstable_by_key(|a| match a {
             RestockAction::Release(r) => (
-                r.product_id,
-                r.variant_id.is_none(),
-                r.variant_id.unwrap_or_default(),
-                r.location_id,
+                group_key(r.product_id, r.variant_id, r.location_id),
                 0u8,
                 r.id,
             ),
             RestockAction::Legacy(i) => (
-                i.product_id,
-                i.variant_id.is_none(),
-                i.variant_id.unwrap_or_default(),
-                location_id,
+                group_key(i.product_id, i.variant_id, location_id),
                 1u8,
                 i.id,
             ),
         });
-        for action in actions {
+        // #128 review: lock each level-key group's reservation rows (id order)
+        // BEFORE the group's first level write. The walk holds its level locks
+        // to the end of the transaction, so acquiring a later reservation row
+        // while holding an earlier restock's level row cycles with a commit or
+        // expiry release that holds that reservation and wants the level
+        // (refund holds L from R1's restock and waits for R2; commit holds R2
+        // and waits for L -> 40P01). Pre-locking the group makes those writers
+        // queue on a reservation row before holding anything the walk wants.
+        // The rows stay locked for the per-item re-reads below (same
+        // transaction), so no status can change between pre-lock and release.
+        let action_key = |a: &RestockAction| match a {
+            RestockAction::Release(r) => group_key(r.product_id, r.variant_id, r.location_id),
+            RestockAction::Legacy(i) => group_key(i.product_id, i.variant_id, location_id),
+        };
+        let mut prelocks: Vec<Option<Vec<Uuid>>> = vec![None; actions.len()];
+        let mut g = 0;
+        while g < actions.len() {
+            let key = action_key(&actions[g]);
+            let mut ids = Vec::new();
+            let mut h = g;
+            while h < actions.len() && action_key(&actions[h]) == key {
+                if let RestockAction::Release(r) = &actions[h] {
+                    ids.push(r.id);
+                }
+                h += 1;
+            }
+            if !ids.is_empty() {
+                prelocks[g] = Some(ids);
+            }
+            g = h;
+        }
+        for (idx, action) in actions.into_iter().enumerate() {
+            if let Some(ids) = &prelocks[idx] {
+                sqlx::query(
+                    "SELECT id FROM stock_reservations WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                )
+                .bind(ids)
+                .fetch_all(&mut *transaction)
+                .await?;
+            }
             let res = match action {
                 RestockAction::Release(res) => res,
                 RestockAction::Legacy(item) => {

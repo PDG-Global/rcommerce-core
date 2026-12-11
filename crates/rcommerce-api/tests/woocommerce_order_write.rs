@@ -1495,6 +1495,7 @@ async fn woo_race_waits(pool: &sqlx::PgPool) -> i64 {
         "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
          WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
          AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
          AND a.query ILIKE '%inventory_levels%'",
     )
     .fetch_one(pool)

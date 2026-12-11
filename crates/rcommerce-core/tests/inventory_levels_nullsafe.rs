@@ -755,9 +755,10 @@ async fn concurrent_refunds_restock_one_row() {
 
 /// The migration's LOCK TABLE must hold concurrent writes off for the whole
 /// batch. Forced interleaving: hold the duplicate row the fold's DELETE must
-/// remove, so the migration parks mid-batch (on PG16 a FOR UPDATE hold takes
-/// only ROW SHARE at table level, so the SHARE ROW EXCLUSIVE request grants
-/// past it and the batch parks on the fold's row wait), then insert ANOTHER
+/// remove, so the migration parks mid-batch (a FOR UPDATE hold takes only
+/// ROW SHARE at table level — the row locks themselves serialize writers —
+/// so the SHARE ROW EXCLUSIVE request grants past it and the batch parks on
+/// the fold's row wait), then insert ANOTHER
 /// duplicate. With the lock the late insert queues behind the granted SHARE
 /// ROW EXCLUSIVE and eats 23505 from the finished index; without it the late
 /// insert never queues and the staging gate panics (the unforced race would
@@ -797,8 +798,9 @@ async fn migration_lock_blocks_concurrent_insert() {
                 .await
         });
         // Deterministic gate: wait until the migration parks MID-BATCH on
-        // the held duplicate row (the fold's DELETE). On PostgreSQL 16 a
-        // SELECT FOR UPDATE hold takes only ROW SHARE at table level, so the
+        // the held duplicate row (the fold's DELETE). A SELECT FOR UPDATE
+        // hold takes only ROW SHARE at table level (on every PostgreSQL
+        // version — the row locks themselves serialize writers), so the
         // migration's SHARE ROW EXCLUSIVE request grants past a pure row-lock
         // holder and the batch parks on the fold's row wait instead — watch
         // that wait (transactionid/tuple), not a pending table-lock request.
@@ -814,6 +816,7 @@ async fn migration_lock_blocks_concurrent_insert() {
                 "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
                  WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
                  AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
                  AND a.query ILIKE '%Migration 028%'",
             )
             .fetch_one(&inner_pool)

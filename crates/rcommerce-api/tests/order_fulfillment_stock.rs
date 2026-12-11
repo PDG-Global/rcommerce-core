@@ -542,6 +542,7 @@ async fn refund_races_fulfilment_shared_products_no_deadlock() {
                     "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
                      WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
                      AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
                      AND a.query ILIKE '%inventory_levels%'",
                 )
                 .fetch_one(&pool)
@@ -606,16 +607,17 @@ async fn refund_races_fulfilment_shared_products_no_deadlock() {
     }
 }
 
-/// #128 review (Maya Y3/Y4): the within-PRODUCT sort order was unpinned —
-/// sorting the refund's merged pass by product only (Y3) or with variant
-/// NULLs FIRST (Y4) passed every suite but deadlocked 20/20 on same-product
-/// NULL+variant shapes, because the old pins only used NULL-variant lines on
-/// DIFFERENT products. Shape (Maya's probe127d): refund = committed
-/// reservation on (P, NULL) + legacy line (P, V), NULL item inserted first;
-/// fulfilment = reservations on (P, V) and (P, NULL). The fixed pass takes
-/// V first (NULLs last, matching every fulfilment ORDER BY); Y3/Y4 take NULL
-/// first and cycle with the fulfilment's sorted pass. Staging: hold the NULL
-/// level row; refund first, fulfilment second; pg_locks wait gates.
+/// #128 review: the within-PRODUCT sort order was unpinned — sorting the
+/// refund's merged pass by product only, or with variant NULLs FIRST, passed
+/// every suite but deadlocked 20/20 on same-product NULL+variant shapes in
+/// review probes, because the old pins only used NULL-variant lines on
+/// DIFFERENT products. Shape: refund = committed reservation on (P, NULL) +
+/// legacy line (P, V), NULL item inserted first; fulfilment = reservations
+/// on (P, V) and (P, NULL). The fixed pass takes V first (NULLs last,
+/// matching every fulfilment ORDER BY); product-only and NULLs-first sorts
+/// take NULL first and cycle with the fulfilment's sorted pass. Staging:
+/// hold the NULL level row; refund first, fulfilment second; pg_locks wait
+/// gates.
 #[tokio::test]
 async fn refund_races_fulfilment_same_product_null_variant_no_deadlock() {
     let Some(pool) = test_pool().await else {
@@ -718,6 +720,7 @@ async fn refund_races_fulfilment_same_product_null_variant_no_deadlock() {
                 "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
                  WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
                  AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
                  AND a.query ILIKE '%inventory_levels%'",
             )
             .fetch_one(&pool)

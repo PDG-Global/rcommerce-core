@@ -49,10 +49,18 @@
   completing while the product lock is held, the helper's retry resolving
   a normal first-insert race on attempt 2, the commit-during-refund
   restock, and a same-product NULL+variant refund-vs-fulfilment race
-  (within-product sort order was previously unpinned). Staging gates now
-  panic at their deadline instead of silently racing unforced, and the
-  receipt-atomicity pin's CHECK constraint is scoped to its own product so
-  it cannot collide with the shared scratch database's movement history.
+  (within-product sort order was previously unpinned). The walk pre-locks
+  each level-key group's reservation rows (id order) before the group's
+  first level write: without that, a refund holding the level row from one
+  reservation's restock while acquiring a second reservation on the same
+  key deadlocked a concurrent commit of that reservation (review probe,
+  40P01); commits and expiry releases now queue on a reservation row before
+  holding anything the walk wants. A staged pin covers the two-reservations-
+  one-key refund-vs-commit race. Staging gates now panic at their deadline
+  instead of silently racing unforced and are scoped to the current database
+  (a shared cluster's other-database waiters can no longer fire them), and
+  the receipt-atomicity pin's CHECK constraint is scoped to its own product
+  so it cannot collide with the shared scratch database's movement history.
 
 - `inventory_levels` is now unique per (product, variant-or-none, location)
   at the database level: migration 028 locks the table against concurrent
