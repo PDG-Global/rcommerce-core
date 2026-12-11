@@ -227,7 +227,7 @@ import { TURNSTILE_SITE_KEY } from '../lib/turnstile';
       if (!res.ok) {
         // The API's error is either a string or { code, message }.
         const msg = typeof json.error === 'object' ? json.error?.message : json.error;
-        throw new Error(msg ? friendlyErrorMessage(msg) : 'Failed to send message');
+        throw new Error(typeof msg === 'string' && msg ? friendlyErrorMessage(msg) : 'Failed to send message');
       }
       (form as HTMLFormElement).reset();
       if (status) {

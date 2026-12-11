@@ -18,7 +18,8 @@ export const BOT_CHECK_TEXT = {
   running: 'Running a quick security check…',
   tick: 'Please tick the box to confirm you are a person.',
   expired: 'The security check expired. Checking again…',
-  failed: "The security check couldn't confirm this browser. Refresh the page to try again, or try another browser.",
+  failed: "The security check couldn't confirm this browser. It's trying again; if this stays, try another browser.",
+  unsupported: "This browser can't run the security check. Please try another browser.",
   noLoad: "The security check couldn't load. Check your connection, then refresh the page.",
 };
 
@@ -85,13 +86,18 @@ export function mountBotCheck(
           onStatus('', false);
           onToken(token);
         },
+        // Turnstile fetches a new token by itself after expiry, and retries
+        // errors by itself; these only keep the button and the line honest.
         'expired-callback': () => {
           onStatus(BOT_CHECK_TEXT.expired, false);
           onToken(null);
-          ts.reset(id);
         },
         'error-callback': () => {
           onStatus(BOT_CHECK_TEXT.failed, true);
+          onToken(null);
+        },
+        'unsupported-callback': () => {
+          onStatus(BOT_CHECK_TEXT.unsupported, true);
           onToken(null);
         },
         'before-interactive-callback': () => onStatus(BOT_CHECK_TEXT.tick, false),
@@ -101,6 +107,7 @@ export function mountBotCheck(
   return {
     reset: () => {
       onToken(null);
+      onStatus(BOT_CHECK_TEXT.running, false);
       if (window.turnstile && id !== undefined) window.turnstile.reset(id);
     },
     remove: () => {
