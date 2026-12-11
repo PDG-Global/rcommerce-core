@@ -204,6 +204,25 @@ async fn set_level_on_hand_tx(
     on_hand: i32,
 ) -> Result<()> {
     let location_id = default_location_id_tx(tx).await?;
+    set_level_on_hand_at_tx(tx, product_id, variant_id, location_id, on_hand).await
+}
+
+/// The shared core of [`set_level_on_hand_tx`]: write an on-hand count into a
+/// SPECIFIC location's level row, deriving available from the committed
+/// reservations and healing the reserved counter in the same write. The Woo
+/// importer's re-import calls this with its own resolved location, so an
+/// absolute stock SET can no longer hand committed stock back to available
+/// and let the store oversell against paid orders (#97). The level row is
+/// locked FOR UPDATE before the sum: a racing commit either fully precedes
+/// this write or applies its delta after it, so available + reserved stays
+/// consistent either way.
+pub(crate) async fn set_level_on_hand_at_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    product_id: Uuid,
+    variant_id: Option<Uuid>,
+    location_id: Uuid,
+    on_hand: i32,
+) -> Result<()> {
     let existing: Option<(i32,)> = sqlx::query_as(
         "SELECT reserved_quantity FROM inventory_levels \
          WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $3 \
