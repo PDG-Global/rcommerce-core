@@ -1,8 +1,9 @@
-//! Pins for cross-writer serialization on inventory_levels (#124): every
-//! writer that touches both products and levels takes the PRODUCT row lock
-//! first (product write path, admin stock edit, refund restock, stock
-//! receipts, the shared level helper the Woo importer uses); refunds lock
-//! several products in sorted order. Reservation-only writers
+//! Pins for cross-writer serialization on inventory_levels (#124, #128):
+//! every writer that touches both products and levels takes the PRODUCT row
+//! lock first (product write path, admin stock edit, refund restock, stock
+//! receipts, the shared level helper the Woo importer uses) — FOR NO KEY
+//! UPDATE, so checkout's FK KEY SHARE inserts stay concurrent (#128);
+//! refunds lock several products in sorted order. Reservation-only writers
 //! (commit/release/fulfil) take no product lock, every multi-reservation
 //! loop locks level rows in the SELECT's ORDER BY (product_id, variant_id,
 //! location_id, id), and the refund walks its reservation AND legacy-
@@ -574,9 +575,21 @@ async fn receipt_races_import_first_insert() {
 /// overlap forces it: the refund queues on the held product lock FIRST, the
 /// SET starts second and reaches its insert while the refund still waits.
 /// With the helper's product lock the SET simply queues behind the refund;
-/// without it one writer dies with 40P01.
+/// Staged FIRST-INSERT race: an absolute SET through the real helper vs a
+/// refund's legacy restock on a product with NO level row yet. Reworked for
+/// #128: under FOR NO KEY UPDATE the old FK KEY SHARE edge is gone (a level
+/// INSERT no longer queues behind a product lock), so this pin now stages
+/// both writers on the held PRODUCT lock with pg_locks gates and asserts
+/// convergence: one row, available in {10, 12}, both writers succeed, no
+/// deadlock. Removing the refund's product PRE-LOCK reddens it: the refund's
+/// upsert then holds the uncommitted level row while its products bump parks
+/// on the hold; if the SET wins the product grant it parks on that level row
+/// while the refund parks on the SET's product lock — a cycle (40P01).
+/// Removing the helper's own product lock reddens the staging gate (the SET
+/// no longer queues on the product row): the pin holds the uniform
+/// product->level contract itself, not just the final state.
 #[tokio::test]
-async fn set_inserts_behind_refund_product_lock() {
+async fn first_set_races_refund_restock_converges() {
     let _guard = FILE_LOCK.lock().await;
     let Some(pool) = pool().await else { return };
 
@@ -586,7 +599,7 @@ async fn set_inserts_behind_refund_product_lock() {
         let order_id = seed_refund_order(&pool, product_id, 2).await;
 
         let mut hold = pool.begin().await.unwrap();
-        sqlx::query("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+        sqlx::query("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
             .bind(product_id)
             .execute(&mut *hold)
             .await
@@ -598,14 +611,35 @@ async fn set_inserts_behind_refund_product_lock() {
                 .refund_order(order_id, None, "serial staged".to_string())
                 .await
         });
-        // The refund is now queued on the held product lock.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let pool_s = pool.clone();
         let set =
             tokio::spawn(async move { stock_set(&pool_s, product_id, location_id, 10).await });
-        // The SET has reached its first lock (product lock with the fix;
-        // without it, the level insert + FK check behind the refund).
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Gate: BOTH writers parked on the held product lock (the refund's
+        // pre-lock and the helper's lock_product). With the refund pre-lock
+        // removed the refund instead parks on its products BUMP after the
+        // upsert — still a products wait, so the gate fires either way and
+        // the cycle (when the SET wins the grant) reddens the assertions.
+        let waits = || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+                 AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+                 AND a.query ILIKE '%products%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            n
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waits().await < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            waits().await >= 2,
+            "iteration {iteration}: both writers must park on the product lock"
+        );
         hold.commit().await.unwrap();
 
         refund
@@ -687,9 +721,13 @@ async fn receipt_movement_failure_rolls_back_level() {
     let Some(pool) = pool().await else { return };
     let (product_id, location_id) = seed(&pool).await;
     insert_level(&pool, product_id, location_id, 4).await;
-    sqlx::query(
-        "ALTER TABLE stock_movements ADD CONSTRAINT rc127_receipt_pin CHECK (quantity < 1000)",
-    )
+    // Scope the constraint to THIS pin's fresh product so validating it can
+    // never collide with movements other suites already wrote to the shared
+    // stock_movements table (#128 review).
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE stock_movements ADD CONSTRAINT rc128_receipt_pin \
+         CHECK (quantity < 1000 OR product_id <> '{product_id}')",
+    )))
     .execute(&pool)
     .await
     .unwrap();
@@ -699,7 +737,7 @@ async fn receipt_movement_failure_rolls_back_level() {
         .await;
     // Drop the constraint BEFORE asserting so a failure cannot poison the
     // shared scratch DB for other suites.
-    sqlx::query("ALTER TABLE stock_movements DROP CONSTRAINT rc127_receipt_pin")
+    sqlx::query("ALTER TABLE stock_movements DROP CONSTRAINT rc128_receipt_pin")
         .execute(&pool)
         .await
         .unwrap();
@@ -720,4 +758,409 @@ async fn receipt_movement_failure_rolls_back_level() {
             .await
             .unwrap();
     assert_eq!(movements, 0);
+}
+
+/// #128 headline: the product serialization lock is FOR NO KEY UPDATE, so a
+/// checkout reservation INSERT (FK KEY SHARE on products) does NOT queue
+/// behind a writer holding the product lock. Staging: the helper's SET parks
+/// on a held LEVEL row while holding the product lock; a reservation INSERT
+/// must complete during that park. Reverting any product lock to FOR UPDATE
+/// reddens this pin (the INSERT queues and the completion gate panics).
+#[tokio::test]
+async fn checkout_insert_proceeds_under_product_lock() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    insert_level(&pool, product_id, location_id, 5).await;
+    let order_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) \
+         VALUES ($1, $2, 'serial@example.com', 'USD', 10, 10, 'confirmed', 'paid', 'pending')",
+    )
+    .bind(order_id)
+    .bind(format!("SERFK-{order_id}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE",
+    )
+    .bind(product_id)
+    .bind(location_id)
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+
+    let pool_s = pool.clone();
+    let set = tokio::spawn(async move { stock_set(&pool_s, product_id, location_id, 10).await });
+    // Gate: the SET is parked on the held level row, holding the product lock.
+    let waits = || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+             AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+             AND a.query ILIKE '%inventory_levels%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        n
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while waits().await < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waits().await >= 1, "SET never parked on the held level row");
+
+    let pool_r = pool.clone();
+    let insert = tokio::spawn(async move {
+        sqlx::query(
+            "INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) \
+             VALUES ($1, $2, NULL, $3, $4, 1, 'committed', NOW() + INTERVAL '1 hour')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(product_id)
+        .bind(location_id)
+        .bind(order_id)
+        .execute(&pool_r)
+        .await
+    });
+    // The INSERT must finish WHILE the SET holds the product lock: with
+    // FOR UPDATE the FK KEY SHARE check queues behind it and this times out.
+    let done = tokio::time::timeout(std::time::Duration::from_secs(5), insert).await;
+    assert!(
+        done.is_ok(),
+        "reservation INSERT queued behind the product lock — FOR NO KEY UPDATE reverted?"
+    );
+    done.unwrap().unwrap().unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stock_reservations WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        n, 1,
+        "the reservation landed while the product lock was held"
+    );
+
+    hold.commit().await.unwrap();
+    set.await.unwrap().unwrap();
+    let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+    assert_eq!(count, 1);
+    assert_eq!(available, 9, "SET derives 10 - the committed claim");
+    assert_eq!(reserved, 1);
+}
+
+/// The bounded retry must resolve a NORMAL race on attempt 2: an unlocked
+/// writer creates the level row between the helper's SELECT and INSERT; DO
+/// NOTHING waits out the racer's transaction, and the next attempt's locked
+/// re-read derives from the committed claims. A cap of 1 reddens this pin
+/// (the legitimate race errors out); a plain INSERT reddens it with 23505.
+/// Only stageable under FOR NO KEY UPDATE: plain FOR UPDATE would park the
+/// helper at lock_product behind the racer's FK KEY SHARE instead.
+#[tokio::test]
+async fn first_set_retry_derives_after_racing_insert() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    // A committed claim with NO level row yet: the SET must derive from it.
+    let _reservation_id = seed_reservation(&pool, product_id, location_id, 2, "committed").await;
+
+    let mut racer = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+         VALUES ($1, $2, NULL, $3, 8, 2)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(product_id)
+    .bind(location_id)
+    .execute(&mut *racer)
+    .await
+    .unwrap();
+
+    let pool_s = pool.clone();
+    let set = tokio::spawn(async move { stock_set(&pool_s, product_id, location_id, 10).await });
+    // Gate: the helper's INSERT DO NOTHING is parked on the racer's
+    // speculative insertion lock (its SELECT saw no committed row).
+    let waits = || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+             AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+             AND a.query ILIKE '%inventory_levels%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        n
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while waits().await < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waits().await >= 1,
+        "helper never reached the INSERT conflict wait"
+    );
+
+    racer.commit().await.unwrap();
+    set.await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("the retry must resolve a normal race on attempt 2: {e}"));
+    let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+    assert_eq!(count, 1);
+    assert_eq!(available, 8, "SET derives 10 - 2 committed");
+    assert_eq!(reserved, 2);
+}
+
+/// #128: an ACTIVE reservation committing during its order's refund must not
+/// strand a unit. The refund snapshot sees ACTIVE; the commit lands while the
+/// refund parks on the product pre-lock; the walk's release re-reads the row
+/// under its lock, finds COMMITTED, and restocks. Filtering the walk to
+/// committed-only (base) reddens this pin: available 9 / reserved 1 forever.
+#[tokio::test]
+async fn commit_during_refund_restocks_not_strands() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    insert_level(&pool, product_id, location_id, 10).await;
+    let reservation_id = seed_reservation(&pool, product_id, location_id, 1, "active").await;
+    let order_id: Uuid =
+        sqlx::query_scalar("SELECT order_id FROM stock_reservations WHERE id = $1")
+            .bind(reservation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    // seed_reservation creates no payment row; refund_order needs one to
+    // refund through the gateway before reconcile runs.
+    sqlx::query(
+        "INSERT INTO payments (id, order_id, amount, currency, status, gateway, gateway_payment_id) \
+         VALUES ($1, $2, 40, 'USD', 'paid', 'serial-refund', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(order_id)
+    .bind(format!("intent_{order_id}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(product_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+
+    let pool_r = pool.clone();
+    let refund = tokio::spawn(async move {
+        refund_service(&pool_r)
+            .refund_order(order_id, None, "staged commit race".to_string())
+            .await
+    });
+    // Gate: the refund is parked on the held PRODUCT lock — its reservation
+    // snapshot (ACTIVE) is already read.
+    let waits = || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+             AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+             AND a.query ILIKE '%FROM products%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        n
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while waits().await < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waits().await >= 1,
+        "refund never parked on the product pre-lock"
+    );
+
+    // The commit takes no product lock and lands while the refund is parked.
+    let inv = InventoryService::new(Database::new(pool.clone()), InventoryConfig::default());
+    assert!(inv.commit_reservation(reservation_id).await.unwrap());
+
+    hold.commit().await.unwrap();
+    refund.await.unwrap().unwrap();
+    let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+    assert_eq!(count, 1);
+    assert_eq!(
+        available, 10,
+        "the committed unit must be restocked, not stranded"
+    );
+    assert_eq!(reserved, 0);
+    let status: String =
+        sqlx::query_scalar("SELECT status::text FROM stock_reservations WHERE id = $1")
+            .bind(reservation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "released");
+}
+
+/// Two reservations on ONE level key (same product, NULL variant, location):
+/// R1 committed, R2 active. The refund walk holds its level locks to the end
+/// of the transaction, so without the per-group reservation pre-lock it holds
+/// L from R1's restock while acquiring R2 — and a commit of R2 holds R2 and
+/// wants L: a forced 40P01 cycle (review probe: refund dies, the order stays
+/// un-refunded after the gateway settled). With the pre-lock the commit queues
+/// on R2 before holding anything the walk wants, then finds it released.
+/// Staged: hold L, park the refund's restock on it, park the commit behind,
+/// release. Both writers must succeed; final state fully restocked.
+#[tokio::test]
+async fn refund_races_commit_two_reservations_same_key_no_deadlock() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+
+    for _iteration in 0..10 {
+        let (product_id, location_id) = seed(&pool).await;
+        insert_level(&pool, product_id, location_id, 10).await;
+        // R1 committed qty 2: its commit already moved avail 10->8, res 0->2.
+        sqlx::query(
+            "UPDATE inventory_levels SET available_quantity = 8, reserved_quantity = 2 \
+             WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL",
+        )
+        .bind(product_id)
+        .bind(location_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let r1 = seed_reservation(&pool, product_id, location_id, 2, "committed").await;
+        let order_id: Uuid =
+            sqlx::query_scalar("SELECT order_id FROM stock_reservations WHERE id = $1")
+                .bind(r1)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        // R2 active qty 1 on the SAME order and key (a second line for the
+        // same product); active holds have not moved stock yet.
+        let r2 = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) \
+             VALUES ($1, $2, NULL, $3, $4, 1, 'active', NOW() + INTERVAL '1 hour')",
+        )
+        .bind(r2)
+        .bind(product_id)
+        .bind(location_id)
+        .bind(order_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO payments (id, order_id, amount, currency, status, gateway, gateway_payment_id) \
+             VALUES ($1, $2, 40, 'USD', 'paid', 'serial-refund', $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(order_id)
+        .bind(format!("intent_{order_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE",
+        )
+        .bind(product_id)
+        .bind(location_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+
+        let pool_r = pool.clone();
+        let refund = tokio::spawn(async move {
+            refund_service(&pool_r)
+                .refund_order(order_id, None, "staged same-key commit race".to_string())
+                .await
+        });
+        // Gate 1: the refund's R1 restock is parked on the held level row.
+        let refund_parked = || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+                 AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+                 AND a.query ILIKE '%available_quantity + $1%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            n
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if refund_parked().await >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refund restock never parked on the held level row"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Commit R2 while the refund is parked: with the group pre-lock it
+        // queues on R2 (its SELECT); without it, it takes R2 and queues on L.
+        let pool_c = pool.clone();
+        let commit = tokio::spawn(async move {
+            let inv = InventoryService::new(Database::new(pool_c), InventoryConfig::default());
+            inv.commit_reservation(r2).await
+        });
+        let commit_parked = || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+                 AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+                 AND (a.query ILIKE '%available_quantity - $1%' \
+                      OR a.query ILIKE '%FROM stock_reservations WHERE id%')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            n
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if commit_parked().await >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "commit never parked behind the refund"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        hold.commit().await.unwrap();
+        // Both writers must succeed: a 40P01 on either side fails here.
+        refund.await.unwrap().unwrap();
+        let committed = commit.await.unwrap().unwrap();
+        assert!(
+            !committed,
+            "the refund released R2 first; the commit must find no active claim"
+        );
+        let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+        assert_eq!(count, 1);
+        assert_eq!(available, 10, "R1's committed units must be restocked");
+        assert_eq!(reserved, 0);
+        for rid in [r1, r2] {
+            let status: String =
+                sqlx::query_scalar("SELECT status::text FROM stock_reservations WHERE id = $1")
+                    .bind(rid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(status, "released");
+        }
+    }
 }

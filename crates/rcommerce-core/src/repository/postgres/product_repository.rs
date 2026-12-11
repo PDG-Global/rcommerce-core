@@ -133,18 +133,21 @@ fn validate_product_pack_size(pack_size: Option<i32>, product_type: ProductType)
 /// Lock the product row inside the create transaction and prove it exists.
 /// The uniqueness checks below read-then-insert under READ COMMITTED, so
 /// without this lock two concurrent creates on the same product could both
-/// pass and leave duplicate options/combinations behind. FOR UPDATE
+/// pass and leave duplicate options/combinations behind. FOR NO KEY UPDATE
 /// serializes them: the second transaction waits, then sees the first's
-/// committed rows. Runs inside the caller's transaction so the lock is held
+/// committed rows. NO KEY (not plain FOR UPDATE) so FK KEY SHARE checks from
+/// reservation/level/movement INSERTs on this product do NOT queue behind the
+/// lock (#128): checkout stays concurrent with imports and refunds. Runs inside the caller's transaction so the lock is held
 /// until commit/rollback.
 async fn lock_product(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     product_id: Uuid,
 ) -> Result<()> {
-    let found: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR UPDATE")
-        .bind(product_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let found: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(product_id)
+            .fetch_optional(&mut **tx)
+            .await?;
     match found {
         Some(_) => Ok(()),
         None => Err(Error::not_found("Product not found")),
@@ -234,9 +237,10 @@ pub async fn set_level_on_hand_at_tx(
     on_hand: i32,
 ) -> Result<()> {
     lock_product(tx, product_id).await?;
-    // A legitimate race (a reservation commit creating the row between the
-    // SELECT and the INSERT) resolves on the first re-read: the INSERT's
-    // conflict wait already outlived the racer's transaction. Bound the
+    // A legitimate race (an unlocked writer creating the row between the
+    // SELECT and the INSERT) resolves on the NEXT attempt's locked re-read:
+    // the INSERT's conflict wait already outlived the racer's transaction.
+    // Bound the
     // retries so pathological data fails fast instead of spinning while
     // holding the product lock (which would block checkout on it): a
     // hand-made row whose variant_id is the literal nil UUID collides on
@@ -317,7 +321,7 @@ pub async fn set_level_on_hand_at_tx(
         }
     }
     Err(Error::internal(format!(
-        "inventory level write for product {product_id} keeps colliding on the unique index          without a matching row (a literal nil-UUID variant_id row can cause this)"
+        "inventory level write for product {product_id} keeps colliding on the unique index without a matching row (a literal nil-UUID variant_id row can cause this)"
     )))
 }
 

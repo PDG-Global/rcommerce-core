@@ -28,13 +28,39 @@
   receipt-vs-import first inserts, receipt atomicity, the nil-UUID retry
   bound, and the migration's write lock; the migration rollback procedure
   is documented in `docs/deployment/01-docker.md`.
-  Known limits: a checkout's reservation INSERT on a hot product waits
-  briefly behind an import's or refund's product lock (FK KEY SHARE vs
-  FOR UPDATE; the follow-up switches the serialization locks to
-  FOR NO KEY UPDATE); the pre-existing product-DELETE vs reservation-commit
+  Known limits: the pre-existing product-DELETE vs reservation-commit
   deadlock under forced overlap is unchanged; direct-SQL writers outside
   this codebase are not serialized (the 028 index remains the last line of
-  defense against duplicate rows).
+  defense against duplicate rows). The checkout FK wait listed here
+  originally is removed by the FOR NO KEY UPDATE change below (#128).
+
+- Product-row serialization locks are now `FOR NO KEY UPDATE` (#128):
+  checkout's reservation INSERT (FK `KEY SHARE` on products) no longer
+  queues behind an import, refund or admin stock write holding the product
+  lock — under a concurrent Woo re-import, reservation latency and
+  throughput return to base instead of degrading ~69%. Writers remain
+  mutually exclusive (NO KEY UPDATE conflicts with itself and with
+  FOR UPDATE). The refund now also releases ACTIVE reservations (the walk
+  only runs for a fully-refunded order), closing the commit-during-refund
+  race where a unit stayed reserved forever on a refunded order: the
+  release re-reads the claim under its row lock, so a commit either
+  precedes the refund snapshot (restocked) or follows the flip to released
+  (its `status='active'` guard no-ops). New pins: a reservation INSERT
+  completing while the product lock is held, the helper's retry resolving
+  a normal first-insert race on attempt 2, the commit-during-refund
+  restock, and a same-product NULL+variant refund-vs-fulfilment race
+  (within-product sort order was previously unpinned). The walk pre-locks
+  each level-key group's reservation rows (id order) before the group's
+  first level write: without that, a refund holding the level row from one
+  reservation's restock while acquiring a second reservation on the same
+  key deadlocked a concurrent commit of that reservation (review probe,
+  40P01); commits and expiry releases now queue on a reservation row before
+  holding anything the walk wants. A staged pin covers the two-reservations-
+  one-key refund-vs-commit race. Staging gates now panic at their deadline
+  instead of silently racing unforced and are scoped to the current database
+  (a shared cluster's other-database waiters can no longer fire them), and
+  the receipt-atomicity pin's CHECK constraint is scoped to its own product
+  so it cannot collide with the shared scratch database's movement history.
 
 - `inventory_levels` is now unique per (product, variant-or-none, location)
   at the database level: migration 028 locks the table against concurrent

@@ -755,10 +755,14 @@ async fn concurrent_refunds_restock_one_row() {
 
 /// The migration's LOCK TABLE must hold concurrent writes off for the whole
 /// batch. Forced interleaving: hold the duplicate row the fold's DELETE must
-/// remove, so the migration parks mid-batch, then insert ANOTHER duplicate.
-/// With the lock the late insert queues behind the migration and eats 23505
-/// from the finished index; without it the late row commits after the
-/// DELETE's snapshot and CREATE UNIQUE INDEX fails on it.
+/// remove, so the migration parks mid-batch (a FOR UPDATE hold takes only
+/// ROW SHARE at table level — the row locks themselves serialize writers —
+/// so the SHARE ROW EXCLUSIVE request grants past it and the batch parks on
+/// the fold's row wait), then insert ANOTHER
+/// duplicate. With the lock the late insert queues behind the granted SHARE
+/// ROW EXCLUSIVE and eats 23505 from the finished index; without it the late
+/// insert never queues and the staging gate panics (the unforced race would
+/// otherwise fail CREATE UNIQUE INDEX on the late row).
 #[tokio::test]
 async fn migration_lock_blocks_concurrent_insert() {
     let _guard = FILE_LOCK.lock().await;
@@ -793,24 +797,38 @@ async fn migration_lock_blocks_concurrent_insert() {
                 .execute(&mig_pool)
                 .await
         });
-        // Deterministic gate: wait until the migration is queued for its
-        // SHARE ROW EXCLUSIVE table lock (pg_locks shows the request as not
-        // granted behind the hold). On the no-LOCK-TABLE mutant that request
-        // never appears and the timeout falls through with the migration
-        // parked on the row lock instead — no wall-clock assumption.
+        // Deterministic gate: wait until the migration parks MID-BATCH on
+        // the held duplicate row (the fold's DELETE). A SELECT FOR UPDATE
+        // hold takes only ROW SHARE at table level (on every PostgreSQL
+        // version — the row locks themselves serialize writers), so the
+        // migration's SHARE ROW EXCLUSIVE request grants past a pure row-lock
+        // holder and the batch parks on the fold's row wait instead — watch
+        // that wait (transactionid/tuple), not a pending table-lock request.
+        // Identify the migration backend by its query text's header comment
+        // (track_activity_query_size truncates before the DO block).
+        // The late INSERT below still queues behind the granted SHARE ROW
+        // EXCLUSIVE (RowExclusive conflicts with it). On the no-LOCK-TABLE
+        // mutant the fold parks the same way, so the gate fires either way
+        // and the kill comes from the late insert's outcome.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_locks \
-                 WHERE NOT granted AND relation = 'inventory_levels'::regclass \
-                 AND mode = 'ShareRowExclusiveLock'",
+            let parked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+                 AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+                 AND a.query ILIKE '%Migration 028%'",
             )
             .fetch_one(&inner_pool)
             .await
             .unwrap();
-            if waiting > 0 || tokio::time::Instant::now() >= deadline {
+            if parked > 0 {
                 break;
             }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "migration never parked on the held duplicate row — staging failed"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
@@ -829,8 +847,8 @@ async fn migration_lock_blocks_concurrent_insert() {
         // With the lock the late insert queues behind the migration: gate on
         // its RowExclusiveLock request showing not granted (only this pin's
         // migration can block table-level RowExclusive requests). Without the
-        // migration lock the insert lands immediately and the timeout falls
-        // through. The hold must be released before either can finish.
+        // migration lock the insert lands immediately and the gate panics at
+        // its deadline. The hold must be released before either can finish.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let queued: i64 = sqlx::query_scalar(
@@ -841,9 +859,13 @@ async fn migration_lock_blocks_concurrent_insert() {
             .fetch_one(&inner_pool)
             .await
             .unwrap();
-            if queued > 0 || tokio::time::Instant::now() >= deadline {
+            if queued > 0 {
                 break;
             }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "late insert never queued behind the migration — staging failed"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         hold.commit().await.unwrap();

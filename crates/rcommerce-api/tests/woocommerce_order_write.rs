@@ -1495,6 +1495,7 @@ async fn woo_race_waits(pool: &sqlx::PgPool) -> i64 {
         "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
          WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
          AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
          AND a.query ILIKE '%inventory_levels%'",
     )
     .fetch_one(pool)
@@ -1519,11 +1520,19 @@ async fn woo_status_opposite_order_shipments_no_deadlock() -> anyhow::Result<()>
         while woo_race_waits(&app.db_pool).await < 1 && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(
+            woo_race_waits(&app.db_pool).await >= 1,
+            "staging gate timed out: shipment 1 not queued on the held level row — the race below would not be forced"
+        );
         let f2 = tokio::spawn(async move { a2.wc_update_order_status(o2, &k2, "completed").await });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while woo_race_waits(&app.db_pool).await < 2 && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(
+            woo_race_waits(&app.db_pool).await >= 2,
+            "staging gate timed out: shipment 2 not queued behind shipment 1 — the race below would not be forced"
+        );
         hold.commit().await?;
         let (s1, b1) = f1.await??;
         let (s2, b2) = f2.await??;
@@ -1554,11 +1563,19 @@ async fn woo_tracking_opposite_order_shipments_no_deadlock() -> anyhow::Result<(
     while woo_race_waits(&app.db_pool).await < 1 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    assert!(
+        woo_race_waits(&app.db_pool).await >= 1,
+        "staging gate timed out: shipment 1 not queued on the held level row — the race below would not be forced"
+    );
     let f2 = tokio::spawn(async move { a2.wc_create_tracking(wc2, &k2).await });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while woo_race_waits(&app.db_pool).await < 2 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    assert!(
+        woo_race_waits(&app.db_pool).await >= 2,
+        "staging gate timed out: shipment 2 not queued behind shipment 1 — the race below would not be forced"
+    );
     hold.commit().await?;
     let (s1, b1) = f1.await??;
     let (s2, b2) = f2.await??;
