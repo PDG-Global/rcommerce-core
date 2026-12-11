@@ -3,6 +3,7 @@ import Layout from '../layouts/Layout.astro';
 import { brand, content } from '../lib/brand';
 import Nav from '../components/Nav.astro';
 import Footer from '../components/Footer.astro';
+import { TURNSTILE_SITE_KEY } from '../lib/turnstile';
 ---
 
 <Layout title={`Contact Us | ${brand.name}`} description={`Get in touch with ${brand.name} — product questions, support, distribution inquiries. We reply within 24-48 hours.`}>
@@ -152,7 +153,13 @@ import Footer from '../components/Footer.astro';
               <label for="message" class="block text-[12px] font-semibold uppercase tracking-button text-rcommerce-900 mb-2">Message</label>
               <textarea id="message" name="message" rows="5" class="input" required></textarea>
             </div>
-            <button type="submit" id="contact-submit" class="btn-primary w-full">Send Message</button>
+            {TURNSTILE_SITE_KEY && (
+              <div>
+                <div id="contact-bot-check"></div>
+                <p id="contact-bot-status" class="mt-2 text-xs text-rcommerce-500 hidden" role="status" aria-live="polite"></p>
+              </div>
+            )}
+            <button type="submit" id="contact-submit" class="btn-primary w-full" disabled={!!TURNSTILE_SITE_KEY}>Send Message</button>
             <p id="contact-status" class="text-sm hidden" aria-live="polite"></p>
           </form>
         </div>
@@ -164,13 +171,38 @@ import Footer from '../components/Footer.astro';
 </Layout>
 
 <script>
-  import { API_BASE } from '../lib/api';
+  import { API_BASE, friendlyErrorMessage } from '../lib/api';
+  import { TURNSTILE_FIELD, TURNSTILE_SITE_KEY, mountBotCheck } from '../lib/turnstile';
   const form = document.getElementById('contact-form');
   const status = document.getElementById('contact-status');
   const submitBtn = document.getElementById('contact-submit') as HTMLButtonElement | null;
 
+  // Bot check (only when the store has a Turnstile site key): Send waits for a token.
+  let token: string | null = null;
+  let sending = false;
+  const sync = () => {
+    if (submitBtn) submitBtn.disabled = sending || (!!TURNSTILE_SITE_KEY && !token);
+  };
+  const box = document.getElementById('contact-bot-check');
+  const botStatus = document.getElementById('contact-bot-status');
+  const botCheck = TURNSTILE_SITE_KEY && box
+    ? mountBotCheck(
+        box,
+        (t) => { token = t; sync(); },
+        (text, bad) => {
+          if (!botStatus) return;
+          botStatus.textContent = text;
+          botStatus.classList.toggle('hidden', !text);
+          botStatus.classList.toggle('text-rcommerce-danger', bad);
+          botStatus.classList.toggle('text-rcommerce-500', !bad);
+        },
+      )
+    : null;
+
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (TURNSTILE_SITE_KEY && !token) return;
+    sending = true;
     if (submitBtn) {
       submitBtn.disabled = true;
       submitBtn.textContent = 'Sending…';
@@ -188,10 +220,15 @@ import Footer from '../components/Footer.astro';
           email: data.get('email'),
           order: data.get('order') || null,
           message: data.get('message'),
+          ...(TURNSTILE_SITE_KEY ? { [TURNSTILE_FIELD]: token } : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error || 'Failed to send message');
+      if (!res.ok) {
+        // The API's error is either a string or { code, message }.
+        const msg = typeof json.error === 'object' ? json.error?.message : json.error;
+        throw new Error(msg ? friendlyErrorMessage(msg) : 'Failed to send message');
+      }
       (form as HTMLFormElement).reset();
       if (status) {
         status.textContent = json.message || "Message sent! We'll reply within 24–48 hours.";
@@ -205,10 +242,11 @@ import Footer from '../components/Footer.astro';
         status.classList.add('text-rcommerce-danger');
       }
     } finally {
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Send Message';
-      }
+      sending = false;
+      if (submitBtn) submitBtn.textContent = 'Send Message';
+      // A token is good for one send: get a fresh one for the next.
+      botCheck?.reset();
+      sync();
     }
   });
 </script>

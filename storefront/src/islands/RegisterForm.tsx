@@ -1,5 +1,7 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { apiFetchJson } from '../lib/api';
+import { TURNSTILE_FIELD, TURNSTILE_SITE_KEY } from '../lib/turnstile';
+import BotCheck, { type BotCheckHandle } from './BotCheck';
 
 export default function RegisterForm() {
   const [form, setForm] = useState({
@@ -12,6 +14,10 @@ export default function RegisterForm() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+  // Bot check token (only when the store has a Turnstile site key).
+  const [token, setToken] = useState<string | null>(null);
+  const botCheck = useRef<BotCheckHandle>(null);
+  const waiting = !!TURNSTILE_SITE_KEY && !token;
 
   const update = (field: keyof typeof form, value: string) => {
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -19,6 +25,7 @@ export default function RegisterForm() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (waiting) return;
     if (form.password.length < 8) {
       setError('Password must be at least 8 characters');
       return;
@@ -32,11 +39,14 @@ export default function RegisterForm() {
         body: JSON.stringify({
           ...form,
           phone: form.phone || null,
+          ...(TURNSTILE_SITE_KEY ? { [TURNSTILE_FIELD]: token } : {}),
         }),
       });
       setSuccess(true);
     } catch (e: any) {
       setError(e.message || 'Registration failed');
+      // A token is good for one try: get a fresh one for the next.
+      botCheck.current?.reset();
     } finally {
       setLoading(false);
     }
@@ -62,7 +72,8 @@ export default function RegisterForm() {
       <input type="email" placeholder="Email" value={form.email} onChange={(e) => update('email', e.target.value)} required className="input" />
       <input type="tel" placeholder="Phone (optional)" value={form.phone} onChange={(e) => update('phone', e.target.value)} className="input" />
       <input type="password" placeholder="Password (min 8 characters)" value={form.password} onChange={(e) => update('password', e.target.value)} required className="input" />
-      <button type="submit" disabled={loading} className="w-full btn-primary">
+      <BotCheck ref={botCheck} onToken={setToken} />
+      <button type="submit" disabled={loading || waiting} className="w-full btn-primary">
         {loading ? 'Creating account...' : 'Create Account'}
       </button>
     </form>
