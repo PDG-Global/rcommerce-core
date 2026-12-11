@@ -999,7 +999,8 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     )
     .with_rate_limiting(config.rate_limiting.clone())
     .with_payment_test_mode(config.payment.test_mode)
-    .with_disposable_email(config.disposable_email.clone());
+    .with_disposable_email(config.disposable_email.clone())
+    .with_turnstile(config.turnstile.clone());
     Ok(AppState::new(params).await)
 }
 

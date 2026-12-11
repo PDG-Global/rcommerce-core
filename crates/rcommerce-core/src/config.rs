@@ -67,6 +67,11 @@ pub struct Config {
     #[serde(default)]
     pub disposable_email: DisposableEmailConfig,
 
+    /// Cloudflare Turnstile bot check on the public sign-up and contact
+    /// forms. Off by default; when on, both fail closed.
+    #[serde(default)]
+    pub turnstile: TurnstileConfig,
+
     /// Store base currency (ISO code, e.g. "USD", "AUD") used when creating
     /// carts and anywhere a money amount needs a default currency.
     #[serde(default = "default_currency_string")]
@@ -137,6 +142,50 @@ impl Default for DisposableEmailConfig {
             blocked_domains: Vec::new(),
             allowed_domains: Vec::new(),
         }
+    }
+}
+
+/// Cloudflare Turnstile bot check for the public sign-up and contact forms.
+///
+/// Off by default. When `enabled`, `POST /auth/register` and `POST /contact`
+/// fail closed: an unset secret, a missing or empty token, a Cloudflare
+/// refusal, or any siteverify error/timeout (5 s) refuses the request and
+/// nothing is stored or sent. Generic by design — no store names or hosts are
+/// built in; one widget can cover several storefront domains, listed in
+/// `allowed_hostnames`. The secret lives only in server config and is never
+/// logged (its `Debug` is redacted).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnstileConfig {
+    /// Run the bot check on sign-up and contact (default: false).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Cloudflare Turnstile secret key (server-side only). Required when
+    /// enabled; an empty secret fails closed.
+    #[serde(default)]
+    pub secret: String,
+
+    /// Hostnames a token may be minted for (the storefront domains sharing
+    /// the widget). When non-empty, a siteverify success for any other
+    /// hostname is refused; empty skips the hostname pin. Case-insensitive.
+    #[serde(default)]
+    pub allowed_hostnames: Vec<String>,
+}
+
+impl std::fmt::Debug for TurnstileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnstileConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "secret",
+                &if self.secret.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .finish()
     }
 }
 

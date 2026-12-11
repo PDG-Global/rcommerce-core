@@ -96,6 +96,10 @@ pub struct RegisterRequest {
     pub first_name: String,
     pub last_name: String,
     pub phone: Option<String>,
+    /// Cloudflare Turnstile token from the sign-up form. Required only when
+    /// `[turnstile]` is enabled; absent or empty then fails closed.
+    #[serde(default)]
+    pub turnstile_token: Option<String>,
 }
 
 impl RegisterRequest {
@@ -368,9 +372,24 @@ pub async fn login(
 /// Register endpoint
 pub async fn register(
     State(state): State<AppState>,
+    client_ip: Option<axum::Extension<ClientIp>>,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<RegisterResponse>), Error> {
     payload.validate()?;
+    // Bot check before any lookup, insert or e-mail: when `[turnstile]` is on,
+    // a missing/invalid token or any siteverify failure refuses the request
+    // and nothing is stored or sent. Off by default this is a no-op.
+    let remote_ip = client_ip.map(|ext| ext.0.ip().to_string());
+    if let Err(e) = state
+        .turnstile
+        .verify(payload.turnstile_token.as_deref(), remote_ip.as_deref())
+        .await
+    {
+        tracing::warn!("Register Turnstile refusal: {e:?}");
+        return Err(Error::validation(
+            rcommerce_core::turnstile::BOT_CHECK_REQUIRED,
+        ));
+    }
     // Before any lookup or insert: the answer is the same whether or not the
     // address is registered, so this adds no enumeration signal.
     state.disposable_email.check(&payload.email)?;
@@ -907,6 +926,7 @@ mod tests {
             first_name: "Jane".to_string(),
             last_name: "Doe".to_string(),
             phone: Some("+32 2 000 00 00".to_string()),
+            turnstile_token: None,
         }
     }
 
