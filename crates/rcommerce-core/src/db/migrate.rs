@@ -234,6 +234,11 @@ impl Migrator {
                 "auth_sessions",
                 include_str!("../../migrations/027_auth_sessions.sql"),
             ),
+            (
+                28,
+                "inventory_levels_nullsafe_unique",
+                include_str!("../../migrations/028_inventory_levels_nullsafe_unique.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

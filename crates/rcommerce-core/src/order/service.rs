@@ -1104,29 +1104,24 @@ impl OrderService {
             if reserved_keys.contains(&key) {
                 continue;
             }
-            let updated = sqlx::query(
-                "UPDATE inventory_levels SET available_quantity = available_quantity + $3, updated_at = NOW() \
-                 WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $4",
+            // One upsert: the NULL-safe unique index (migration 028) turns a
+            // concurrent first restock into an add on the existing row instead
+            // of a second level row. The conflict target must match the index
+            // expression exactly.
+            sqlx::query(
+                "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
+                 VALUES ($1, $2, $3, $4, $5, 0) \
+                 ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id) \
+                 DO UPDATE SET available_quantity = inventory_levels.available_quantity + EXCLUDED.available_quantity, \
+                               updated_at = NOW()",
             )
+            .bind(Uuid::new_v4())
             .bind(item.product_id)
+            .bind(item.variant_id)
             .bind(location_id)
             .bind(units)
-            .bind(item.variant_id)
             .execute(&mut *transaction)
             .await?;
-            if updated.rows_affected() == 0 {
-                sqlx::query(
-                    "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
-                     VALUES ($1, $2, $3, $4, $5, 0)",
-                )
-                .bind(Uuid::new_v4())
-                .bind(item.product_id)
-                .bind(item.variant_id)
-                .bind(location_id)
-                .bind(units)
-                .execute(&mut *transaction)
-                .await?;
-            }
             sqlx::query(
                 "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
             )
