@@ -2167,52 +2167,28 @@ impl WooCommerceImporter {
             }
         };
 
-        // UPDATE first, INSERT only if no row exists: ON CONFLICT cannot match
-        // NULL variant_id rows (the unique index treats NULLs as distinct), so
-        // an upsert silently inserted a duplicate row on every re-import.
-        let updated = sqlx::query(
-            r#"
-            UPDATE inventory_levels
-            SET available_quantity = $3,
-                updated_at = NOW()
-            WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4
-            "#,
-        )
-        .bind(product_id)
-        .bind(variant_id)
-        .bind(quantity)
-        .bind(location_id)
-        .execute(pool)
-        .await;
-
-        let outcome = match updated {
-            Ok(result) if result.rows_affected() > 0 => Ok(()),
-            Ok(_) => sqlx::query(
-                r#"
-                    INSERT INTO inventory_levels (
-                        id, product_id, variant_id, location_id, available_quantity,
-                        reserved_quantity, incoming_quantity, reorder_point, reorder_quantity,
-                        cost_per_unit, last_counted_at, created_at, updated_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
-                    "#,
+        // Re-import derives available from the committed reservations exactly
+        // like the product write path: an absolute SET would hand committed
+        // stock back to available (available + reserved = N + committed) and
+        // let the store oversell against paid orders (#97). Share that path's
+        // helper so both writes stay consistent, in its own transaction so the
+        // level-row lock holds across the committed sum. The helper still does
+        // UPDATE-then-INSERT, avoiding the NULL-variant ON CONFLICT trap (the
+        // unique index treats NULLs as distinct).
+        let outcome: ImportResult<()> = async {
+            let mut tx = pool.begin().await.map_err(crate::Error::Database)?;
+            crate::repository::postgres::product_repository::set_level_on_hand_at_tx(
+                &mut tx,
+                product_id,
+                variant_id,
+                location_id,
+                quantity,
             )
-            .bind(Uuid::new_v4())
-            .bind(product_id)
-            .bind(variant_id)
-            .bind(location_id)
-            .bind(quantity)
-            .bind(0i32)
-            .bind(0i32)
-            .bind(0i32)
-            .bind(0i32)
-            .bind(None::<Decimal>)
-            .bind(None::<chrono::DateTime<chrono::Utc>>)
-            .execute(pool)
-            .await
-            .map(|_| ()),
-            Err(e) => Err(e),
-        };
+            .await?;
+            tx.commit().await.map_err(crate::Error::Database)?;
+            Ok(())
+        }
+        .await;
 
         if let Err(e) = outcome {
             stats.errors += 1;
@@ -2816,5 +2792,388 @@ mod shortcode_tests {
             woo_product_with_meta(vec![("_upc", serde_json::json!("12345"))]).extract_gtin(),
             None
         );
+    }
+}
+
+/// DB-backed pins for the importer's inventory level write (#97): a re-import
+/// must derive available from the committed reservations exactly like the
+/// product write path, never an absolute SET that hands committed stock back
+/// to available and lets the store oversell against paid orders. These call
+/// the real `create_inventory_level` (the private importer method), so a
+/// regression to an absolute SET fails here.
+///
+/// Require PostgreSQL via TEST_DATABASE_URL; skipped without it locally,
+/// failed without it in CI (see `skip_db_test`).
+#[cfg(test)]
+mod inventory_reimport_tests {
+    use super::*;
+
+    async fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
+                return None;
+            }
+        };
+        if let Err(e) = crate::ensure_test_migrations(&pool).await {
+            crate::skip_db_test(format!("migration failed: {e}"));
+            return None;
+        }
+        Some(pool)
+    }
+
+    /// The importer writes to the FIRST active location; use the same one so
+    /// the assertions land where the write does. Create the Default Warehouse
+    /// fallback only when none exists (mirrors the product write path).
+    async fn first_location(pool: &PgPool) -> Uuid {
+        if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        {
+            return id;
+        }
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'Default Warehouse', $2)",
+        )
+        .bind(id)
+        .bind(format!("MAIN-{}", &id.to_string()[..8]))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query_scalar(
+            "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn insert_product(pool: &PgPool, title: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO products (id, title, slug, price) VALUES ($1, $2, $3, 10.00)")
+            .bind(id)
+            .bind(title)
+            .bind(format!("reimport-{id}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn insert_variant(pool: &PgPool, product: Uuid, title: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO product_variants (id, product_id, title, price) VALUES ($1, $2, $3, 10.00)",
+        )
+        .bind(id)
+        .bind(product)
+        .bind(title)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn insert_level(
+        pool: &PgPool,
+        product: Uuid,
+        variant: Option<Uuid>,
+        location: Uuid,
+        available: i32,
+        reserved: i32,
+    ) {
+        sqlx::query(
+            "INSERT INTO inventory_levels \
+             (id, product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(product)
+        .bind(variant)
+        .bind(location)
+        .bind(available)
+        .bind(reserved)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A paid order with a COMMITTED reservation, moving the level counters the
+    /// way commit_reservation does (available −q, reserved +q). Returns the
+    /// customer and order ids for cleanup.
+    async fn seed_committed(
+        pool: &PgPool,
+        product: Uuid,
+        variant: Option<Uuid>,
+        location: Uuid,
+        quantity: i32,
+    ) -> (Uuid, Uuid) {
+        let customer_id = Uuid::new_v4();
+        let order_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO customers (id, email, first_name, last_name, currency) \
+             VALUES ($1, $2, 'Reimport', 'Buyer', 'USD')",
+        )
+        .bind(customer_id)
+        .bind(format!("reimport-{customer_id}@example.com"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) \
+             VALUES ($1, $2, $3, 'reimport@example.com', 'USD', 40, 40, 'confirmed', 'paid', 'pending')",
+        )
+        .bind(order_id)
+        .bind(format!("REIMP-{order_id}"))
+        .bind(customer_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'committed'::reservation_status, NOW() + INTERVAL '30 minutes')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(product)
+        .bind(variant)
+        .bind(location)
+        .bind(order_id)
+        .bind(quantity)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE inventory_levels SET available_quantity = available_quantity - $1, \
+             reserved_quantity = reserved_quantity + $1 \
+             WHERE product_id = $2 AND variant_id IS NOT DISTINCT FROM $3 AND location_id = $4",
+        )
+        .bind(quantity)
+        .bind(product)
+        .bind(variant)
+        .bind(location)
+        .execute(pool)
+        .await
+        .unwrap();
+        (customer_id, order_id)
+    }
+
+    async fn levels(
+        pool: &PgPool,
+        product: Uuid,
+        variant: Option<Uuid>,
+        location: Uuid,
+    ) -> Option<(i32, i32)> {
+        sqlx::query_as(
+            "SELECT available_quantity, reserved_quantity FROM inventory_levels \
+             WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $3",
+        )
+        .bind(product)
+        .bind(variant)
+        .bind(location)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn cleanup(pool: &PgPool, product: Uuid, customer: Uuid, order: Uuid) {
+        // product CASCADE removes its levels, variants and reservations.
+        sqlx::query("DELETE FROM products WHERE id = $1")
+            .bind(product)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM orders WHERE id = $1")
+            .bind(order)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM customers WHERE id = $1")
+            .bind(customer)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// THE #97 pin: re-importing a product that has a committed reservation
+    /// must keep available = on_hand − committed, not the absolute on_hand.
+    /// Red with the old absolute SET (available would jump back to 10).
+    #[tokio::test]
+    async fn reimport_subtracts_committed_reservations() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Reimport Committed").await;
+        insert_level(&pool, product, None, location, 10, 0).await;
+        let (customer, order) = seed_committed(&pool, product, None, location, 4).await;
+        assert_eq!(levels(&pool, product, None, location).await, Some((6, 4)));
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 10, &mut stats)
+            .await;
+
+        assert_eq!(
+            stats.errors, 0,
+            "re-import must not error: {:?}",
+            stats.error_details
+        );
+        assert_eq!(
+            levels(&pool, product, None, location).await,
+            Some((6, 4)),
+            "available stays on_hand − committed (10 − 4); the committed claim is not handed back"
+        );
+        cleanup(&pool, product, customer, order).await;
+    }
+
+    /// on_hand below the committed claim is an honest oversold state: negative
+    /// available (the cart refuses), never a silent clamp or a positive reset.
+    #[tokio::test]
+    async fn reimport_below_committed_stores_negative() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Reimport Oversold").await;
+        insert_level(&pool, product, None, location, 10, 0).await;
+        let (customer, order) = seed_committed(&pool, product, None, location, 4).await;
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 2, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(
+            levels(&pool, product, None, location).await,
+            Some((-2, 4)),
+            "2 on hand against a 4-unit committed claim = −2 available"
+        );
+        cleanup(&pool, product, customer, order).await;
+    }
+
+    /// First import (no level row yet) still INSERTs available = quantity with
+    /// zero reserved — the #94 create-time pin is preserved.
+    #[tokio::test]
+    async fn first_import_inserts_level() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Reimport First").await;
+        assert_eq!(levels(&pool, product, None, location).await, None);
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 7, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(levels(&pool, product, None, location).await, Some((7, 0)));
+        sqlx::query("DELETE FROM products WHERE id = $1")
+            .bind(product)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// A drifted reserved counter is healed to the committed sum in the same
+    /// write, exactly like the product write path.
+    #[tokio::test]
+    async fn reimport_heals_drifted_reserved_counter() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Reimport Drift").await;
+        // reserved drifted far above the claim actually committed.
+        insert_level(&pool, product, None, location, 10, 50).await;
+        let (customer, order) = seed_committed(&pool, product, None, location, 4).await;
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 10, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(
+            levels(&pool, product, None, location).await,
+            Some((6, 4)),
+            "available = 10 − 4 and the drifted reserved counter is healed to 4"
+        );
+        cleanup(&pool, product, customer, order).await;
+    }
+
+    /// With no committed reservations the re-import is a plain absolute set
+    /// (available = quantity, reserved 0) — the everyday sync still works.
+    #[tokio::test]
+    async fn reimport_without_reservations_sets_absolute() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Reimport Plain").await;
+        insert_level(&pool, product, None, location, 10, 0).await;
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 3, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(levels(&pool, product, None, location).await, Some((3, 0)));
+        sqlx::query("DELETE FROM products WHERE id = $1")
+            .bind(product)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// The variant level path derives from committed reservations too (the
+    /// NULL-safe match is IS NOT DISTINCT FROM, so a real variant_id works).
+    #[tokio::test]
+    async fn reimport_variant_subtracts_committed() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Reimport Variant").await;
+        let variant = insert_variant(&pool, product, "Size M").await;
+        insert_level(&pool, product, Some(variant), location, 10, 0).await;
+        let (customer, order) = seed_committed(&pool, product, Some(variant), location, 4).await;
+        assert_eq!(
+            levels(&pool, product, Some(variant), location).await,
+            Some((6, 4))
+        );
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, Some(variant), 10, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(
+            levels(&pool, product, Some(variant), location).await,
+            Some((6, 4)),
+            "variant re-import keeps available = on_hand − committed"
+        );
+        cleanup(&pool, product, customer, order).await;
     }
 }

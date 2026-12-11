@@ -975,11 +975,38 @@ async fn multi_location_update_touches_only_the_default() {
     );
 }
 
-/// The Woo importer writes its level with an absolute SET AFTER the create's
-/// committed row (woo.rs: create_with_request → create_inventory_level).
-/// The create-time row must not turn that into a double count.
+/// The importer's level-write statement shape since #97: derive available from
+/// the committed reservations (shared with the product write path), healing
+/// reserved to the committed sum. Replicated here as a SQL-level pin; the real
+/// `create_inventory_level` is pinned in core (inventory_reimport_tests).
+async fn importer_shape_reimport(pool: &PgPool, product: Uuid, location: Uuid, qty: i32) -> u64 {
+    sqlx::query(
+        "UPDATE inventory_levels SET \
+         available_quantity = $3 - COALESCE((SELECT SUM(quantity) FROM stock_reservations \
+           WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4 \
+           AND status = 'committed'), 0), \
+         reserved_quantity = COALESCE((SELECT SUM(quantity) FROM stock_reservations \
+           WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4 \
+           AND status = 'committed'), 0), \
+         updated_at = NOW() \
+         WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4",
+    )
+    .bind(product)
+    .bind(None::<Uuid>)
+    .bind(qty)
+    .bind(location)
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected()
+}
+
+/// The Woo importer's level write AFTER the create's committed row
+/// (woo.rs: create_with_request → create_inventory_level). The create-time row
+/// must not be double-counted, and since #97 a re-import must not hand committed
+/// stock back to available (oversell against paid orders).
 #[tokio::test]
-async fn importer_absolute_set_after_create_does_not_double_count() {
+async fn importer_reimport_after_create_derives_from_committed() {
     let Some(pool) = test_pool().await else {
         return;
     };
@@ -990,23 +1017,9 @@ async fn importer_absolute_set_after_create_does_not_double_count() {
     let product = create_product_api(&base, &token, "Levels Import", 7).await;
     let location = default_location(&pool).await;
 
-    // The importer's exact statement shape: UPDATE-then-INSERT absolute SET.
-    let updated = sqlx::query(
-        "UPDATE inventory_levels SET available_quantity = $3, updated_at = NOW() \
-         WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4",
-    )
-    .bind(product)
-    .bind(None::<Uuid>)
-    .bind(7)
-    .bind(location)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        updated.rows_affected(),
-        1,
-        "the create-time row must exist to be SET"
-    );
+    // First import, no reservations: the create-time row is SET, not duplicated.
+    let updated = importer_shape_reimport(&pool, product, location, 7).await;
+    assert_eq!(updated, 1, "the create-time row must exist to be SET");
     assert_eq!(levels(&pool, product, None, location).await, Some((7, 0)));
     assert_eq!(
         add(&base, &guest_cart(&base).await, product, 7)
@@ -1019,5 +1032,15 @@ async fn importer_absolute_set_after_create_does_not_double_count() {
             .await
             .status(),
         400
+    );
+
+    // A committed claim of 4, then re-import the same on-hand 7: available must
+    // stay 7 − 4 = 3, not jump back to 7 (which would oversell against the order).
+    order_with_reservation(&pool, product, location, 4, "committed").await;
+    importer_shape_reimport(&pool, product, location, 7).await;
+    assert_eq!(
+        levels(&pool, product, None, location).await,
+        Some((3, 4)),
+        "re-import keeps available = on_hand − committed; reserved healed to the claim"
     );
 }
