@@ -38,6 +38,7 @@ The active store is selected by `PUBLIC_BRAND_SLUG`; without it the build uses t
 | `PUBLIC_HERO_VIDEO_URL` | Optional homepage hero video (Cloudflare Stream iframe src) | `https://customer-xxx.cloudflarestream.com/...` |
 | `PUBLIC_HERO_PRODUCT_SLUG` | Optional featured product in the hero panel | `big-wheel-110mm` |
 | `PUBLIC_AIRWALLEX_ENV` | Fallback Airwallex environment for checkout (`demo`/`prod`). The backend's checkout response takes precedence at runtime. | `prod` |
+| `PUBLIC_TURNSTILE_SITE_KEY` | Optional Cloudflare Turnstile site key. When set, the sign-up and contact forms show a bot check and send its token as `turnstile_token`; the API's `[turnstile]` section must be on with the matching secret. Leave unset to turn the check off. The storefront itself verifies nothing: a site key without the API's `[turnstile]` section is no protection. | `0x4AAAAAAA...` |
 | `RCOMMERCE_API_URL` | Origin of the rCommerce API (used by the Pages worker proxy and SSR fetches) | `https://api.example.com` |
 | `RCOMMERCE_API_KEY` | Optional API key for server-side fetches | — |
 
