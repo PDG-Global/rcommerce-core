@@ -1,0 +1,530 @@
+//! #104: `list_orders` and `count_orders` must apply the SAME filter plan.
+//! Count used to honour only customer_id and status while list honoured
+//! payment/fulfillment/dates too, and `search` was dead in BOTH. These pins
+//! assert count == list.len() == the expected subset for every filter field
+//! alone and in combination, plus the search semantics: case-insensitive
+//! substring on order_number OR customer_email, with LIKE metacharacters
+//! (`%`, `_`, `\`) matched literally.
+//!
+//! Requires PostgreSQL via TEST_DATABASE_URL; skips gracefully without it
+//! (fails in CI, see `rcommerce_core::skip_db_test`).
+
+use chrono::{DateTime, Duration, Utc};
+use rcommerce_core::{
+    order::{FulfillmentStatus, OrderStatus, PaymentStatus},
+    repository::{OrderFilter, OrderRepository, PostgresOrderRepository},
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+fn test_db_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string())
+}
+
+async fn pool() -> Option<PgPool> {
+    let url = test_db_url();
+    let pool = match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            rcommerce_core::skip_db_test(format!(
+                "order-filter tests: cannot connect to {url}: {e}"
+            ));
+            return None;
+        }
+    };
+    if let Err(e) = rcommerce_core::ensure_test_migrations(&pool).await {
+        rcommerce_core::skip_db_test(format!("order-filter tests: migration failed: {e}"));
+        return None;
+    }
+    Some(pool)
+}
+
+/// A fresh customer per test, so filters scope to this run's rows even on a
+/// reused scratch database.
+async fn seed_customer(pool: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO customers (id, email) VALUES ($1, $2)")
+        .bind(id)
+        .bind(format!("ofc-{id}@example.com"))
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_order(
+    pool: &PgPool,
+    customer: Uuid,
+    number: &str,
+    email: &str,
+    status: &str,
+    payment: &str,
+    fulfillment: &str,
+    created_at: DateTime<Utc>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, \
+         status, payment_status, fulfillment_status, created_at) \
+         VALUES ($1, $2, $3, $4, 'USD', 20, 20, $5::order_status, $6::payment_status, $7::fulfillment_status, $8)",
+    )
+    .bind(id)
+    .bind(number)
+    .bind(customer)
+    .bind(email)
+    .bind(status)
+    .bind(payment)
+    .bind(fulfillment)
+    .bind(created_at)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+fn repo(pool: &PgPool) -> PostgresOrderRepository {
+    PostgresOrderRepository::new(pool.clone())
+}
+
+/// order_number is UNIQUE: a letters-only run tag keeps every seed unique on
+/// a reused scratch DB without introducing digits, dashes or LIKE
+/// metacharacters that could disturb the search assertions.
+fn run_tag() -> String {
+    Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .map(|c| match c {
+            '0'..='9' => (b'a' + (c as u8 - b'0')) as char,
+            _ => c,
+        })
+        .collect()
+}
+
+/// Assert the filter selects exactly `expected` in BOTH queries.
+async fn assert_parity(pool: &PgPool, filter: &OrderFilter, expected: &[Uuid], label: &str) {
+    let count = repo(pool).count_orders(filter).await.unwrap();
+    let listed = repo(pool).list_orders(filter).await.unwrap();
+    let mut ids: Vec<Uuid> = listed.iter().map(|o| o.id).collect();
+    ids.sort_unstable();
+    let mut want = expected.to_vec();
+    want.sort_unstable();
+    assert_eq!(count, expected.len() as i64, "count wrong for {label}");
+    assert_eq!(ids, want, "list wrong for {label}");
+}
+
+/// Every filter field alone and in combination: count and list must agree
+/// with each other and with the expected subset. The old count (customer +
+/// status only) reddens every payment/fulfillment/date/search row.
+#[tokio::test]
+async fn count_matches_list_for_every_filter() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let d = |n: i64| base - Duration::days(n);
+
+    let a = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-A-100"),
+        "alpha@flt.example",
+        "confirmed",
+        "paid",
+        "pending",
+        d(5),
+    )
+    .await;
+    let b = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-B-200"),
+        "beta@flt.example",
+        "on_hold",
+        "authorized",
+        "partial",
+        d(3),
+    )
+    .await;
+    let c = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-C-300"),
+        "gamma@flt.example",
+        "cancelled",
+        "refunded",
+        "pending",
+        d(1),
+    )
+    .await;
+    let dd = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-D-400"),
+        "delta@flt.example",
+        "confirmed",
+        "paid",
+        "processing",
+        d(2),
+    )
+    .await;
+    let e = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-E-500"),
+        "epsilon@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        d(4),
+    )
+    .await;
+    let f = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-F-600"),
+        "zeta@flt.example",
+        "confirmed",
+        "authorized",
+        "partial",
+        d(6),
+    )
+    .await;
+
+    let with = |mut filter: OrderFilter| {
+        filter.customer_id = Some(customer);
+        filter
+    };
+
+    assert_parity(
+        &pool,
+        &with(OrderFilter::default()),
+        &[a, b, c, dd, e, f],
+        "customer only",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            status: Some(OrderStatus::Confirmed),
+            ..Default::default()
+        }),
+        &[a, dd, f],
+        "status",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            payment_status: Some(PaymentStatus::Paid),
+            ..Default::default()
+        }),
+        &[a, dd],
+        "payment",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            fulfillment_status: Some(FulfillmentStatus::Partial),
+            ..Default::default()
+        }),
+        &[b, f],
+        "fulfillment",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            date_from: Some(d(4) + Duration::hours(1)),
+            ..Default::default()
+        }),
+        &[b, c, dd],
+        "date_from",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            date_to: Some(d(2) - Duration::hours(1)),
+            ..Default::default()
+        }),
+        &[a, b, e, f],
+        "date_to",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            search: Some("-B-2".into()),
+            ..Default::default()
+        }),
+        &[b],
+        "search",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            status: Some(OrderStatus::Confirmed),
+            payment_status: Some(PaymentStatus::Paid),
+            ..Default::default()
+        }),
+        &[a, dd],
+        "status+payment",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            payment_status: Some(PaymentStatus::Authorized),
+            fulfillment_status: Some(FulfillmentStatus::Partial),
+            ..Default::default()
+        }),
+        &[b, f],
+        "payment+fulfillment",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            date_from: Some(d(4) + Duration::hours(1)),
+            date_to: Some(d(1) - Duration::hours(1)),
+            ..Default::default()
+        }),
+        &[b, dd],
+        "date range",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            search: Some("nothing-matches-this".into()),
+            ..Default::default()
+        }),
+        &[],
+        "search no match",
+    )
+    .await;
+    assert_parity(
+        &pool,
+        &with(OrderFilter {
+            status: Some(OrderStatus::Confirmed),
+            payment_status: Some(PaymentStatus::Paid),
+            fulfillment_status: Some(FulfillmentStatus::Pending),
+            date_from: Some(d(6) + Duration::hours(1)),
+            date_to: Some(d(1) - Duration::hours(1)),
+            search: Some("-A-1".into()),
+            ..Default::default()
+        }),
+        &[a],
+        "all fields",
+    )
+    .await;
+}
+
+/// Search is a case-insensitive substring on order_number OR customer_email.
+#[tokio::test]
+async fn search_is_case_insensitive_substring_on_number_or_email() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let a = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-A-100"),
+        "alpha@flt.example",
+        "confirmed",
+        "paid",
+        "pending",
+        base,
+    )
+    .await;
+    let b = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-FLT-B-200"),
+        "beta@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    let with = |search: &str| OrderFilter {
+        customer_id: Some(customer),
+        search: Some(search.into()),
+        ..Default::default()
+    };
+    assert_parity(&pool, &with("-b-2"), &[b], "lowercase number").await;
+    assert_parity(&pool, &with("-B-2"), &[b], "middle substring").await;
+    assert_parity(&pool, &with("beta@"), &[b], "email fragment").await;
+    assert_parity(&pool, &with("ALPHA@FLT"), &[a], "uppercase email").await;
+    assert_parity(
+        &pool,
+        &with("flt.example"),
+        &[a, b],
+        "both via email domain",
+    )
+    .await;
+}
+
+/// LIKE metacharacters in the search term match literally: "100%" must not
+/// match "PLAIN-100Z", and "_" must not match every order. With the escaping
+/// removed these pins redden (unescaped % and _ act as wildcards).
+#[tokio::test]
+async fn search_metacharacters_are_literal() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let p = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-PCT-100%-X"),
+        "p@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+    let u = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-UND_SCORE-Y"),
+        "u@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+    let q = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-PLAIN-100Z"),
+        "q@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+    let s = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-BSL-\\-Z"),
+        "s@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    let with = |search: &str| OrderFilter {
+        customer_id: Some(customer),
+        search: Some(search.into()),
+        ..Default::default()
+    };
+    assert_parity(&pool, &with("100%"), &[p], "literal percent").await;
+    assert_parity(&pool, &with("%"), &[p], "bare percent").await;
+    assert_parity(&pool, &with("_"), &[u], "bare underscore").await;
+    assert_parity(&pool, &with("_SCORE"), &[u], "underscore in term").await;
+    assert_parity(&pool, &with("\\"), &[s], "literal backslash").await;
+    assert_parity(&pool, &with("100"), &[p, q], "plain substring still works").await;
+}
+
+/// The date bounds are inclusive: an order created exactly at date_from or
+/// date_to is included (>= and <=).
+#[tokio::test]
+async fn date_bounds_are_inclusive() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let t = Utc::now();
+    let tag = run_tag();
+    let o = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-BND-1"),
+        "bnd@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        t,
+    )
+    .await;
+
+    let from = OrderFilter {
+        customer_id: Some(customer),
+        date_from: Some(t),
+        ..Default::default()
+    };
+    let to = OrderFilter {
+        customer_id: Some(customer),
+        date_to: Some(t),
+        ..Default::default()
+    };
+    let both = OrderFilter {
+        customer_id: Some(customer),
+        date_from: Some(t),
+        date_to: Some(t),
+        ..Default::default()
+    };
+    let after = OrderFilter {
+        customer_id: Some(customer),
+        date_from: Some(t + Duration::seconds(1)),
+        ..Default::default()
+    };
+    assert_parity(&pool, &from, &[o], "date_from exact").await;
+    assert_parity(&pool, &to, &[o], "date_to exact").await;
+    assert_parity(&pool, &both, &[o], "both exact").await;
+    assert_parity(&pool, &after, &[], "date_from after").await;
+}
+
+/// Parity holds without a customer filter too: a run-unique search term
+/// selects this test's rows in both queries even on a shared scratch DB.
+#[tokio::test]
+async fn search_parity_without_customer_filter() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let run = Uuid::new_v4();
+    let base = Utc::now();
+    let a = seed_order(
+        &pool,
+        customer,
+        &format!("OFC-{run}-A"),
+        "a@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+    let _b = seed_order(
+        &pool,
+        customer,
+        &format!("OFC-{run}-B"),
+        "b@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    let filter = OrderFilter {
+        search: Some(format!("OFC-{run}-A")),
+        ..Default::default()
+    };
+    assert_parity(&pool, &filter, &[a], "unique search, no customer").await;
+}
