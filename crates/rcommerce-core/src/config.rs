@@ -331,6 +331,29 @@ impl Config {
             }
         }
 
+        // Turnstile: enabled with no secret would start fine and then refuse
+        // every sign-up and contact while telling the user to "complete the bot
+        // check" — a misconfiguration, so refuse to start instead.
+        if self.turnstile.enabled && self.turnstile.secret.trim().is_empty() {
+            return Err(Error::Config(
+                "turnstile.enabled is true but turnstile.secret is empty. Set the \
+                 Cloudflare Turnstile secret, or set turnstile.enabled = false."
+                    .to_string(),
+            ));
+        }
+        // Cloudflare's hostname carries no port, so an allowed_hostnames entry
+        // with a ':' can never match; warn so the operator notices.
+        for host in &self.turnstile.allowed_hostnames {
+            if host.contains(':') {
+                tracing::warn!(
+                    hostname = %host,
+                    "turnstile.allowed_hostnames entry contains ':' — Cloudflare's \
+                     hostname has no port, so this entry never matches; use the bare \
+                     hostname"
+                );
+            }
+        }
+
         Ok(())
     }
 }
@@ -2191,6 +2214,34 @@ free_shipping = true
         assert!(config.validate().is_err());
 
         config.server.port = 8080;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_turnstile_validation() {
+        let mut config = Config::default();
+        config.security.jwt.secret =
+            "this_is_a_test_secret_that_is_at_least_32_bytes_long".to_string();
+
+        // Off by default: no secret needed.
+        assert!(!config.turnstile.enabled);
+        assert!(config.validate().is_ok());
+
+        // Enabled with a blank (or whitespace-only) secret refuses to start,
+        // rather than refusing every sign-up/contact at runtime.
+        config.turnstile.enabled = true;
+        config.turnstile.secret = String::new();
+        assert!(config.validate().is_err());
+        config.turnstile.secret = "   ".to_string();
+        assert!(config.validate().is_err());
+
+        // Enabled with a secret starts.
+        config.turnstile.secret = "turnstile-secret".to_string();
+        assert!(config.validate().is_ok());
+
+        // Disabled again with no secret is fine.
+        config.turnstile.enabled = false;
+        config.turnstile.secret = String::new();
         assert!(config.validate().is_ok());
     }
 

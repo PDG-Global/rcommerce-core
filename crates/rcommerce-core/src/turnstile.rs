@@ -66,6 +66,9 @@ impl TurnstileService {
     pub fn with_siteverify_url(config: &TurnstileConfig, siteverify_url: String) -> Self {
         let client = reqwest::Client::builder()
             .timeout(VERIFY_TIMEOUT)
+            // Never follow a redirect: a 3xx must not re-post the secret to
+            // another location.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to create HTTP client");
         let allowed_hostnames = config
@@ -189,7 +192,7 @@ struct SiteverifyResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::post, Json, Router};
+    use axum::{routing::post, Router};
     use std::sync::{Arc, Mutex};
 
     /// Recorded siteverify calls: one entry of form fields per request.
@@ -207,9 +210,13 @@ mod tests {
                     let sink = sink.clone();
                     async move {
                         sink.lock().unwrap().push(fields);
+                        // Return the raw body with a JSON content-type so the
+                        // CLIENT's resp.json() parses it: a valid body succeeds
+                        // and a malformed one exercises the parse-error branch.
                         (
                             axum::http::StatusCode::from_u16(status).unwrap(),
-                            Json(serde_json::from_str::<serde_json::Value>(body).unwrap()),
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
                         )
                     }
                 },
@@ -385,6 +392,9 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_json_fails_closed() {
+        // The fake returns the raw body "not json" with a JSON content-type and
+        // HTTP 200, so this exercises the client's resp.json() parse-error
+        // branch (not a transport error).
         let (url, _) = fake_siteverify(200, r#"not json"#).await;
         let s = service(&config(true, "secret"), url);
         assert!(matches!(

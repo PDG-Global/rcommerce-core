@@ -10,7 +10,12 @@
   closed — an unset secret, a missing/empty token, a Cloudflare refusal, a
   hostname off `allowed_hostnames`, or any siteverify error/timeout answers
   `400` with "Please complete the bot check and try again" and stores/sends
-  nothing. Generic (no store names or hosts built in); one widget can cover
+  nothing. The refusal keeps each route's native error shape: register uses
+  the API's `{error:{message}}` envelope (the message carries the standard
+  "Validation error: " prefix), contact a plain `{error:"..."}` string — both
+  saying "Please complete the bot check and try again". Enabling it with an
+  empty secret refuses startup (config validation). Generic (no store names or
+  hosts built in); one widget can cover
   several storefront domains via `allowed_hostnames`. The secret is
   server-side only and redacted from `Debug`. Login, reviews, checkout and
   the newsletter form are unchanged.
