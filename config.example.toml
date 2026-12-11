@@ -381,6 +381,9 @@ enabled = false
 # Hostnames a token may be minted for (the storefront domains sharing the
 # widget). When non-empty, a success for any other hostname is refused; empty
 # skips the hostname pin. Case-insensitive.
+# NOTE: Cloudflare's TEST secret always returns hostname "example.com". For
+# test-key runs leave this list empty (or add "example.com"); never keep
+# "example.com" in production.
 # allowed_hostnames = ["store.example.com", "www.example.com"]
 
 # =============================================================================

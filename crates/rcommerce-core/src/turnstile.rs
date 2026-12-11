@@ -415,4 +415,59 @@ mod tests {
             Err(TurnstileError::Verify(_))
         ));
     }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed_and_fails_closed() {
+        // A 3xx must never re-post the secret to another location. Use a 307
+        // (which preserves the POST body, so a following client WOULD re-post
+        // the secret). The client uses Policy::none(), so the redirect is
+        // treated as a failure and the target (which answers success) is never
+        // hit.
+        let elsewhere_calls: Calls = Arc::new(Mutex::new(Vec::new()));
+        let sink = elsewhere_calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let location = format!("http://{addr}/elsewhere");
+        let app = Router::new()
+            .route(
+                "/siteverify",
+                post(move || {
+                    let location = location.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::TEMPORARY_REDIRECT,
+                            [(axum::http::header::LOCATION, location)],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/elsewhere",
+                post(
+                    move |axum::extract::Form(fields): axum::extract::Form<
+                        Vec<(String, String)>,
+                    >| {
+                        let sink = sink.clone();
+                        async move {
+                            sink.lock().unwrap().push(fields);
+                            (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                r#"{"success":true}"#,
+                            )
+                        }
+                    },
+                ),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let s = service(&config(true, "secret"), format!("http://{addr}/siteverify"));
+        // Fails closed on the 307 (not a success) ...
+        assert!(matches!(
+            s.verify(Some("tok"), None).await,
+            Err(TurnstileError::Verify(_))
+        ));
+        // ... and the redirect target was never contacted (secret not re-posted).
+        assert!(elsewhere_calls.lock().unwrap().is_empty());
+    }
 }

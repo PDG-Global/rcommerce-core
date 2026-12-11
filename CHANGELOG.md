@@ -16,7 +16,10 @@
   saying "Please complete the bot check and try again". Enabling it with an
   empty secret refuses startup (config validation). Generic (no store names or
   hosts built in); one widget can cover
-  several storefront domains via `allowed_hostnames`. The secret is
+  several storefront domains via `allowed_hostnames`. Cloudflare's test
+  secret always returns hostname `example.com`, so for test-key runs leave
+  `allowed_hostnames` empty (or add `example.com`); never keep `example.com`
+  in production. The secret is
   server-side only and redacted from `Debug`. Login, reviews, checkout and
   the newsletter form are unchanged.
 
