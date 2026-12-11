@@ -98,3 +98,10 @@ END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_levels_unique_nullsafe
     ON inventory_levels (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id);
+
+-- Rollback: there is no down migration. Rolling back only the binary is safe
+-- (pre-028 code runs against this schema; verified against the core CI suite
+-- list). The manual down — DROP INDEX idx_inventory_levels_unique_nullsafe,
+-- restore UNIQUE(product_id, variant_id, location_id), delete version 28 from
+-- _migrations, all in one transaction — is written up in
+-- docs/deployment/01-docker.md ("Schema migration rollback").

@@ -201,7 +201,7 @@ pub async fn create_tracking(
     // reaches here: the UPDATE only matches pending/processing.
     if transitioned {
         let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed' ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_uuid)
         .fetch_all(&mut *tx)

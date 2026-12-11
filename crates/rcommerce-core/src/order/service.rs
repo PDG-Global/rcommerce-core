@@ -1019,17 +1019,147 @@ impl OrderService {
         // restock even when two lines share a product and only one carries a
         // reservation. Track which product/variant keys have any reservation row.
         let order_reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_id)
         .fetch_all(&mut *transaction)
         .await?;
+        // #124: lock every product this refund will touch BEFORE any
+        // reservation/level write, in sorted order so two refunds sharing
+        // products cannot deadlock each other. The refund then takes
+        // product→(reservation→)level like every other writer; without this
+        // the restock took level→product and could deadlock an admin stock
+        // edit or an import holding the product lock. A product deleted
+        // mid-refund (permanent DELETE) has no row to lock: skip it, matching
+        // the per-item product_type lookups below (its level and reservation
+        // rows cascade-deleted with it).
+        let mut lock_ids: Vec<Uuid> = items
+            .iter()
+            .map(|i| i.product_id)
+            .chain(order_reservations.iter().map(|r| r.product_id))
+            .collect();
+        lock_ids.sort_unstable();
+        lock_ids.dedup();
+        for product_id in lock_ids {
+            sqlx::query("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+                .bind(product_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        }
         let mut reserved_keys = std::collections::HashSet::new();
         for res in &order_reservations {
             reserved_keys.insert((res.product_id, res.variant_id));
-            if res.status != crate::inventory::ReservationStatus::Committed {
-                continue;
-            }
+        }
+
+        // ONE sorted pass over every level key this refund writes (#124
+        // review): reservation releases and legacy-fallback restocks used to
+        // run as two separate loops, so a refund with a reservation on one
+        // product and a legacy line on another took level rows in two phases
+        // and could still oppose a fulfilment's single sorted pass (40P01).
+        // Sort both action kinds by the level key — product, variant (NULLs
+        // last, matching the reservation SELECTs' ORDER BY), location — so
+        // every level lock this transaction takes follows one global order.
+        enum RestockAction {
+            Release(crate::inventory::StockReservation),
+            Legacy(crate::order::OrderItem),
+        }
+        let mut actions: Vec<RestockAction> = order_reservations
+            .into_iter()
+            .filter(|r| r.status == crate::inventory::ReservationStatus::Committed)
+            .map(RestockAction::Release)
+            .chain(items.into_iter().map(RestockAction::Legacy))
+            .collect();
+        actions.sort_unstable_by_key(|a| match a {
+            RestockAction::Release(r) => (
+                r.product_id,
+                r.variant_id.is_none(),
+                r.variant_id.unwrap_or_default(),
+                r.location_id,
+                0u8,
+                r.id,
+            ),
+            RestockAction::Legacy(i) => (
+                i.product_id,
+                i.variant_id.is_none(),
+                i.variant_id.unwrap_or_default(),
+                location_id,
+                1u8,
+                i.id,
+            ),
+        });
+        for action in actions {
+            let res = match action {
+                RestockAction::Release(res) => res,
+                RestockAction::Legacy(item) => {
+                    // order_items.product_id is ON DELETE SET NULL: a deleted product
+                    // leaves NULL here. Skip the item instead of failing the refund.
+                    let product_type: Option<String> =
+                        sqlx::query_scalar("SELECT product_type::text FROM products WHERE id = $1")
+                            .bind(item.product_id)
+                            .fetch_optional(&mut *transaction)
+                            .await?;
+                    let Some(product_type) = product_type else {
+                        continue;
+                    };
+                    if product_type == "bundle" {
+                        continue;
+                    }
+                    // Restock from the order item's pack_size SNAPSHOT, not current
+                    // product values: editing the pack size after the order must not
+                    // change how many units a refund returns (issue #49).
+                    let units = i64::from(item.quantity)
+                        .checked_mul(i64::from(item.pack_size))
+                        .and_then(|u| i32::try_from(u).ok())
+                        .ok_or_else(|| Error::validation("Refund quantity is too large"))?;
+
+                    // LEGACY FALLBACK — remove in the single-source step: only an item
+                    // with no reservation row in ANY status (legacy/admin-created orders)
+                    // restocks here. Reservation-backed items were handled in the release
+                    // arm; an already released/fulfilled claim restocks nothing, so
+                    // a refund after a cancel or fulfillment cannot restock twice.
+                    let key = (item.product_id, item.variant_id);
+                    if reserved_keys.contains(&key) {
+                        continue;
+                    }
+                    // One upsert: the NULL-safe unique index (migration 028) turns a
+                    // concurrent first restock into an add on the existing row instead
+                    // of a second level row. The conflict target must match the index
+                    // expression exactly.
+                    sqlx::query(
+                "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
+                 VALUES ($1, $2, $3, $4, $5, 0) \
+                 ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id) \
+                 DO UPDATE SET available_quantity = inventory_levels.available_quantity + EXCLUDED.available_quantity, \
+                               updated_at = NOW()",
+            )
+            .bind(Uuid::new_v4())
+            .bind(item.product_id)
+            .bind(item.variant_id)
+            .bind(location_id)
+            .bind(units)
+            .execute(&mut *transaction)
+            .await?;
+                    sqlx::query(
+                "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(units)
+            .bind(item.product_id)
+            .execute(&mut *transaction)
+            .await?;
+                    sqlx::query(
+                "INSERT INTO stock_movements (id, product_id, variant_id, location_id, quantity, movement_type, reference) \
+                 VALUES ($1, $2, $3, $4, $5, 'in', 'order_refund')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(item.product_id)
+            .bind(item.variant_id)
+            .bind(location_id)
+            .bind(units)
+            .execute(&mut *transaction)
+            .await?;
+                    continue;
+                }
+            };
             let released = self
                 .inventory_service
                 .release_reservation_on(res.id, res.quantity, &mut transaction)
@@ -1073,74 +1203,6 @@ impl OrderService {
             .await?;
         }
 
-        for item in items {
-            // order_items.product_id is ON DELETE SET NULL: a deleted product
-            // leaves NULL here. Skip the item instead of failing the refund.
-            let product_type: Option<String> =
-                sqlx::query_scalar("SELECT product_type::text FROM products WHERE id = $1")
-                    .bind(item.product_id)
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-            let Some(product_type) = product_type else {
-                continue;
-            };
-            if product_type == "bundle" {
-                continue;
-            }
-            // Restock from the order item's pack_size SNAPSHOT, not current
-            // product values: editing the pack size after the order must not
-            // change how many units a refund returns (issue #49).
-            let units = i64::from(item.quantity)
-                .checked_mul(i64::from(item.pack_size))
-                .and_then(|u| i32::try_from(u).ok())
-                .ok_or_else(|| Error::validation("Refund quantity is too large"))?;
-
-            // LEGACY FALLBACK — remove in the single-source step: only an item
-            // with no reservation row in ANY status (legacy/admin-created orders)
-            // restocks here. Reservation-backed items were handled in the release
-            // loop above; an already released/fulfilled claim restocks nothing, so
-            // a refund after a cancel or fulfillment cannot restock twice.
-            let key = (item.product_id, item.variant_id);
-            if reserved_keys.contains(&key) {
-                continue;
-            }
-            // One upsert: the NULL-safe unique index (migration 028) turns a
-            // concurrent first restock into an add on the existing row instead
-            // of a second level row. The conflict target must match the index
-            // expression exactly.
-            sqlx::query(
-                "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
-                 VALUES ($1, $2, $3, $4, $5, 0) \
-                 ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id) \
-                 DO UPDATE SET available_quantity = inventory_levels.available_quantity + EXCLUDED.available_quantity, \
-                               updated_at = NOW()",
-            )
-            .bind(Uuid::new_v4())
-            .bind(item.product_id)
-            .bind(item.variant_id)
-            .bind(location_id)
-            .bind(units)
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query(
-                "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
-            )
-            .bind(units)
-            .bind(item.product_id)
-            .execute(&mut *transaction)
-            .await?;
-            sqlx::query(
-                "INSERT INTO stock_movements (id, product_id, variant_id, location_id, quantity, movement_type, reference) \
-                 VALUES ($1, $2, $3, $4, $5, 'in', 'order_refund')",
-            )
-            .bind(Uuid::new_v4())
-            .bind(item.product_id)
-            .bind(item.variant_id)
-            .bind(location_id)
-            .bind(units)
-            .execute(&mut *transaction)
-            .await?;
-        }
         transaction.commit().await?;
         Ok(true)
     }
@@ -1394,7 +1456,7 @@ impl OrderService {
 
     async fn commit_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
         let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active'",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active' ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_id)
         .fetch_all(self.db.pool())
@@ -1411,7 +1473,7 @@ impl OrderService {
 
     async fn release_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
         let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status IN ('active', 'committed')"
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status IN ('active', 'committed') ORDER BY product_id, variant_id, location_id, id"
         )
         .bind(order_id)
         .fetch_all(self.db.pool())
@@ -1431,7 +1493,7 @@ impl OrderService {
     /// unchanged) and the reservations become 'fulfilled'.
     async fn fulfill_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
         let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed' ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_id)
         .fetch_all(self.db.pool())

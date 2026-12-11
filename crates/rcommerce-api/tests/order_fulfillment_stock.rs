@@ -281,3 +281,319 @@ async fn ship_through_admin_route_then_full_refund_does_not_restock() {
             .unwrap();
     assert_eq!(product_stock, 10);
 }
+
+/// Two orders sharing products A and B in OPPOSITE line order, fulfilled
+/// concurrently through the real admin route (one transaction each). The
+/// reservation SELECT's ORDER BY (product_id, variant_id, location_id, id)
+/// makes both transactions lock level rows in the same global order; without
+/// it the staged overlap below deadlocks (40P01 -> HTTP 500). Pre-existing
+/// hazard, fixed with #124's lock-order sweep.
+#[tokio::test]
+async fn concurrent_fulfillments_opposite_line_order_no_deadlock() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let mut payment_service = PaymentService::new("mock".to_string());
+    payment_service.register_gateway("mock".to_string(), Box::new(MockPaymentGateway::new()));
+    let state = test_app_state(pool.clone(), payment_service).await;
+
+    for iteration in 0..3 {
+        let customer_id = Uuid::new_v4();
+        let product_a = Uuid::new_v4();
+        let product_b = Uuid::new_v4();
+        let location_id = Uuid::new_v4();
+        let order1 = Uuid::new_v4();
+        let order2 = Uuid::new_v4();
+        sqlx::query("INSERT INTO customers (id, email, first_name, last_name, currency) VALUES ($1, $2, 'Race', 'Buyer', 'USD')")
+            .bind(customer_id)
+            .bind(format!("fulfill-race-{customer_id}@example.com"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'Race WH', $2)")
+            .bind(location_id)
+            .bind(format!("FRACE-{}", &location_id.to_string()[..8]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (pid, tag) in [(product_a, "A"), (product_b, "B")] {
+            sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, $2, $3, 10, 10)")
+                .bind(pid)
+                .bind(format!("Fulfill Race {tag}"))
+                .bind(format!("fulfill-race-{pid}"))
+                .execute(&pool).await.unwrap();
+            // 2 units committed per order x 2 orders = reserved 4.
+            sqlx::query("INSERT INTO inventory_levels (product_id, location_id, available_quantity, reserved_quantity) VALUES ($1, $2, 8, 4)")
+                .bind(pid).bind(location_id)
+                .execute(&pool).await.unwrap();
+        }
+        // order1 lines [A, B]; order2 lines [B, A]. Reservations are inserted
+        // in line order so the unsorted SELECT returns them in opposite
+        // orders for the two transactions.
+        for (oid, lines) in [
+            (order1, [product_a, product_b]),
+            (order2, [product_b, product_a]),
+        ] {
+            sqlx::query("INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) VALUES ($1, $2, $3, 'race@example.com', 'USD', 40, 40, 'confirmed', 'paid', 'pending')")
+                .bind(oid).bind(format!("FRACE-{oid}")).bind(customer_id)
+                .execute(&pool).await.unwrap();
+            for pid in lines {
+                sqlx::query("INSERT INTO order_items (order_id, product_id, title, quantity, price, total) VALUES ($1, $2, 'Race item', 2, 10, 20)")
+                    .bind(oid).bind(pid)
+                    .execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO stock_reservations (id, product_id, location_id, order_id, quantity, status, expires_at) VALUES ($1, $2, $3, $4, 2, 'committed', NOW() + INTERVAL '30 minutes')")
+                    .bind(Uuid::new_v4()).bind(pid).bind(location_id).bind(oid)
+                    .execute(&pool).await.unwrap();
+            }
+        }
+
+        // Stage the overlap: hold level A's row, start order1's fulfilment
+        // (its first line is A, so it parks on the hold), then order2's.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE")
+            .bind(product_a).bind(location_id)
+            .execute(&mut *hold).await.unwrap();
+        let (s1, s2) = (state.clone(), state.clone());
+        let f1 = tokio::spawn(async move {
+            create_fulfillment(
+                State(s1),
+                Extension(admin()),
+                axum::extract::Path(order1),
+                Json(CreateFulfillmentRequest {
+                    carrier: "dhl".to_string(),
+                    tracking_number: "1234567890".to_string(),
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let f2 = tokio::spawn(async move {
+            create_fulfillment(
+                State(s2),
+                Extension(admin()),
+                axum::extract::Path(order2),
+                Json(CreateFulfillmentRequest {
+                    carrier: "dhl".to_string(),
+                    tracking_number: "0987654321".to_string(),
+                }),
+            )
+            .await
+        });
+
+        // Without the ORDER BY, order2 takes level B before parking on A:
+        // detect that with a NOWAIT probe (55P03 = someone holds B). With the
+        // ORDER BY both transactions queue on the same first product and B
+        // stays free until the hold releases; the deadline then falls through.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let probe = sqlx::query("SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE NOWAIT")
+                .bind(product_b).bind(location_id)
+                .execute(&pool).await;
+            if matches!(&probe, Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03"))
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline || (f1.is_finished() && f2.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        hold.commit().await.unwrap();
+
+        let r1 = f1.await.unwrap();
+        let r2 = f2.await.unwrap();
+        assert!(
+            r1.is_ok(),
+            "fulfilment 1 deadlocked (iteration {iteration}): {r1:?}"
+        );
+        assert!(
+            r2.is_ok(),
+            "fulfilment 2 deadlocked (iteration {iteration}): {r2:?}"
+        );
+        assert_eq!(r1.unwrap().0, axum::http::StatusCode::CREATED);
+        assert_eq!(r2.unwrap().0, axum::http::StatusCode::CREATED);
+        // Both claims ended: reserved 0, available unchanged.
+        assert_eq!(levels(&pool, product_a, location_id).await, (8, 0));
+        assert_eq!(levels(&pool, product_b, location_id).await, (8, 0));
+    }
+}
+
+/// Refund vs fulfilment on shared products, staged overlap (#124 review
+/// Medium): the refund's legacy-fallback restock used to walk items in
+/// created_at order and its reservation releases ran as a separate phase,
+/// so a refund touching (hi, lo) opposed a fulfilment's sorted (lo, hi)
+/// pass and deadlocked (40P01, 60/60 forced in review). The refund now
+/// walks reservation AND legacy keys in ONE sorted pass.
+///
+/// Three scenarios: legacy items only, reservation-backed, and mixed
+/// (reservation on hi + legacy line on lo — the case per-phase sorting
+/// cannot fix). Staging: hold level hi's row; the refund starts first and
+/// parks on hi (mutant) or takes lo then parks on hi (fixed); the
+/// fulfilment starts second. pg_locks tuple-wait counts gate both arrivals
+/// deterministically. Removing the merged sort reddens legacy + mixed;
+/// removing the reservation read's ORDER BY as well reddens all three.
+#[tokio::test]
+async fn refund_races_fulfilment_shared_products_no_deadlock() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let mut payment_service = PaymentService::new("mock".to_string());
+    payment_service.register_gateway("mock".to_string(), Box::new(MockPaymentGateway::new()));
+    let state = test_app_state(pool.clone(), payment_service).await;
+
+    // scenario: (reservation on hi?, reservation on lo?, legacy restock)
+    for scenario in ["legacy", "reservation", "mixed"] {
+        for iteration in 0..2 {
+            let customer_id = Uuid::new_v4();
+            let (mut lo, mut hi) = (Uuid::new_v4(), Uuid::new_v4());
+            if lo > hi {
+                std::mem::swap(&mut lo, &mut hi);
+            }
+            let refund_order = Uuid::new_v4();
+            let fulfil_order = Uuid::new_v4();
+            sqlx::query("INSERT INTO customers (id, email, first_name, last_name, currency) VALUES ($1, $2, 'Race', 'Buyer', 'USD')")
+                .bind(customer_id)
+                .bind(format!("rf-race-{customer_id}@example.com"))
+                .execute(&pool).await.unwrap();
+            // The legacy restock targets the DEFAULT location (first active
+            // by created_at) — race on that one, creating it only if absent.
+            let location_id: Uuid = match sqlx::query_scalar(
+                "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+            )
+            .fetch_optional(&pool).await.unwrap()
+            {
+                Some(id) => id,
+                None => {
+                    let id = Uuid::new_v4();
+                    sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'RF Race WH', $2)")
+                        .bind(id)
+                        .bind(format!("RFR-{}", &id.to_string()[..8]))
+                        .execute(&pool).await.unwrap();
+                    id
+                }
+            };
+            for pid in [lo, hi] {
+                sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, 'RF Race', $2, 10, 10)")
+                    .bind(pid).bind(format!("rf-race-{pid}"))
+                    .execute(&pool).await.unwrap();
+            }
+            // Fulfilment order: items + committed reservations on lo and hi.
+            sqlx::query("INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) VALUES ($1, $2, $3, 'rf@example.com', 'USD', 20, 20, 'confirmed', 'paid', 'pending')")
+                .bind(fulfil_order).bind(format!("RFR-F-{fulfil_order}")).bind(customer_id)
+                .execute(&pool).await.unwrap();
+            // Refund order: items seeded hi FIRST (created_at order is the
+            // unsorted legacy walk), fully refunded payment + refund record.
+            sqlx::query("INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) VALUES ($1, $2, $3, 'rf@example.com', 'USD', 20, 20, 'confirmed', 'paid', 'pending')")
+                .bind(refund_order).bind(format!("RFR-R-{refund_order}")).bind(customer_id)
+                .execute(&pool).await.unwrap();
+            for (oid, pids) in [(fulfil_order, [lo, hi]), (refund_order, [hi, lo])] {
+                for (i, pid) in pids.into_iter().enumerate() {
+                    sqlx::query("INSERT INTO order_items (order_id, product_id, title, quantity, price, total, pack_size, created_at) VALUES ($1, $2, 'RF item', 1, 10, 10, 1, NOW() - $3::interval)")
+                        .bind(oid).bind(pid)
+                        .bind(format!("{} seconds", 10 - i))
+                        .execute(&pool).await.unwrap();
+                }
+            }
+            let mut reserved = [1i32, 1i32]; // fulfilment claims on lo, hi
+            let seed_res = |pid: Uuid, oid: Uuid| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query("INSERT INTO stock_reservations (id, product_id, location_id, order_id, quantity, status, expires_at) VALUES ($1, $2, $3, $4, 1, 'committed', NOW() + INTERVAL '30 minutes')")
+                        .bind(Uuid::new_v4()).bind(pid).bind(location_id).bind(oid)
+                        .execute(&pool).await.unwrap();
+                }
+            };
+            seed_res(lo, fulfil_order).await;
+            seed_res(hi, fulfil_order).await;
+            match scenario {
+                "reservation" => {
+                    seed_res(hi, refund_order).await;
+                    seed_res(lo, refund_order).await;
+                    reserved = [2, 2];
+                }
+                "mixed" => {
+                    seed_res(hi, refund_order).await;
+                    reserved = [1, 2];
+                }
+                _ => {}
+            }
+            for (pid, res) in [(lo, reserved[0]), (hi, reserved[1])] {
+                sqlx::query("INSERT INTO inventory_levels (product_id, location_id, available_quantity, reserved_quantity) VALUES ($1, $2, 8, $3)")
+                    .bind(pid).bind(location_id).bind(res)
+                    .execute(&pool).await.unwrap();
+            }
+            let payment_id = Uuid::new_v4();
+            sqlx::query("INSERT INTO payments (id, order_id, amount, currency, status, gateway, gateway_payment_id) VALUES ($1, $2, 20, 'USD', 'refunded', 'mock', $3)")
+                .bind(payment_id).bind(refund_order).bind(format!("intent_rfr_{refund_order}"))
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO refunds (id, payment_id, order_id, amount, currency, reason, status, gateway_refund_id, settled_at, created_at, updated_at) VALUES ($1, $2, $3, 20, 'USD', 'race', 'refunded', $4, NOW(), NOW(), NOW())")
+                .bind(Uuid::new_v4()).bind(payment_id).bind(refund_order).bind(format!("refund_rfr_{refund_order}"))
+                .execute(&pool).await.unwrap();
+
+            // Stage: hold level hi; refund first, fulfilment second.
+            let mut hold = pool.begin().await.unwrap();
+            sqlx::query("SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE")
+                .bind(hi).bind(location_id)
+                .execute(&mut *hold).await.unwrap();
+            let svc = state.order_service.clone();
+            let rf = tokio::spawn(async move { svc.reconcile_order_refund(refund_order).await });
+            // Row-lock waits surface as transactionid ShareLock requests;
+            // identify the waiters by their current inventory_levels query.
+            let waits = || async {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                     WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+                     AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                     AND a.query ILIKE '%inventory_levels%'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                n
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while waits().await < 1 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let (s2, fo) = (state.clone(), fulfil_order);
+            let ff = tokio::spawn(async move {
+                create_fulfillment(
+                    State(s2),
+                    Extension(admin()),
+                    axum::extract::Path(fo),
+                    Json(CreateFulfillmentRequest {
+                        carrier: "dhl".to_string(),
+                        tracking_number: "1234567890".to_string(),
+                    }),
+                )
+                .await
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while waits().await < 2 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            hold.commit().await.unwrap();
+
+            let rr = rf.await.unwrap();
+            let fr = ff.await.unwrap();
+            assert!(
+                matches!(rr, Ok(true)),
+                "refund deadlocked ({scenario} #{iteration}): {rr:?}"
+            );
+            assert!(
+                fr.is_ok(),
+                "fulfilment deadlocked ({scenario} #{iteration}): {fr:?}"
+            );
+            assert_eq!(fr.unwrap().0, axum::http::StatusCode::CREATED);
+            // Restock +1 available per product, all claims ended.
+            assert_eq!(
+                levels(&pool, lo, location_id).await,
+                (9, 0),
+                "{scenario} #{iteration} lo"
+            );
+            assert_eq!(
+                levels(&pool, hi, location_id).await,
+                (9, 0),
+                "{scenario} #{iteration} hi"
+            );
+        }
+    }
+}

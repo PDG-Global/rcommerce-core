@@ -1083,7 +1083,7 @@ pub async fn update_order(
         );
         if now_shipped && first_shipment {
             let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
-                "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed'",
+                "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed' ORDER BY product_id, variant_id, location_id, id",
             )
             .bind(order_id)
             .fetch_all(&mut *tx)

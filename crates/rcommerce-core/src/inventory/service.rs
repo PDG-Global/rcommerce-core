@@ -449,6 +449,24 @@ impl InventoryService {
         quantity: i32,
         cost_per_unit: Option<Decimal>,
     ) -> Result<StockMovement> {
+        let mut tx = self.db.pool().begin().await?;
+        // #124: lock the product row BEFORE the level write, the same order
+        // as every other product+level writer. The level and movement INSERTs
+        // take FK KEY SHARE locks on products: without this lock a receipt
+        // racing a product-lock holder (admin edit, import, refund) can
+        // deadlock — the receipt's uncommitted level insert blocks the
+        // holder's level-row lock while its FK check waits on the holder's
+        // product lock. One transaction also makes the level add and its
+        // movement record atomic. A deleted product fails not_found (its
+        // level rows cascade-deleted with it).
+        let found: Option<(uuid::Uuid,)> =
+            sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+                .bind(product_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Err(Error::not_found("Product not found"));
+        }
         // One upsert so two concurrent first receipts cannot both insert a
         // level row: the NULL-safe unique index (migration 028) turns the
         // second insert into an add on the existing row. The conflict target
@@ -467,7 +485,7 @@ impl InventoryService {
         .bind(variant_id)
         .bind(location_id)
         .bind(quantity)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
 
         let movement_id = uuid::Uuid::new_v4();
@@ -484,9 +502,10 @@ impl InventoryService {
         .bind(location_id)
         .bind(quantity)
         .bind(cost_per_unit)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(movement)
     }
 

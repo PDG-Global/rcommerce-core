@@ -752,3 +752,120 @@ async fn concurrent_refunds_restock_one_row() {
         "concurrent refunds must leave ONE row holding the sum"
     );
 }
+
+/// The migration's LOCK TABLE must hold concurrent writes off for the whole
+/// batch. Forced interleaving: hold the duplicate row the fold's DELETE must
+/// remove, so the migration parks mid-batch, then insert ANOTHER duplicate.
+/// With the lock the late insert queues behind the migration and eats 23505
+/// from the finished index; without it the late row commits after the
+/// DELETE's snapshot and CREATE UNIQUE INDEX fails on it.
+#[tokio::test]
+async fn migration_lock_blocks_concurrent_insert() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+
+    let inner_pool = pool.clone();
+    let outcome = tokio::spawn(async move {
+        sqlx::query("DROP INDEX IF EXISTS idx_inventory_levels_unique_nullsafe")
+            .execute(&inner_pool)
+            .await
+            .unwrap();
+        insert_level(&inner_pool, product_id, None, location_id, 2).await;
+        insert_level(&inner_pool, product_id, None, location_id, 3).await;
+
+        // Park the fold's DELETE on the newer duplicate.
+        let mut hold = inner_pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT id FROM inventory_levels \
+             WHERE product_id = $1 AND variant_id IS NULL AND location_id = $2 \
+             ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(product_id)
+        .bind(location_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+
+        let mig_pool = inner_pool.clone();
+        let migration = tokio::spawn(async move {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION_SQL))
+                .execute(&mig_pool)
+                .await
+        });
+        // Deterministic gate: wait until the migration is queued for its
+        // SHARE ROW EXCLUSIVE table lock (pg_locks shows the request as not
+        // granted behind the hold). On the no-LOCK-TABLE mutant that request
+        // never appears and the timeout falls through with the migration
+        // parked on the row lock instead — no wall-clock assumption.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks \
+                 WHERE NOT granted AND relation = 'inventory_levels'::regclass \
+                 AND mode = 'ShareRowExclusiveLock'",
+            )
+            .fetch_one(&inner_pool)
+            .await
+            .unwrap();
+            if waiting > 0 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let late_pool = inner_pool.clone();
+        let late = tokio::spawn(async move {
+            sqlx::query(
+                "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+                 VALUES ($1, $2, NULL, $3, 4, 0)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(product_id)
+            .bind(location_id)
+            .execute(&late_pool)
+            .await
+        });
+        // With the lock the late insert queues behind the migration: gate on
+        // its RowExclusiveLock request showing not granted (only this pin's
+        // migration can block table-level RowExclusive requests). Without the
+        // migration lock the insert lands immediately and the timeout falls
+        // through. The hold must be released before either can finish.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let queued: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks \
+                 WHERE NOT granted AND relation = 'inventory_levels'::regclass \
+                 AND mode = 'RowExclusiveLock'",
+            )
+            .fetch_one(&inner_pool)
+            .await
+            .unwrap();
+            if queued > 0 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        hold.commit().await.unwrap();
+        let mig_result = migration.await.unwrap();
+        let late = late.await.unwrap();
+        assert!(
+            mig_result.is_ok(),
+            "the migration must survive a concurrent insert: {mig_result:?}"
+        );
+        match late {
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {}
+            other => panic!("the late duplicate must be refused by the finished index, got: {other:?}"),
+        }
+        assert_eq!(
+            key_rows(&inner_pool, product_id, None, location_id).await,
+            (1, 5),
+            "the fold consolidates the original duplicates; the late row never lands"
+        );
+    })
+    .await;
+
+    // Whatever happened inside, leave the shared DB with the index in force.
+    run_migration(&pool).await;
+    outcome.unwrap();
+}
