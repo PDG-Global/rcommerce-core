@@ -8,7 +8,8 @@
   to the list but not the count (a paginated caller's total was too high).
   The previously dead `search` filter is wired in both: a case-insensitive
   substring match on order number or customer email, with `%`, `_` and `\`
-  matched literally (escaped ILIKE). Pinned per filter and combination
+  matched literally (escaped ILIKE); an empty term is no filter, not a
+  match-all pattern. Pinned per filter and combination
   against a real database, including the search semantics and inclusive
   date bounds.
 

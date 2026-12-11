@@ -77,7 +77,9 @@ pub struct OrderFilter {
     /// Case-insensitive substring match on `order_number` OR
     /// `customer_email`. `%`, `_` and `\` in the term are matched literally
     /// (ILIKE with backslash escaping), so a search for "100%" finds order
-    /// numbers containing "100%", not every order.
+    /// numbers containing "100%", not every order. An empty string is
+    /// treated as no filter (not as a match-all pattern), so it cannot drop
+    /// rows if either column ever becomes nullable.
     pub search: Option<String>,
 }
 
@@ -134,7 +136,10 @@ fn filter_plan(filter: &OrderFilter) -> (String, Vec<FilterBind>) {
         sql.push_str(&format!(" AND created_at <= ${idx}"));
         binds.push(FilterBind::DateTo(date_to));
     }
-    if let Some(search) = &filter.search {
+    // Empty term = no filter, not a match-all "%%" pattern (which would
+    // silently drop rows with a NULL number/email if those ever became
+    // nullable).
+    if let Some(search) = filter.search.as_deref().filter(|s| !s.is_empty()) {
         idx += 1;
         // Escape the LIKE metacharacters so the term matches literally, then
         // wrap it in % for a substring match. One placeholder reused for both

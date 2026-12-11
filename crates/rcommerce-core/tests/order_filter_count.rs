@@ -528,3 +528,51 @@ async fn search_parity_without_customer_filter() {
     };
     assert_parity(&pool, &filter, &[a], "unique search, no customer").await;
 }
+
+/// An empty search term is no filter, not a match-all "%%" pattern: it must
+/// select exactly what `search: None` selects. Today both columns are NOT
+/// NULL so "%%" would be equivalent — removing the normalization is an
+/// equivalent mutant NOW, but the contract is pinned so a future nullable
+/// column cannot quietly drop rows through an empty search box.
+#[tokio::test]
+async fn empty_search_is_no_filter() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let a = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-A"),
+        "a@flt.example",
+        "confirmed",
+        "paid",
+        "pending",
+        base,
+    )
+    .await;
+    let b = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-B"),
+        "b@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    let none = OrderFilter {
+        customer_id: Some(customer),
+        search: None,
+        ..Default::default()
+    };
+    let empty = OrderFilter {
+        customer_id: Some(customer),
+        search: Some(String::new()),
+        ..Default::default()
+    };
+    assert_parity(&pool, &none, &[a, b], "search None").await;
+    assert_parity(&pool, &empty, &[a, b], "search empty").await;
+}
