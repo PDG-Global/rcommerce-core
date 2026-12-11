@@ -449,36 +449,26 @@ impl InventoryService {
         quantity: i32,
         cost_per_unit: Option<Decimal>,
     ) -> Result<StockMovement> {
-        let updated = sqlx::query(
+        // One upsert so two concurrent first receipts cannot both insert a
+        // level row: the NULL-safe unique index (migration 028) turns the
+        // second insert into an add on the existing row. The conflict target
+        // must match the index expression exactly.
+        sqlx::query(
             r#"
-            UPDATE inventory_levels
-            SET available_quantity = available_quantity + $3,
-                updated_at = NOW()
-            WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $4
+            INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity)
+            VALUES ($1, $2, $3, $4, $5, 0)
+            ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id)
+            DO UPDATE SET available_quantity = inventory_levels.available_quantity + EXCLUDED.available_quantity,
+                          updated_at = NOW()
             "#,
         )
+        .bind(uuid::Uuid::new_v4())
         .bind(product_id)
+        .bind(variant_id)
         .bind(location_id)
         .bind(quantity)
-        .bind(variant_id)
         .execute(self.db.pool())
         .await?;
-
-        if updated.rows_affected() == 0 {
-            sqlx::query(
-                r#"
-                INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity)
-                VALUES ($1, $2, $3, $4, $5, 0)
-                "#,
-            )
-            .bind(uuid::Uuid::new_v4())
-            .bind(product_id)
-            .bind(variant_id)
-            .bind(location_id)
-            .bind(quantity)
-            .execute(self.db.pool())
-            .await?;
-        }
 
         let movement_id = uuid::Uuid::new_v4();
         let movement = sqlx::query_as::<_, StockMovement>(

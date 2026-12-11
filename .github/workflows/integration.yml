@@ -143,6 +143,7 @@ jobs:
           --test coupon_delete
           --test crypto_upgrade_compat
           --test enum_binds
+          --test inventory_levels_nullsafe
           --no-fail-fast
           -- --test-threads=1
 

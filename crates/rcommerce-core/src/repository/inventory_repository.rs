@@ -186,7 +186,21 @@ impl InventoryRepository for PostgresInventoryRepository {
         .bind(level.cost_per_unit)
         .fetch_one(&self.db)
         .await
-        .map_err(|e| Error::Other(format!("Failed to create inventory level: {}", e)))?;
+        .map_err(|e| match &e {
+            // A duplicate level is a caller error, not an internal one. Match
+            // the NULL-safe uniqueness index by name (migration 028 dropped
+            // the old 003 constraint it subsumes) so an unrelated unique
+            // violation keeps its old mapping.
+            sqlx::Error::Database(db)
+                if db.is_unique_violation()
+                    && db.constraint() == Some("idx_inventory_levels_unique_nullsafe") =>
+            {
+                Error::validation(
+                    "Inventory level already exists for this product, variant and location",
+                )
+            }
+            _ => Error::Other(format!("Failed to create inventory level: {}", e)),
+        })?;
 
         Ok(level)
     }

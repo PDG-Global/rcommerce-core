@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `inventory_levels` is now unique per (product, variant-or-none, location)
+  at the database level: migration 028 locks the table against concurrent
+  writes, folds any duplicate variant-less level rows into the oldest row
+  per key (summing available, reserved and incoming quantities, the same
+  consolidation as migration 014), drops the original
+  `UNIQUE(product_id, variant_id, location_id)` constraint — the new index
+  subsumes it, and keeping both would make upserts fail with 23505 on
+  non-NULL-variant conflicts — and adds a NULL-safe unique index on
+  `(product_id, COALESCE(variant_id, zero-uuid), location_id)`, the pattern
+  `cart_items` has used since migration 001. Stock receipts and the legacy
+  refund restock now use a single upsert on that index, so two concurrent
+  first writes add to one row instead of creating a second level row or
+  aborting, for NULL and non-NULL variants alike; a duplicate
+  `create_inventory_level` answers a validation error instead of an
+  internal one.
+
 - Optional Cloudflare Turnstile bot check on the public sign-up and contact
   forms: new `[turnstile]` config section, off by default (`enabled`,
   `secret`, `allowed_hostnames`). When enabled, `POST /auth/register` and
