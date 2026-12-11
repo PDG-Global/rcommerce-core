@@ -21,7 +21,14 @@
   `allowed_hostnames` empty (or add `example.com`); never keep `example.com`
   in production. The secret is
   server-side only and redacted from `Debug`. Login, reviews, checkout and
-  the newsletter form are unchanged.
+  the newsletter form are unchanged. **Release order:** deploy the storefront
+  build carrying `PUBLIC_TURNSTILE_SITE_KEY` **before** adding the API
+  `[turnstile]` secret, one store at a time. Reversing it (the API secret on
+  while the storefront build has no site key) refuses every sign-up and
+  contact with "Please complete the bot check and try again" and leaves no
+  widget on the page to complete. Keep a store's API check off until its
+  storefront build carries the key and any native app that posts to
+  `/auth/register` or `/contact` sends a token.
 
 - Refuse disposable / temporary-inbox e-mail domains for new customer
   addresses: `POST /auth/register`, `POST /checkout/complete`
