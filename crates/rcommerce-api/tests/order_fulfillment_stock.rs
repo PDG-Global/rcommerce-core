@@ -553,6 +553,10 @@ async fn refund_races_fulfilment_shared_products_no_deadlock() {
             while waits().await < 1 && std::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            assert!(
+                waits().await >= 1,
+                "staging gate timed out: refund not queued on the held level row — the race below would not be forced"
+            );
             let (s2, fo) = (state.clone(), fulfil_order);
             let ff = tokio::spawn(async move {
                 create_fulfillment(
@@ -570,6 +574,10 @@ async fn refund_races_fulfilment_shared_products_no_deadlock() {
             while waits().await < 2 && std::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            assert!(
+                waits().await >= 2,
+                "staging gate timed out: fulfilment not queued behind the refund — the race below would not be forced"
+            );
             hold.commit().await.unwrap();
 
             let rr = rf.await.unwrap();
@@ -594,6 +602,185 @@ async fn refund_races_fulfilment_shared_products_no_deadlock() {
                 (9, 0),
                 "{scenario} #{iteration} hi"
             );
+        }
+    }
+}
+
+/// #128 review (Maya Y3/Y4): the within-PRODUCT sort order was unpinned —
+/// sorting the refund's merged pass by product only (Y3) or with variant
+/// NULLs FIRST (Y4) passed every suite but deadlocked 20/20 on same-product
+/// NULL+variant shapes, because the old pins only used NULL-variant lines on
+/// DIFFERENT products. Shape (Maya's probe127d): refund = committed
+/// reservation on (P, NULL) + legacy line (P, V), NULL item inserted first;
+/// fulfilment = reservations on (P, V) and (P, NULL). The fixed pass takes
+/// V first (NULLs last, matching every fulfilment ORDER BY); Y3/Y4 take NULL
+/// first and cycle with the fulfilment's sorted pass. Staging: hold the NULL
+/// level row; refund first, fulfilment second; pg_locks wait gates.
+#[tokio::test]
+async fn refund_races_fulfilment_same_product_null_variant_no_deadlock() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let mut payment_service = PaymentService::new("mock".to_string());
+    payment_service.register_gateway("mock".to_string(), Box::new(MockPaymentGateway::new()));
+    let state = test_app_state(pool.clone(), payment_service).await;
+
+    for iteration in 0..2 {
+        let customer_id = Uuid::new_v4();
+        let product_id = Uuid::new_v4();
+        let variant_id = Uuid::new_v4();
+        let refund_order = Uuid::new_v4();
+        let fulfil_order = Uuid::new_v4();
+        sqlx::query("INSERT INTO customers (id, email, first_name, last_name, currency) VALUES ($1, $2, 'Race', 'Buyer', 'USD')")
+            .bind(customer_id)
+            .bind(format!("sp-race-{customer_id}@example.com"))
+            .execute(&pool).await.unwrap();
+        let location_id: Uuid = match sqlx::query_scalar(
+            "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        {
+            Some(id) => id,
+            None => {
+                let id = Uuid::new_v4();
+                sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'SP Race WH', $2)")
+                    .bind(id)
+                    .bind(format!("SPR-{}", &id.to_string()[..8]))
+                    .execute(&pool).await.unwrap();
+                id
+            }
+        };
+        sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, 'SP Race', $2, 10, 10)")
+            .bind(product_id).bind(format!("sp-race-{product_id}"))
+            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO product_variants (id, product_id, title, price) VALUES ($1, $2, 'V', 10)",
+        )
+        .bind(variant_id)
+        .bind(product_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for oid in [fulfil_order, refund_order] {
+            sqlx::query("INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) VALUES ($1, $2, $3, 'sp@example.com', 'USD', 20, 20, 'confirmed', 'paid', 'pending')")
+                .bind(oid).bind(format!("SPR-{oid}")).bind(customer_id)
+                .execute(&pool).await.unwrap();
+        }
+        // Refund items: NULL first (created_at order opposes the sorted pass).
+        for (i, var) in [None, Some(variant_id)].into_iter().enumerate() {
+            sqlx::query("INSERT INTO order_items (order_id, product_id, variant_id, title, quantity, price, total, pack_size, created_at) VALUES ($1, $2, $3, 'SP item', 1, 10, 10, 1, NOW() - $4::interval)")
+                .bind(refund_order).bind(product_id).bind(var)
+                .bind(format!("{} seconds", 10 - i))
+                .execute(&pool).await.unwrap();
+        }
+        // Fulfil items: both keys.
+        for var in [Some(variant_id), None] {
+            sqlx::query("INSERT INTO order_items (order_id, product_id, variant_id, title, quantity, price, total, pack_size) VALUES ($1, $2, $3, 'SP item', 1, 10, 10, 1)")
+                .bind(fulfil_order).bind(product_id).bind(var)
+                .execute(&pool).await.unwrap();
+        }
+        // Refund: reservation on the NULL key ONLY (the V line is legacy).
+        sqlx::query("INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) VALUES ($1, $2, NULL, $3, $4, 1, 'committed', NOW() + INTERVAL '30 minutes')")
+            .bind(Uuid::new_v4()).bind(product_id).bind(location_id).bind(refund_order)
+            .execute(&pool).await.unwrap();
+        // Fulfil: reservations on BOTH keys, V seeded first.
+        for var in [Some(variant_id), None] {
+            sqlx::query("INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) VALUES ($1, $2, $3, $4, $5, 1, 'committed', NOW() + INTERVAL '30 minutes')")
+                .bind(Uuid::new_v4()).bind(product_id).bind(var).bind(location_id).bind(fulfil_order)
+                .execute(&pool).await.unwrap();
+        }
+        // Level rows: NULL key res 2 (refund + fulfil claims), V key res 1
+        // (fulfil claim; the refund's V line is legacy, never reserved).
+        for (var, res) in [(None, 2i32), (Some(variant_id), 1)] {
+            sqlx::query("INSERT INTO inventory_levels (product_id, variant_id, location_id, available_quantity, reserved_quantity) VALUES ($1, $2, $3, 8, $4)")
+                .bind(product_id).bind(var).bind(location_id).bind(res)
+                .execute(&pool).await.unwrap();
+        }
+        let payment_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO payments (id, order_id, amount, currency, status, gateway, gateway_payment_id) VALUES ($1, $2, 20, 'USD', 'refunded', 'mock', $3)")
+            .bind(payment_id).bind(refund_order).bind(format!("intent_spr_{refund_order}"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO refunds (id, payment_id, order_id, amount, currency, reason, status, gateway_refund_id, settled_at, created_at, updated_at) VALUES ($1, $2, $3, 20, 'USD', 'race', 'refunded', $4, NOW(), NOW(), NOW())")
+            .bind(Uuid::new_v4()).bind(payment_id).bind(refund_order).bind(format!("refund_spr_{refund_order}"))
+            .execute(&pool).await.unwrap();
+
+        // Stage: hold the NULL level row (sorts LAST); refund first.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE")
+            .bind(product_id).bind(location_id)
+            .execute(&mut *hold).await.unwrap();
+        let svc = state.order_service.clone();
+        let rf = tokio::spawn(async move { svc.reconcile_order_refund(refund_order).await });
+        let waits = || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+                 AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.query ILIKE '%inventory_levels%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            n
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waits().await < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            waits().await >= 1,
+            "staging gate timed out: refund not queued on the held NULL row #{iteration}"
+        );
+        let (s2, fo) = (state.clone(), fulfil_order);
+        let ff = tokio::spawn(async move {
+            create_fulfillment(
+                State(s2),
+                Extension(admin()),
+                axum::extract::Path(fo),
+                Json(CreateFulfillmentRequest {
+                    carrier: "dhl".to_string(),
+                    tracking_number: "1234567890".to_string(),
+                }),
+            )
+            .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waits().await < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            waits().await >= 2,
+            "staging gate timed out: fulfilment not queued behind the refund #{iteration}"
+        );
+        hold.commit().await.unwrap();
+
+        let rr = rf.await.unwrap();
+        let fr = ff.await.unwrap();
+        assert!(
+            matches!(rr, Ok(true)),
+            "refund deadlocked (same-product #{iteration}): {rr:?}"
+        );
+        assert!(
+            fr.is_ok(),
+            "fulfilment deadlocked (same-product #{iteration}): {fr:?}"
+        );
+        assert_eq!(fr.unwrap().0, axum::http::StatusCode::CREATED);
+        // Both keys: refund restocks its NULL claim (+1), fulfilment ends both
+        // of its claims; reserved back to 0 everywhere.
+        for (var, label) in [(None, "NULL"), (Some(variant_id), "V")] {
+            let row: (i32, i32) = sqlx::query_as(
+                "SELECT available_quantity, reserved_quantity FROM inventory_levels \
+                 WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $3",
+            )
+            .bind(product_id)
+            .bind(location_id)
+            .bind(var)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row, (9, 0), "same-product #{iteration} {label} key");
         }
     }
 }

@@ -1012,9 +1012,14 @@ impl OrderService {
             return Ok(false);
         }
 
-        // Release every committed reservation for the order once, each with its
-        // own quantity (an order can have several lines for the same product and
-        // variant). The products bump and the stock movement are recorded HERE,
+        // Release every committed OR ACTIVE reservation for the order once,
+        // each with its own quantity (an order can have several lines for the
+        // same product and variant). ACTIVE holds are released too (#128): the
+        // walk only runs for a fully-refunded order, so a remaining hold must
+        // not survive the refund — and releasing it under the walk's row lock
+        // closes the commit-during-refund race (a commit racing the refund
+        // either precedes the snapshot, so the release restocks it, or follows
+        // the flip to released, so commit's status='active' guard no-ops). The products bump and the stock movement are recorded HERE,
         // per released reservation, so they stay consistent with the levels
         // restock even when two lines share a product and only one carries a
         // reservation. Track which product/variant keys have any reservation row.
@@ -1041,7 +1046,7 @@ impl OrderService {
         lock_ids.sort_unstable();
         lock_ids.dedup();
         for product_id in lock_ids {
-            sqlx::query("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+            sqlx::query("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(product_id)
                 .fetch_optional(&mut *transaction)
                 .await?;
@@ -1065,7 +1070,13 @@ impl OrderService {
         }
         let mut actions: Vec<RestockAction> = order_reservations
             .into_iter()
-            .filter(|r| r.status == crate::inventory::ReservationStatus::Committed)
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    crate::inventory::ReservationStatus::Committed
+                        | crate::inventory::ReservationStatus::Active
+                )
+            })
             .map(RestockAction::Release)
             .chain(items.into_iter().map(RestockAction::Legacy))
             .collect();

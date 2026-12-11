@@ -460,7 +460,7 @@ impl InventoryService {
         // movement record atomic. A deleted product fails not_found (its
         // level rows cascade-deleted with it).
         let found: Option<(uuid::Uuid,)> =
-            sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+            sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(product_id)
                 .fetch_optional(&mut *tx)
                 .await?;
