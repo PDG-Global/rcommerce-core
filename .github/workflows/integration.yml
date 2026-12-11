@@ -144,6 +144,7 @@ jobs:
           --test crypto_upgrade_compat
           --test enum_binds
           --test inventory_levels_nullsafe
+          --test inventory_levels_serialization
           --no-fail-fast
           -- --test-threads=1
 

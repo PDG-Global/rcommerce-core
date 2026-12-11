@@ -194,9 +194,9 @@ async fn default_location_id_tx(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) 
 /// The level row is locked FOR UPDATE before the sum: a racing commit either
 /// fully precedes this write or applies its delta after it (it flips the
 /// reservation status last in its own transaction), so available + reserved
-/// stays consistent either way. NULL-variant rows need IS NOT DISTINCT FROM:
-/// the unique index treats NULLs as distinct, so ON CONFLICT cannot match
-/// them (same pattern as the Woo importer's level write).
+/// stays consistent either way. NULL-variant rows are matched with
+/// IS NOT DISTINCT FROM; migration 028's NULL-safe unique index additionally
+/// rejects duplicate keys at the database level.
 async fn set_level_on_hand_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     product_id: Uuid,
@@ -216,70 +216,109 @@ async fn set_level_on_hand_tx(
 /// locked FOR UPDATE before the sum: a racing commit either fully precedes
 /// this write or applies its delta after it, so available + reserved stays
 /// consistent either way.
-pub(crate) async fn set_level_on_hand_at_tx(
+///
+/// The PRODUCT row is locked first (#124): every writer that touches both
+/// products and levels (product create/update, admin stock edit, refund
+/// restock, receipts, this helper) takes product→level order, and multi-key
+/// writers take level rows in one sorted order, so these writers cannot form
+/// a lock-order cycle among themselves. Two concurrent first imports queue
+/// on the product row — the loser waits, then derives from the winner's
+/// committed row instead of failing 23505. A deleted product fails not_found (its level
+/// rows cascade-deleted with it). Public so integration tests can pin the
+/// real importer write (#125).
+pub async fn set_level_on_hand_at_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     product_id: Uuid,
     variant_id: Option<Uuid>,
     location_id: Uuid,
     on_hand: i32,
 ) -> Result<()> {
-    let existing: Option<(i32,)> = sqlx::query_as(
-        "SELECT reserved_quantity FROM inventory_levels \
-         WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $3 \
-         FOR UPDATE",
-    )
-    .bind(product_id)
-    .bind(variant_id)
-    .bind(location_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    match existing {
-        Some(_) => {
-            let committed_sum: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(quantity), 0) FROM stock_reservations \
-                 WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 \
-                 AND location_id = $3 AND status = 'committed'",
-            )
-            .bind(product_id)
-            .bind(variant_id)
-            .bind(location_id)
-            .fetch_one(&mut **tx)
-            .await?;
-            let committed = i32::try_from(committed_sum).map_err(|_| {
-                Error::internal("Committed reservation sum out of range for a stock write")
-            })?;
-            let available = on_hand.checked_sub(committed).ok_or_else(|| {
-                Error::internal("Inventory quantity out of range for the committed claim")
-            })?;
-            sqlx::query(
-                "UPDATE inventory_levels \
-                 SET available_quantity = $1, reserved_quantity = $2, updated_at = NOW() \
-                 WHERE product_id = $3 AND variant_id IS NOT DISTINCT FROM $4 AND location_id = $5",
-            )
-            .bind(available)
-            .bind(committed)
-            .bind(product_id)
-            .bind(variant_id)
-            .bind(location_id)
-            .execute(&mut **tx)
-            .await?;
-        }
-        None => {
-            sqlx::query(
-                "INSERT INTO inventory_levels \
-                 (id, product_id, variant_id, location_id, available_quantity, reserved_quantity, incoming_quantity) \
-                 VALUES ($1, $2, $3, $4, $5, 0, 0)",
-            )
-            .bind(Uuid::new_v4())
-            .bind(product_id)
-            .bind(variant_id)
-            .bind(location_id)
-            .bind(on_hand)
-            .execute(&mut **tx)
-            .await?;
+    lock_product(tx, product_id).await?;
+    // A legitimate race (a reservation commit creating the row between the
+    // SELECT and the INSERT) resolves on the first re-read: the INSERT's
+    // conflict wait already outlived the racer's transaction. Bound the
+    // retries so pathological data fails fast instead of spinning while
+    // holding the product lock (which would block checkout on it): a
+    // hand-made row whose variant_id is the literal nil UUID collides on
+    // the index's COALESCE expression but never matches the
+    // IS NOT DISTINCT FROM re-read.
+    for _attempt in 0..3 {
+        let existing: Option<(i32,)> = sqlx::query_as(
+            "SELECT reserved_quantity FROM inventory_levels \
+             WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $3 \
+             FOR UPDATE",
+        )
+        .bind(product_id)
+        .bind(variant_id)
+        .bind(location_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        match existing {
+            Some(_) => {
+                let committed_sum: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(quantity), 0) FROM stock_reservations \
+                     WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 \
+                     AND location_id = $3 AND status = 'committed'",
+                )
+                .bind(product_id)
+                .bind(variant_id)
+                .bind(location_id)
+                .fetch_one(&mut **tx)
+                .await?;
+                let committed = i32::try_from(committed_sum).map_err(|_| {
+                    Error::internal("Committed reservation sum out of range for a stock write")
+                })?;
+                let available = on_hand.checked_sub(committed).ok_or_else(|| {
+                    Error::internal("Inventory quantity out of range for the committed claim")
+                })?;
+                sqlx::query(
+                    "UPDATE inventory_levels \
+                     SET available_quantity = $1, reserved_quantity = $2, updated_at = NOW() \
+                     WHERE product_id = $3 AND variant_id IS NOT DISTINCT FROM $4 AND location_id = $5",
+                )
+                .bind(available)
+                .bind(committed)
+                .bind(product_id)
+                .bind(variant_id)
+                .bind(location_id)
+                .execute(&mut **tx)
+                .await?;
+                return Ok(());
+            }
+            None => {
+                // Reservation commits take no product lock and can create
+                // the row between the SELECT and this INSERT (receipts and
+                // refunds lock the product first like this path does). DO
+                // NOTHING + a re-read under the row lock keeps the
+                // absolute-SET semantics without a 23505 failure; the
+                // NULL-safe conflict target must match migration 028's index
+                // expression exactly.
+                let inserted = sqlx::query(
+                    "INSERT INTO inventory_levels \
+                     (id, product_id, variant_id, location_id, available_quantity, reserved_quantity, incoming_quantity) \
+                     VALUES ($1, $2, $3, $4, $5, 0, 0) \
+                     ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id) \
+                     DO NOTHING",
+                )
+                .bind(Uuid::new_v4())
+                .bind(product_id)
+                .bind(variant_id)
+                .bind(location_id)
+                .bind(on_hand)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+                if inserted == 1 {
+                    return Ok(());
+                }
+                // A racing writer created the row: loop to lock it and derive
+                // from the committed claims like any existing row.
+            }
         }
     }
-    Ok(())
+    Err(Error::internal(format!(
+        "inventory level write for product {product_id} keeps colliding on the unique index          without a matching row (a literal nil-UUID variant_id row can cause this)"
+    )))
 }
 
 /// Refuse a variant whose set of (option, value) pairs duplicates another
@@ -580,11 +619,11 @@ impl PostgresProductRepository {
         query_builder = query_builder.bind(id);
 
         let mut tx = self.db.pool().begin().await?;
-        // Serialize stock writers on the product row BEFORE the level write:
-        // the unique index treats NULL variant_ids as distinct, so it cannot
-        // stop two concurrent check-then-insert writes of the same level row
-        // (migration 014 cleaned up such duplicates). The product lock makes
-        // the check-then-insert atomic, as on the variant paths.
+        // Serialize stock writers on the product row BEFORE the level write
+        // (uniform product->level order, #124): the lock makes the
+        // check-then-insert atomic against the other product-first writers
+        // (refund restock, receipts, imports), and the level-row lock below
+        // keeps the absolute SET safe against reservation commits.
         lock_product(&mut tx, id).await?;
         let product = query_builder.fetch_one(&mut *tx).await?;
         // A stock write must reach inventory_levels in the same transaction:

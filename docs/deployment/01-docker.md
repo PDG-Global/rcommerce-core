@@ -674,6 +674,27 @@ docker stats
 docker-compose down --volumes --remove-orphans
 ```
 
+### Schema migration rollback
+
+Migrations are forward-only; there are no down migrations. Rolling back only
+the application binary is safe for migration 028 (the `inventory_levels`
+NULL-safe unique index): pre-028 code runs against the new schema (verified
+against the core CI suite list). To undo 028 itself, take a backup first,
+then run in ONE transaction:
+
+```sql
+BEGIN;
+DROP INDEX IF EXISTS idx_inventory_levels_unique_nullsafe;
+ALTER TABLE inventory_levels ADD CONSTRAINT
+  inventory_levels_product_id_variant_id_location_id_key
+  UNIQUE (product_id, variant_id, location_id);
+DELETE FROM _migrations WHERE version = 28;
+COMMIT;
+```
+
+While the index was in force no NULL-variant duplicate rows could appear,
+so restoring the original constraint is safe.
+
 ## Health Monitoring
 
 ### Application Health

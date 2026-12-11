@@ -1,0 +1,723 @@
+//! Pins for cross-writer serialization on inventory_levels (#124): every
+//! writer that touches both products and levels takes the PRODUCT row lock
+//! first (product write path, admin stock edit, refund restock, stock
+//! receipts, the shared level helper the Woo importer uses); refunds lock
+//! several products in sorted order. Reservation-only writers
+//! (commit/release/fulfil) take no product lock, every multi-reservation
+//! loop locks level rows in the SELECT's ORDER BY (product_id, variant_id,
+//! location_id, id), and the refund walks its reservation AND legacy-
+//! fallback keys in one sorted pass, so two orders sharing products cannot
+//! take level rows in opposite orders. Concurrent first writes queue instead of racing; the
+//! helper's insert is additionally DO NOTHING + re-read as defense-in-depth
+//! for its public contract (reservation commits still take no product lock).
+//!
+//! These tests require PostgreSQL. Point `TEST_DATABASE_URL` at a scratch
+//! database (default `postgres://postgres@localhost:5432/rcommerce_scratch`);
+//! unreachable database => the tests skip gracefully (or fail, in CI; see
+//! `rcommerce_core::skip_db_test`).
+use async_trait::async_trait;
+use chrono::Utc;
+use rcommerce_core::{
+    inventory::{InventoryConfig, InventoryService},
+    order::{lifecycle::OrderEventDispatcher, OrderService},
+    payment::{
+        CreatePaymentRequest, Payment, PaymentGateway, PaymentSession, Refund, RefundStatus,
+        WebhookEvent,
+    },
+    repository::{postgres::product_repository::set_level_on_hand_at_tx, Database},
+    Error, Result,
+};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+use std::sync::Arc;
+use tokio::sync::{Barrier, Mutex};
+use uuid::Uuid;
+
+/// Serialize this file's tests: several hold product-row locks on the shared
+/// scratch DB while other writers queue behind them.
+static FILE_LOCK: Mutex<()> = Mutex::const_new(());
+
+fn test_db_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string())
+}
+
+async fn pool() -> Option<PgPool> {
+    let url = test_db_url();
+    let pool = match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            rcommerce_core::skip_db_test(format!(
+                "levels-serialization tests: cannot connect to {url}: {e}"
+            ));
+            return None;
+        }
+    };
+    if let Err(e) = rcommerce_core::ensure_test_migrations(&pool).await {
+        rcommerce_core::skip_db_test(format!("levels-serialization tests: migration failed: {e}"));
+        return None;
+    }
+    Some(pool)
+}
+
+/// Seed a product and a location with NO level row.
+async fn seed(pool: &PgPool) -> (Uuid, Uuid) {
+    let product_id = Uuid::new_v4();
+    let location_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, 'Serial Test', $2, 10, 0)")
+        .bind(product_id)
+        .bind(format!("serial-{product_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'Serial WH', $2)")
+        .bind(location_id)
+        .bind(format!("SER-{}", &location_id.to_string()[..8]))
+        .execute(pool)
+        .await
+        .unwrap();
+    (product_id, location_id)
+}
+
+async fn insert_level(pool: &PgPool, product_id: Uuid, location_id: Uuid, available: i32) {
+    sqlx::query(
+        "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+         VALUES ($1, $2, NULL, $3, $4, 0)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(product_id)
+    .bind(location_id)
+    .bind(available)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// (row count, available sum, reserved sum) for the NULL-variant key.
+async fn key_rows(pool: &PgPool, product_id: Uuid, location_id: Uuid) -> (i64, i64, i64) {
+    sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT COUNT(*), COALESCE(SUM(available_quantity), 0), COALESCE(SUM(reserved_quantity), 0) \
+         FROM inventory_levels WHERE product_id = $1 AND variant_id IS NULL AND location_id = $2",
+    )
+    .bind(product_id)
+    .bind(location_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// One absolute stock SET through the REAL shared helper, in its own tx.
+async fn stock_set(pool: &PgPool, product_id: Uuid, location_id: Uuid, on_hand: i32) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    set_level_on_hand_at_tx(&mut tx, product_id, None, location_id, on_hand).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A minimal order + one reservation row in the given status/location.
+async fn seed_reservation(
+    pool: &PgPool,
+    product_id: Uuid,
+    location_id: Uuid,
+    quantity: i32,
+    status: &str,
+) -> Uuid {
+    let order_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) \
+         VALUES ($1, $2, 'serial@example.com', 'USD', 40, 40, 'confirmed', 'paid', 'pending')",
+    )
+    .bind(order_id)
+    .bind(format!("SERRES-{order_id}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    let reservation_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) \
+         VALUES ($1, $2, NULL, $3, $4, $5, $6::reservation_status, NOW() + INTERVAL '1 hour')",
+    )
+    .bind(reservation_id)
+    .bind(product_id)
+    .bind(location_id)
+    .bind(order_id)
+    .bind(quantity)
+    .bind(status)
+    .execute(pool)
+    .await
+    .unwrap();
+    reservation_id
+}
+
+/// Minimal gateway: refunds succeed, everything else is unexpected.
+struct RefundGateway;
+
+#[async_trait]
+impl PaymentGateway for RefundGateway {
+    fn id(&self) -> &'static str {
+        "serial-refund"
+    }
+    fn name(&self) -> &'static str {
+        "Serial Refund Gateway"
+    }
+    async fn create_payment(&self, _request: CreatePaymentRequest) -> Result<PaymentSession> {
+        Err(Error::payment_error("unexpected create call"))
+    }
+    async fn confirm_payment(&self, _payment_id: &str) -> Result<Payment> {
+        Err(Error::payment_error("unexpected confirm call"))
+    }
+    async fn capture_payment(
+        &self,
+        _payment_id: &str,
+        _amount: Option<Decimal>,
+    ) -> Result<Payment> {
+        Err(Error::payment_error("unexpected capture call"))
+    }
+    async fn refund_payment(
+        &self,
+        payment_id: &str,
+        amount: Option<Decimal>,
+        reason: &str,
+    ) -> Result<Refund> {
+        Ok(Refund {
+            id: format!("refund_{}", Uuid::new_v4()),
+            payment_id: payment_id.to_string(),
+            amount: amount.unwrap_or(Decimal::new(100, 0)),
+            currency: "USD".to_string(),
+            status: RefundStatus::Succeeded,
+            reason: reason.to_string(),
+            created_at: Utc::now(),
+        })
+    }
+    async fn get_payment(&self, _payment_id: &str) -> Result<Payment> {
+        Err(Error::payment_error("unexpected get call"))
+    }
+    async fn handle_webhook(&self, _payload: &[u8], _signature: &str) -> Result<WebhookEvent> {
+        Err(Error::payment_error("unexpected webhook call"))
+    }
+}
+
+fn refund_service(pool: &PgPool) -> OrderService {
+    let gateway: Arc<dyn PaymentGateway> = Arc::new(RefundGateway);
+    let resolver = Arc::new(move |_gateway: &str| -> Option<Arc<dyn PaymentGateway>> {
+        Some(Arc::clone(&gateway))
+    });
+    OrderService::new(
+        Database::new(pool.clone()),
+        Box::new(RefundGateway),
+        InventoryService::new(Database::new(pool.clone()), InventoryConfig::default()),
+        OrderEventDispatcher::new(),
+    )
+    .with_payment_gateway_resolver(resolver)
+}
+
+/// The location the refund path restocks to (first active, oldest first).
+async fn default_location(pool: &PgPool) -> Uuid {
+    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    {
+        return id;
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'Serial Default', $2)",
+    )
+    .bind(id)
+    .bind(format!("SED-{}", &id.to_string()[..8]))
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// A paid order with NO reservation rows: its refund restocks through the
+/// legacy fallback. `quantity` units of `product_id`, pack size 1.
+async fn seed_refund_order(pool: &PgPool, product_id: Uuid, quantity: i32) -> Uuid {
+    let order_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) \
+         VALUES ($1, $2, 'serial@example.com', 'USD', 100, 100, 'confirmed', 'paid', 'pending')",
+    )
+    .bind(order_id)
+    .bind(format!("SERREF-{order_id}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO order_items (order_id, product_id, title, quantity, price, total, pack_size) \
+         VALUES ($1, $2, 'Serial Item', $3, 10, 100, 1)",
+    )
+    .bind(order_id)
+    .bind(product_id)
+    .bind(quantity)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO payments (id, order_id, amount, currency, status, gateway, gateway_payment_id) \
+         VALUES ($1, $2, 100, 'USD', 'paid', 'serial-refund', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(order_id)
+    .bind(format!("intent_{order_id}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    order_id
+}
+
+/// Two (and every 5th iteration three) concurrent FIRST imports through the
+/// shared helper must all succeed and leave one row: the product-row lock
+/// queues them, the loser derives from the winner's committed row. With the
+/// lock removed AND a plain INSERT, losers fail 23505.
+#[tokio::test]
+async fn concurrent_first_imports_one_row() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+
+    for iteration in 0..30 {
+        let (product_id, location_id) = seed(&pool).await;
+        let values: &[i32] = if iteration % 5 == 0 {
+            &[5, 7, 9]
+        } else {
+            &[5, 7]
+        };
+        let barrier = Arc::new(Barrier::new(values.len()));
+        let mut handles = Vec::new();
+        for &on_hand in values {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                stock_set(&pool, product_id, location_id, on_hand).await
+            }));
+        }
+        for handle in handles {
+            handle
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("first import failed on iteration {iteration}: {e}"));
+        }
+        let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+        assert_eq!(count, 1, "iteration {iteration}: one row");
+        assert_eq!(reserved, 0, "no committed claims exist");
+        assert!(
+            values.contains(&(available as i32)),
+            "iteration {iteration}: available {available} must be one of the SET values {values:?}"
+        );
+    }
+}
+
+/// A refund restock racing an absolute stock SET on a MISSING level row must
+/// not deadlock: both take the product lock first. The overlap is forced —
+/// a held product-row lock parks both writers, and on release the unfixed
+/// refund (level→product) deadlocks against the SET (product→level): one
+/// gets 40P01. With the pre-lock both queue cleanly and both succeed.
+#[tokio::test]
+async fn refund_races_stock_set_missing_row() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+
+    for iteration in 0..10 {
+        let location_id = default_location(&pool).await;
+        let (product_id, _) = seed(&pool).await;
+        let order_id = seed_refund_order(&pool, product_id, 2).await;
+
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+            .bind(product_id)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+
+        let pool_r = pool.clone();
+        let refund = tokio::spawn(async move {
+            refund_service(&pool_r)
+                .refund_order(order_id, None, "serial race".to_string())
+                .await
+        });
+        let pool_s = pool.clone();
+        let set =
+            tokio::spawn(async move { stock_set(&pool_s, product_id, location_id, 10).await });
+
+        // Both writers reach their first lock while the product row is held.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        hold.commit().await.unwrap();
+
+        refund
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("refund deadlocked/failed on iteration {iteration}: {e}"));
+        set.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("stock set failed on iteration {iteration}: {e}"));
+
+        let (count, available, _) = key_rows(&pool, product_id, location_id).await;
+        assert_eq!(count, 1, "iteration {iteration}: one row");
+        // SET-then-restock: 10 + 2 = 12; restock-then-SET: 10 (absolute).
+        assert!(
+            available == 10 || available == 12,
+            "iteration {iteration}: unexpected available {available}"
+        );
+    }
+}
+
+/// Two refunds sharing TWO products (item order reversed between the orders)
+/// must not deadlock each other: the pre-lock takes product rows in sorted
+/// order, so both refunds lock in the same sequence.
+#[tokio::test]
+async fn concurrent_refunds_shared_products_no_deadlock() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let location_id = default_location(&pool).await;
+
+    for iteration in 0..15 {
+        let (product_a, _) = seed(&pool).await;
+        let (product_b, _) = seed(&pool).await;
+        let order_1 = seed_refund_order(&pool, product_a, 1).await;
+        sqlx::query(
+            "INSERT INTO order_items (order_id, product_id, title, quantity, price, total, pack_size) \
+             VALUES ($1, $2, 'Serial Item B', 1, 10, 10, 1)",
+        )
+        .bind(order_1)
+        .bind(product_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let order_2 = seed_refund_order(&pool, product_b, 1).await;
+        sqlx::query(
+            "INSERT INTO order_items (order_id, product_id, title, quantity, price, total, pack_size) \
+             VALUES ($1, $2, 'Serial Item A', 1, 10, 10, 1)",
+        )
+        .bind(order_2)
+        .bind(product_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for order_id in [order_1, order_2] {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let service = refund_service(&pool);
+                barrier.wait().await;
+                service
+                    .refund_order(order_id, None, "serial shared".to_string())
+                    .await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap_or_else(|e| {
+                panic!("shared-product refund failed on iteration {iteration}: {e}")
+            });
+        }
+        for product_id in [product_a, product_b] {
+            let (count, available, _) = key_rows(&pool, product_id, location_id).await;
+            assert_eq!(count, 1, "iteration {iteration}: one row per product");
+            assert_eq!(available, 2, "each product restocked once per order");
+        }
+    }
+}
+
+/// The committed sum is per LOCATION: claims at another location must not be
+/// subtracted from this location's SET (mutant: drop the location filter).
+#[tokio::test]
+async fn multi_location_committed_sum() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_1) = seed(&pool).await;
+    let (_, location_2) = seed(&pool).await;
+    insert_level(&pool, product_id, location_1, 20).await;
+    insert_level(&pool, product_id, location_2, 30).await;
+    seed_reservation(&pool, product_id, location_1, 4, "committed").await;
+    seed_reservation(&pool, product_id, location_2, 6, "committed").await;
+
+    stock_set(&pool, product_id, location_1, 10).await.unwrap();
+
+    assert_eq!(
+        key_rows(&pool, product_id, location_1).await,
+        (1, 6, 4),
+        "available = 10 − 4 (this location's claim only), reserved healed to 4"
+    );
+    assert_eq!(
+        key_rows(&pool, product_id, location_2).await,
+        (1, 30, 0),
+        "the other location's row is untouched"
+    );
+}
+
+/// ACTIVE holds are not subtracted: only committed claims reduce available
+/// (mutant: include active holds in the sum).
+#[tokio::test]
+async fn active_holds_not_subtracted() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    insert_level(&pool, product_id, location_id, 20).await;
+    seed_reservation(&pool, product_id, location_id, 3, "active").await;
+    seed_reservation(&pool, product_id, location_id, 2, "committed").await;
+
+    stock_set(&pool, product_id, location_id, 10).await.unwrap();
+
+    assert_eq!(
+        key_rows(&pool, product_id, location_id).await,
+        (1, 8, 2),
+        "available = 10 − 2 committed; the active hold of 3 is not a claim"
+    );
+}
+
+/// An absolute SET racing a reservation COMMIT converges: both orders give
+/// available = on_hand − committed, reserved = committed. The level-row
+/// FOR UPDATE is what makes the sum safe (mutant: remove it → lost claim).
+#[tokio::test]
+async fn set_races_commit_converges() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+
+    for iteration in 0..30 {
+        let (product_id, location_id) = seed(&pool).await;
+        insert_level(&pool, product_id, location_id, 10).await;
+        let reservation_id = seed_reservation(&pool, product_id, location_id, 3, "active").await;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let pool_s = pool.clone();
+        let barrier_s = Arc::clone(&barrier);
+        let set = tokio::spawn(async move {
+            barrier_s.wait().await;
+            stock_set(&pool_s, product_id, location_id, 10).await
+        });
+        let pool_c = pool.clone();
+        let commit = tokio::spawn(async move {
+            let service = InventoryService::new(Database::new(pool_c), InventoryConfig::default());
+            barrier.wait().await;
+            service.commit_reservation(reservation_id).await
+        });
+
+        set.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("SET failed on iteration {iteration}: {e}"));
+        assert!(
+            commit
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("commit failed on iteration {iteration}: {e}")),
+            "the active reservation must commit"
+        );
+        assert_eq!(
+            key_rows(&pool, product_id, location_id).await,
+            (1, 7, 3),
+            "iteration {iteration}: available = 10 − 3, reserved = 3, whichever order won"
+        );
+    }
+}
+
+/// A stock RECEIPT racing the helper's FIRST insert: both are product-first
+/// since #124 (the receipt's product lock also closes the FK KEY SHARE edge
+/// its level/movement INSERTs would otherwise open against a product-lock
+/// holder). One row, available in {SET, SET+receipt}; removing either
+/// product lock deadlocks this pair.
+#[tokio::test]
+async fn receipt_races_import_first_insert() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+
+    for iteration in 0..50 {
+        let (product_id, location_id) = seed(&pool).await;
+        let barrier = Arc::new(Barrier::new(2));
+        let pool_r = pool.clone();
+        let barrier_r = Arc::clone(&barrier);
+        let receipt = tokio::spawn(async move {
+            let service = InventoryService::new(Database::new(pool_r), InventoryConfig::default());
+            barrier_r.wait().await;
+            service
+                .receive_stock_for_variant(product_id, None, location_id, 3, None)
+                .await
+        });
+        let pool_s = pool.clone();
+        let set = tokio::spawn(async move {
+            barrier.wait().await;
+            stock_set(&pool_s, product_id, location_id, 7).await
+        });
+
+        receipt
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("receipt failed on iteration {iteration}: {e}"));
+        set.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("SET failed on iteration {iteration}: {e}"));
+        let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+        assert_eq!(count, 1, "iteration {iteration}: one row");
+        assert_eq!(reserved, 0);
+        // SET-then-receipt: 7 + 3 = 10; receipt-then-SET: 7 (absolute).
+        assert!(
+            available == 7 || available == 10,
+            "iteration {iteration}: unexpected available {available}"
+        );
+    }
+}
+
+/// The helper must hold the PRODUCT lock across its first insert: the level
+/// INSERT's FK check takes KEY SHARE on products, so an unlocked helper can
+/// park mid-insert (speculative level row held) behind a refund's product
+/// lock while the refund's restock waits on that very row — a cycle. Staged
+/// overlap forces it: the refund queues on the held product lock FIRST, the
+/// SET starts second and reaches its insert while the refund still waits.
+/// With the helper's product lock the SET simply queues behind the refund;
+/// without it one writer dies with 40P01.
+#[tokio::test]
+async fn set_inserts_behind_refund_product_lock() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+
+    for iteration in 0..10 {
+        let location_id = default_location(&pool).await;
+        let (product_id, _) = seed(&pool).await;
+        let order_id = seed_refund_order(&pool, product_id, 2).await;
+
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM products WHERE id = $1 FOR UPDATE")
+            .bind(product_id)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+
+        let pool_r = pool.clone();
+        let refund = tokio::spawn(async move {
+            refund_service(&pool_r)
+                .refund_order(order_id, None, "serial staged".to_string())
+                .await
+        });
+        // The refund is now queued on the held product lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let pool_s = pool.clone();
+        let set =
+            tokio::spawn(async move { stock_set(&pool_s, product_id, location_id, 10).await });
+        // The SET has reached its first lock (product lock with the fix;
+        // without it, the level insert + FK check behind the refund).
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        hold.commit().await.unwrap();
+
+        refund
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("refund failed on iteration {iteration}: {e}"));
+        set.await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("stock set failed on iteration {iteration}: {e}"));
+        let (count, available, _) = key_rows(&pool, product_id, location_id).await;
+        assert_eq!(count, 1, "iteration {iteration}: one row");
+        assert!(
+            available == 10 || available == 12,
+            "iteration {iteration}: unexpected available {available}"
+        );
+    }
+}
+
+/// Pathological data must fail fast, not spin: a hand-made level row whose
+/// variant_id is the literal nil UUID collides on the index's COALESCE
+/// expression with the NULL-variant key, but the helper's IS NOT DISTINCT
+/// FROM re-read can never match it. Without the retry cap the helper loops
+/// forever HOLDING the product lock, blocking checkout on that product
+/// (base failed fast with 23505). The cap turns it into a prompt error.
+#[tokio::test]
+async fn nil_variant_row_fails_fast_not_spins() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    sqlx::query("INSERT INTO product_variants (id, product_id, title, price) VALUES ($1, $2, 'nil', 10.00) ON CONFLICT (id) DO NOTHING")
+        .bind(Uuid::nil())
+        .bind(product_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+         VALUES ($1, $2, $3, $4, 5, 0)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(product_id)
+    .bind(Uuid::nil())
+    .bind(location_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let pool2 = pool.clone();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+        stock_set(&pool2, product_id, location_id, 9).await
+    })
+    .await;
+    match outcome {
+        Ok(Err(_)) => {} // bounded retries -> prompt error, lock released
+        Ok(Ok(())) => panic!("the SET must not claim success against a row it cannot match"),
+        Err(_) => panic!("the helper spun past the retry cap on a nil-variant row (cap removed?)"),
+    }
+    let avail: i32 = sqlx::query_scalar(
+        "SELECT available_quantity FROM inventory_levels \
+         WHERE product_id = $1 AND variant_id = $2 AND location_id = $3",
+    )
+    .bind(product_id)
+    .bind(Uuid::nil())
+    .bind(location_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(avail, 5, "the nil row is untouched");
+}
+
+/// Receipt atomicity: when the movement record cannot be written, the level
+/// add must roll back with it (one transaction). A test CHECK constraint
+/// forces the movement INSERT to fail AFTER the level upsert; moving the
+/// movement write outside the transaction leaves the level add committed
+/// and reddens this pin.
+#[tokio::test]
+async fn receipt_movement_failure_rolls_back_level() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    insert_level(&pool, product_id, location_id, 4).await;
+    sqlx::query(
+        "ALTER TABLE stock_movements ADD CONSTRAINT rc127_receipt_pin CHECK (quantity < 1000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let service = InventoryService::new(Database::new(pool.clone()), InventoryConfig::default());
+    let result = service
+        .receive_stock_for_variant(product_id, None, location_id, 1000, None)
+        .await;
+    // Drop the constraint BEFORE asserting so a failure cannot poison the
+    // shared scratch DB for other suites.
+    sqlx::query("ALTER TABLE stock_movements DROP CONSTRAINT rc127_receipt_pin")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "the movement must fail under the pin constraint"
+    );
+    let (count, available, _) = key_rows(&pool, product_id, location_id).await;
+    assert_eq!(count, 1);
+    assert_eq!(
+        available, 4,
+        "the level add must roll back with the failed movement"
+    );
+    let movements: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id = $1")
+            .bind(product_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(movements, 0);
+}

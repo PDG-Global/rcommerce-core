@@ -2172,9 +2172,9 @@ impl WooCommerceImporter {
         // stock back to available (available + reserved = N + committed) and
         // let the store oversell against paid orders (#97). Share that path's
         // helper so both writes stay consistent, in its own transaction so the
-        // level-row lock holds across the committed sum. The helper still does
-        // UPDATE-then-INSERT, avoiding the NULL-variant ON CONFLICT trap (the
-        // unique index treats NULLs as distinct).
+        // locks hold across the committed sum. The helper locks the product
+        // row first (#124), so concurrent first writes queue instead of
+        // racing, and migration 028's NULL-safe index covers NULL variants.
         let outcome: ImportResult<()> = async {
             let mut tx = pool.begin().await.map_err(crate::Error::Database)?;
             crate::repository::postgres::product_repository::set_level_on_hand_at_tx(

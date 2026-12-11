@@ -24,10 +24,16 @@ pub trait InventoryRepository: Send + Sync + 'static {
         location_id: Option<Uuid>,
     ) -> Result<Option<InventoryLevel>>;
 
-    /// Update inventory level
+    /// Update inventory level. NOTE: absolute write with no row lock —
+    /// callers must serialize per product (hold the product row lock) or
+    /// risk lost updates against receipts/imports/refunds. No production
+    /// caller today (see `adjust_stock`).
     async fn update_inventory_level(&self, level: &InventoryLevel) -> Result<InventoryLevel>;
 
-    /// Create inventory level
+    /// Create inventory level. NOTE: the INSERT takes an FK KEY SHARE lock
+    /// on products — a caller holding no product lock can deadlock against
+    /// product→level writers (admin edit, import, refund). No production
+    /// caller today; any future caller must hold the product row lock first.
     async fn create_inventory_level(&self, level: &InventoryLevel) -> Result<InventoryLevel>;
 
     /// List inventory levels for a location
@@ -83,7 +89,11 @@ pub trait InventoryRepository: Send + Sync + 'static {
     /// Check if product is in stock
     async fn is_in_stock(&self, product_id: Uuid, quantity: i32) -> Result<bool>;
 
-    /// Adjust stock quantity
+    /// Adjust stock quantity. NOTE: read-modify-write with no row lock and no
+    /// transaction — concurrent adjustments (or an adjustment racing a
+    /// receipt/import/refund) can lose updates. No production caller today;
+    /// any future caller must serialize per product (hold the product row
+    /// lock) or move the whole adjustment into a locked transaction.
     async fn adjust_stock(
         &self,
         product_id: Uuid,
@@ -268,7 +278,7 @@ impl InventoryRepository for PostgresInventoryRepository {
 
     async fn find_reservations_by_order(&self, order_id: Uuid) -> Result<Vec<StockReservation>> {
         let reservations = sqlx::query_as::<_, StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active'",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active' ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_id)
         .fetch_all(&self.db)
@@ -450,6 +460,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         Ok(count > 0)
     }
 
+    /// See the trait doc: unlocked read-modify-write, callers must serialize.
     async fn adjust_stock(
         &self,
         product_id: Uuid,

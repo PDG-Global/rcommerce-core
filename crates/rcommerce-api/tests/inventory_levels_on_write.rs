@@ -975,30 +975,29 @@ async fn multi_location_update_touches_only_the_default() {
     );
 }
 
-/// The importer's level-write statement shape since #97: derive available from
-/// the committed reservations (shared with the product write path), healing
-/// reserved to the committed sum. Replicated here as a SQL-level pin; the real
-/// `create_inventory_level` is pinned in core (inventory_reimport_tests).
+/// The importer's level write since #97, through the REAL shared helper
+/// (`set_level_on_hand_at_tx`, public for this pin — #125): derive available
+/// from the committed reservations, heal reserved, product row locked first
+/// (#124). Returns the level-row count for the key: 1 = the create-time row
+/// was SET, not duplicated (the hand-written SQL this replaced could not
+/// catch a change to the importer's actual statement).
 async fn importer_shape_reimport(pool: &PgPool, product: Uuid, location: Uuid, qty: i32) -> u64 {
-    sqlx::query(
-        "UPDATE inventory_levels SET \
-         available_quantity = $3 - COALESCE((SELECT SUM(quantity) FROM stock_reservations \
-           WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4 \
-           AND status = 'committed'), 0), \
-         reserved_quantity = COALESCE((SELECT SUM(quantity) FROM stock_reservations \
-           WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4 \
-           AND status = 'committed'), 0), \
-         updated_at = NOW() \
-         WHERE product_id = $1 AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $4",
+    let mut tx = pool.begin().await.unwrap();
+    rcommerce_core::repository::postgres::product_repository::set_level_on_hand_at_tx(
+        &mut tx, product, None, location, qty,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM inventory_levels \
+         WHERE product_id = $1 AND variant_id IS NULL AND location_id = $2",
     )
     .bind(product)
-    .bind(None::<Uuid>)
-    .bind(qty)
     .bind(location)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .unwrap()
-    .rows_affected()
+    .unwrap() as u64
 }
 
 /// The Woo importer's level write AFTER the create's committed row

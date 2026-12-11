@@ -1430,3 +1430,143 @@ async fn woo_partly_shipped_order_left_alone() -> anyhow::Result<()> {
     assert_eq!(app.reserved_quantity(product_id, location_id).await?, 5);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// #124 review (O7/O8): the Woo status and tracking fulfilment routes carry
+// the same sorted reservation pass as the admin route. Two orders sharing
+// two products in OPPOSITE reservation insertion order, shipped concurrently
+// through the real Woo routes with a staged overlap: without the ORDER BY
+// the second shipment holds the far product while the first holds the near
+// one -> 40P01. pg_locks transactionid-wait counts gate the staging.
+// ---------------------------------------------------------------------------
+
+/// Seed two orders sharing products lo/hi at one location, reservations in
+/// opposite insertion order, levels reserved 2 (1 per order) each.
+async fn seed_woo_race(
+    app: &TestApp,
+) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid, Uuid, (String, String))> {
+    let (customer, _) = app.create_test_customer().await?;
+    let p1 = app.create_test_product("Race 1").await?;
+    let p2 = app.create_test_product("Race 2").await?;
+    // Sort by actual UUID: the sorted pass takes lo first, and the unsorted
+    // heap order follows the reservation insertion order below.
+    let (lo, hi) = if p1 < p2 { (p1, p2) } else { (p2, p1) };
+    let location_id = Uuid::new_v4();
+    let tag = &location_id.to_string()[..8];
+    sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, $2, $3)")
+        .bind(location_id)
+        .bind(format!("Race {tag}"))
+        .bind(format!("R{tag}"))
+        .execute(&app.db_pool)
+        .await?;
+    let order1 = app
+        .create_order_full(Some(&customer), lo, "confirmed", "paid", "pending")
+        .await?;
+    let order2 = app
+        .create_order_full(Some(&customer), hi, "confirmed", "paid", "pending")
+        .await?;
+    for pid in [lo, hi] {
+        sqlx::query("INSERT INTO inventory_levels (product_id, variant_id, location_id, available_quantity, reserved_quantity) VALUES ($1, NULL, $2, 100, 2)")
+            .bind(pid).bind(location_id)
+            .execute(&app.db_pool).await?;
+        // second item so both orders carry both lines
+        for oid in [order1, order2] {
+            sqlx::query("INSERT INTO order_items (order_id, product_id, title, quantity, price, total) VALUES ($1, $2, 'Race line', 1, 10, 10)")
+                .bind(oid).bind(pid)
+                .execute(&app.db_pool).await?;
+        }
+    }
+    // order1 reservations (lo, hi); order2 (hi, lo) — opposite heap order.
+    for (oid, pids) in [(order1, [lo, hi]), (order2, [hi, lo])] {
+        for pid in pids {
+            sqlx::query("INSERT INTO stock_reservations (id, product_id, variant_id, location_id, order_id, quantity, status, expires_at) VALUES ($1, $2, NULL, $3, $4, 1, 'committed', NOW() + INTERVAL '1 day')")
+                .bind(Uuid::new_v4()).bind(pid).bind(location_id).bind(oid)
+                .execute(&app.db_pool).await?;
+        }
+    }
+    let erp = app
+        .create_api_key(None, &["orders:read", "orders:write"])
+        .await?;
+    Ok((lo, hi, location_id, order1, order2, erp))
+}
+
+async fn woo_race_waits(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+         AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+         AND a.query ILIKE '%inventory_levels%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn woo_status_opposite_order_shipments_no_deadlock() -> anyhow::Result<()> {
+    let app = std::sync::Arc::new(TestApp::new().await?);
+    let (lo, hi, location_id, order1, order2, erp) = seed_woo_race(&app).await?;
+    {
+        let mut hold = app.db_pool.begin().await?;
+        sqlx::query("SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE")
+            .bind(lo).bind(location_id)
+            .execute(&mut *hold).await?;
+        let (a1, a2) = (app.clone(), app.clone());
+        let (o1, o2) = (order1, order2);
+        let (k1, k2) = (erp.clone(), erp.clone());
+        let f1 = tokio::spawn(async move { a1.wc_update_order_status(o1, &k1, "completed").await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while woo_race_waits(&app.db_pool).await < 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let f2 = tokio::spawn(async move { a2.wc_update_order_status(o2, &k2, "completed").await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while woo_race_waits(&app.db_pool).await < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        hold.commit().await?;
+        let (s1, b1) = f1.await??;
+        let (s2, b2) = f2.await??;
+        assert_eq!(s1, 200, "shipment 1 must not deadlock: {b1}");
+        assert_eq!(s2, 200, "shipment 2 must not deadlock: {b2}");
+    }
+    for pid in [lo, hi] {
+        assert_eq!(app.reserved_quantity(pid, location_id).await?, 0);
+        assert_eq!(app.available_quantity(pid, location_id).await?, 100);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn woo_tracking_opposite_order_shipments_no_deadlock() -> anyhow::Result<()> {
+    let app = std::sync::Arc::new(TestApp::new().await?);
+    let (lo, hi, location_id, order1, order2, erp) = seed_woo_race(&app).await?;
+    let wc1 = app.wc_order_int(order1).await?;
+    let wc2 = app.wc_order_int(order2).await?;
+    let mut hold = app.db_pool.begin().await?;
+    sqlx::query("SELECT id FROM inventory_levels WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL FOR UPDATE")
+        .bind(lo).bind(location_id)
+        .execute(&mut *hold).await?;
+    let (a1, a2) = (app.clone(), app.clone());
+    let (k1, k2) = (erp.clone(), erp.clone());
+    let f1 = tokio::spawn(async move { a1.wc_create_tracking(wc1, &k1).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while woo_race_waits(&app.db_pool).await < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let f2 = tokio::spawn(async move { a2.wc_create_tracking(wc2, &k2).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while woo_race_waits(&app.db_pool).await < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    hold.commit().await?;
+    let (s1, b1) = f1.await??;
+    let (s2, b2) = f2.await??;
+    assert!(s1 == 200 || s1 == 201, "tracking 1 must not deadlock: {b1}");
+    assert!(s2 == 200 || s2 == 201, "tracking 2 must not deadlock: {b2}");
+    for pid in [lo, hi] {
+        assert_eq!(app.reserved_quantity(pid, location_id).await?, 0);
+        assert_eq!(app.available_quantity(pid, location_id).await?, 100);
+    }
+    Ok(())
+}

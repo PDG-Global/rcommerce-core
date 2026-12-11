@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- Inventory writers now serialize on the product row (#124): the shared level
+  helper (admin stock writes and Woo re-import), the refund restock, and stock
+  receipts all lock the product BEFORE any level write, removing the
+  lock-order cycles that could deadlock an import or refund against an admin
+  stock edit on a missing level row (one writer failed with 40P01 or 23505).
+  Multi-key writers take level rows in one global order: every reservation
+  SELECT that feeds level writes is sorted, the refund walks reservation and
+  legacy-fallback keys in ONE sorted pass (two sorted phases could still
+  oppose a fulfilment), and the three single-transaction fulfilment routes
+  (admin, Woo status, Woo tracking) share the same order — two orders sharing
+  products in opposite line order no longer deadlock on shipment. The
+  helper's first insert is `DO NOTHING` + a bounded re-read under the row
+  lock, so a racing reservation commit can no longer fail it with 23505;
+  concurrent first imports queue on the product row and the loser derives
+  from the winner's committed row. The retry bound makes pathological data
+  (a hand-made level row with a literal nil-UUID variant) fail fast instead
+  of spinning while holding the product lock. A receipt's level add and
+  movement record are now one transaction. The api importer-shape pin calls
+  the real shared helper instead of a hand-written copy of its SQL (#125).
+  New pins cover concurrent first imports, refund-vs-set, refund-vs-refund
+  and refund-vs-fulfilment races (legacy, reservation-backed and mixed
+  orders), opposite-line-order fulfilment through all three routes,
+  per-location committed sums, active holds, SET-vs-commit convergence,
+  receipt-vs-import first inserts, receipt atomicity, the nil-UUID retry
+  bound, and the migration's write lock; the migration rollback procedure
+  is documented in `docs/deployment/01-docker.md`.
+  Known limits: a checkout's reservation INSERT on a hot product waits
+  briefly behind an import's or refund's product lock (FK KEY SHARE vs
+  FOR UPDATE; the follow-up switches the serialization locks to
+  FOR NO KEY UPDATE); the pre-existing product-DELETE vs reservation-commit
+  deadlock under forced overlap is unchanged; direct-SQL writers outside
+  this codebase are not serialized (the 028 index remains the last line of
+  defense against duplicate rows).
+
 - `inventory_levels` is now unique per (product, variant-or-none, location)
   at the database level: migration 028 locks the table against concurrent
   writes, folds any duplicate variant-less level rows into the oldest row
