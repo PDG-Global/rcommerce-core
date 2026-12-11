@@ -23,6 +23,7 @@ pub mod services;
 pub mod shipping;
 pub mod tax;
 pub mod traits;
+pub mod turnstile;
 pub mod websocket;
 
 // Re-export commonly used types

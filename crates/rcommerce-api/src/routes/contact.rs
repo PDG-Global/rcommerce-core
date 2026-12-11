@@ -14,6 +14,10 @@ pub struct ContactRequest {
     #[serde(default)]
     pub order: Option<String>,
     pub message: String,
+    /// Cloudflare Turnstile token from the contact form. Required only when
+    /// `[turnstile]` is enabled; absent or empty then fails closed.
+    #[serde(default)]
+    pub turnstile_token: Option<String>,
 }
 
 const TOPICS: &[&str] = &[
@@ -43,6 +47,21 @@ pub async fn submit_contact(
     }
 
     let email = body.email.trim();
+    // Bot check before any validation or e-mail: when `[turnstile]` is on, a
+    // missing/invalid token or any siteverify failure refuses the submission
+    // and nothing is sent. Off by default this is a no-op.
+    let remote_ip = client_ip.ip().to_string();
+    if let Err(e) = state
+        .turnstile
+        .verify(body.turnstile_token.as_deref(), Some(remote_ip.as_str()))
+        .await
+    {
+        tracing::warn!("Contact Turnstile refusal: {e:?}");
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": rcommerce_core::turnstile::BOT_CHECK_REQUIRED})),
+        ));
+    }
     if !valid_email(email) {
         tracing::warn!(
             "Rejected contact submission with invalid email from IP: {}",

@@ -67,6 +67,11 @@ pub struct Config {
     #[serde(default)]
     pub disposable_email: DisposableEmailConfig,
 
+    /// Cloudflare Turnstile bot check on the public sign-up and contact
+    /// forms. Off by default; when on, both fail closed.
+    #[serde(default)]
+    pub turnstile: TurnstileConfig,
+
     /// Store base currency (ISO code, e.g. "USD", "AUD") used when creating
     /// carts and anywhere a money amount needs a default currency.
     #[serde(default = "default_currency_string")]
@@ -137,6 +142,50 @@ impl Default for DisposableEmailConfig {
             blocked_domains: Vec::new(),
             allowed_domains: Vec::new(),
         }
+    }
+}
+
+/// Cloudflare Turnstile bot check for the public sign-up and contact forms.
+///
+/// Off by default. When `enabled`, `POST /auth/register` and `POST /contact`
+/// fail closed: an unset secret, a missing or empty token, a Cloudflare
+/// refusal, or any siteverify error/timeout (5 s) refuses the request and
+/// nothing is stored or sent. Generic by design — no store names or hosts are
+/// built in; one widget can cover several storefront domains, listed in
+/// `allowed_hostnames`. The secret lives only in server config and is never
+/// logged (its `Debug` is redacted).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnstileConfig {
+    /// Run the bot check on sign-up and contact (default: false).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Cloudflare Turnstile secret key (server-side only). Required when
+    /// enabled; an empty secret fails closed.
+    #[serde(default)]
+    pub secret: String,
+
+    /// Hostnames a token may be minted for (the storefront domains sharing
+    /// the widget). When non-empty, a siteverify success for any other
+    /// hostname is refused; empty skips the hostname pin. Case-insensitive.
+    #[serde(default)]
+    pub allowed_hostnames: Vec<String>,
+}
+
+impl std::fmt::Debug for TurnstileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnstileConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "secret",
+                &if self.secret.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .finish()
     }
 }
 
@@ -278,6 +327,29 @@ impl Config {
                     "security.jwt.expiry_hours overrides the 30-minute access-token default; \
                      prefer expiry_minutes — logout and password change cannot revoke \
                      already-issued access tokens"
+                );
+            }
+        }
+
+        // Turnstile: enabled with no secret would start fine and then refuse
+        // every sign-up and contact while telling the user to "complete the bot
+        // check" — a misconfiguration, so refuse to start instead.
+        if self.turnstile.enabled && self.turnstile.secret.trim().is_empty() {
+            return Err(Error::Config(
+                "turnstile.enabled is true but turnstile.secret is empty. Set the \
+                 Cloudflare Turnstile secret, or set turnstile.enabled = false."
+                    .to_string(),
+            ));
+        }
+        // Cloudflare's hostname carries no port, so an allowed_hostnames entry
+        // with a ':' can never match; warn so the operator notices.
+        for host in &self.turnstile.allowed_hostnames {
+            if host.contains(':') {
+                tracing::warn!(
+                    hostname = %host,
+                    "turnstile.allowed_hostnames entry contains ':' — Cloudflare's \
+                     hostname has no port, so this entry never matches; use the bare \
+                     hostname"
                 );
             }
         }
@@ -2142,6 +2214,34 @@ free_shipping = true
         assert!(config.validate().is_err());
 
         config.server.port = 8080;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_turnstile_validation() {
+        let mut config = Config::default();
+        config.security.jwt.secret =
+            "this_is_a_test_secret_that_is_at_least_32_bytes_long".to_string();
+
+        // Off by default: no secret needed.
+        assert!(!config.turnstile.enabled);
+        assert!(config.validate().is_ok());
+
+        // Enabled with a blank (or whitespace-only) secret refuses to start,
+        // rather than refusing every sign-up/contact at runtime.
+        config.turnstile.enabled = true;
+        config.turnstile.secret = String::new();
+        assert!(config.validate().is_err());
+        config.turnstile.secret = "   ".to_string();
+        assert!(config.validate().is_err());
+
+        // Enabled with a secret starts.
+        config.turnstile.secret = "turnstile-secret".to_string();
+        assert!(config.validate().is_ok());
+
+        // Disabled again with no secret is fine.
+        config.turnstile.enabled = false;
+        config.turnstile.secret = String::new();
         assert!(config.validate().is_ok());
     }
 

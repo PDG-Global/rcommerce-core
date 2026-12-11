@@ -358,6 +358,35 @@ blocked_domains = []
 allowed_domains = []
 
 # =============================================================================
+# TURNSTILE BOT CHECK (sign-up + contact form)
+# =============================================================================
+# Cloudflare Turnstile on the public sign-up (POST /auth/register) and contact
+# (POST /contact) forms. Off by default. When enabled, both fail closed: an
+# unset secret, a missing or empty token, a Cloudflare refusal, or any
+# siteverify error/timeout (5 s) refuses the request and nothing is stored or
+# sent. The storefront sends the token as `turnstile_token` in the JSON body.
+#
+# Generic: no store names or hosts are built in. One Cloudflare widget can
+# cover several storefront domains; list every domain it serves in
+# allowed_hostnames so a token minted for another site using the same key is
+# refused. The secret is server-side only — never commit it or expose it to
+# the browser (the browser uses the separate public site key).
+[turnstile]
+# Run the bot check on sign-up and contact (default: false)
+enabled = false
+
+# Cloudflare Turnstile secret key (required when enabled; empty fails closed)
+# secret = "your-turnstile-secret-key"
+
+# Hostnames a token may be minted for (the storefront domains sharing the
+# widget). When non-empty, a success for any other hostname is refused; empty
+# skips the hostname pin. Case-insensitive.
+# NOTE: Cloudflare's TEST secret always returns hostname "example.com". For
+# test-key runs leave this list empty (or add "example.com"); never keep
+# "example.com" in production.
+# allowed_hostnames = ["store.example.com", "www.example.com"]
+
+# =============================================================================
 # FEATURE FLAGS
 # =============================================================================
 [features]

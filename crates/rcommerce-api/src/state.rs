@@ -60,6 +60,10 @@ pub struct AppStateParams {
     /// `[disposable_email]`: refusal of new customer addresses on disposable
     /// domains. On by default (also in tests built with `new`).
     pub disposable_email: rcommerce_core::config::DisposableEmailConfig,
+    /// `[turnstile]`: the sign-up/contact bot-check verifier. Off by default
+    /// (also in tests built with `new`); override with `with_turnstile` or
+    /// `with_turnstile_service`.
+    pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
 }
 
 impl AppStateParams {
@@ -83,6 +87,25 @@ impl AppStateParams {
         config: rcommerce_core::config::DisposableEmailConfig,
     ) -> Self {
         self.disposable_email = config;
+        self
+    }
+
+    /// Set the Turnstile bot check from `[turnstile]` config (used by the real
+    /// servers; tests get the disabled default from `new`).
+    pub fn with_turnstile(mut self, config: rcommerce_core::config::TurnstileConfig) -> Self {
+        self.turnstile = Arc::new(rcommerce_core::turnstile::TurnstileService::from_config(
+            &config,
+        ));
+        self
+    }
+
+    /// Override the Turnstile verifier directly (tests point it at a local
+    /// fake siteverify; production uses `with_turnstile`).
+    pub fn with_turnstile_service(
+        mut self,
+        service: Arc<rcommerce_core::turnstile::TurnstileService>,
+    ) -> Self {
+        self.turnstile = service;
         self
     }
 }
@@ -144,6 +167,9 @@ impl AppStateParams {
             rate_limiting: rcommerce_core::config::RateLimitConfig::default(),
             payment_test_mode: false,
             disposable_email: Default::default(),
+            turnstile: Arc::new(rcommerce_core::turnstile::TurnstileService::from_config(
+                &rcommerce_core::config::TurnstileConfig::default(),
+            )),
         }
     }
 }
@@ -205,6 +231,9 @@ pub struct AppState {
     /// Disposable e-mail domain policy, checked wherever a customer offers a
     /// new address (registration, checkout, newsletter, contact form).
     pub disposable_email: Arc<rcommerce_core::disposable_email::DisposableEmailPolicy>,
+    /// Turnstile bot-check verifier for the public sign-up and contact forms
+    /// (`[turnstile]`, off by default).
+    pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
     /// Airwallex settlement reconciliation client (None when unconfigured)
     pub settlement_sync: Option<Arc<rcommerce_core::accounting::SettlementSync>>,
 }
@@ -375,6 +404,7 @@ impl AppState {
                     &params.disposable_email,
                 ),
             ),
+            turnstile: params.turnstile.clone(),
             settlement_sync,
         }
     }

@@ -163,6 +163,7 @@ jobs:
           --test order_paging
           --test address_defaults
           --test disposable_email
+          --test turnstile
           --no-fail-fast
           -- --test-threads=1
 

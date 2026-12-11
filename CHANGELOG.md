@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Optional Cloudflare Turnstile bot check on the public sign-up and contact
+  forms: new `[turnstile]` config section, off by default (`enabled`,
+  `secret`, `allowed_hostnames`). When enabled, `POST /auth/register` and
+  `POST /contact` verify the form's `turnstile_token` server-side against
+  Cloudflare siteverify (5 s timeout) before any write or e-mail, and fail
+  closed — an unset secret, a missing/empty token, a Cloudflare refusal, a
+  hostname off `allowed_hostnames`, or any siteverify error/timeout answers
+  `400` with "Please complete the bot check and try again" and stores/sends
+  nothing. The refusal keeps each route's native error shape: register uses
+  the API's `{error:{message}}` envelope (the message carries the standard
+  "Validation error: " prefix), contact a plain `{error:"..."}` string — both
+  saying "Please complete the bot check and try again". Enabling it with an
+  empty secret refuses startup (config validation). Generic (no store names or
+  hosts built in); one widget can cover
+  several storefront domains via `allowed_hostnames`. Cloudflare's test
+  secret always returns hostname `example.com`, so for test-key runs leave
+  `allowed_hostnames` empty (or add `example.com`); never keep `example.com`
+  in production. The secret is
+  server-side only and redacted from `Debug`. Login, reviews, checkout and
+  the newsletter form are unchanged.
+
 - Refuse disposable / temporary-inbox e-mail domains for new customer
   addresses: `POST /auth/register`, `POST /checkout/complete`
   (`customer_email`), `POST /newsletter/subscribe` and `POST /contact`
