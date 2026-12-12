@@ -267,6 +267,14 @@ fn load_logo_image() -> Result<RawImage> {
 
 /// Generate a single-page A4 PDF invoice (mimics the WooCommerce reference).
 pub fn generate_invoice_pdf(data: &InvoiceData) -> Result<Vec<u8>> {
+    let doc = build_invoice_doc(data)?;
+    let mut save_warnings = Vec::new();
+    Ok(doc.save(&PdfSaveOptions::default(), &mut save_warnings))
+}
+
+/// Build the invoice document without saving it, so tests can capture the
+/// save warnings and inspect the embedded (subset) font streams.
+fn build_invoice_doc(data: &InvoiceData) -> Result<PdfDocument> {
     let mut font_warnings = Vec::new();
     let regular = ParsedFont::from_bytes(HELVETICA_REGULAR, 0, &mut font_warnings)
         .ok_or_else(|| Error::internal("Failed to parse embedded regular font"))?;
@@ -631,9 +639,7 @@ pub fn generate_invoice_pdf(data: &InvoiceData) -> Result<Vec<u8>> {
     ops.push(Op::SetFillColor { col: black() });
 
     doc.pages.push(PdfPage::new(Mm(210.0), Mm(297.0), ops));
-
-    let mut save_warnings = Vec::new();
-    Ok(doc.save(&PdfSaveOptions::default(), &mut save_warnings))
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -809,5 +815,111 @@ mod tests {
             "Standard US Shipping"
         );
         assert_eq!(display_shipping_method("Express"), "Express");
+    }
+
+    /// #70: with printpdf's text_layout feature, save() subsets the embedded
+    /// fonts to the glyphs the invoice uses. Without the feature the two full
+    /// Helvetica TTFs (~421 KB + ~443 KB) are embedded whole and a standard
+    /// invoice is ~436 KB. Removing the feature reddens this pin.
+    #[test]
+    fn invoice_pdf_is_subset_sized() {
+        let pdf = generate_invoice_pdf(&sample_invoice()).expect("pdf generation failed");
+        assert!(
+            pdf.len() < 150_000,
+            "invoice PDF is {} bytes — fonts not subset (full embed is ~436 KB)",
+            pdf.len()
+        );
+        assert!(
+            pdf.len() < HELVETICA_REGULAR.len(),
+            "a subset invoice must be smaller than one full source TTF"
+        );
+    }
+
+    /// Subset evidence: a subset font carries the six-uppercase-letter '+'
+    /// tag on /BaseFont (a full embed must not), and save() reports no
+    /// subsetting fallback. Both embedded fonts must be tagged.
+    #[test]
+    fn invoice_fonts_are_subset_tagged_no_fallback() {
+        let doc = build_invoice_doc(&sample_invoice()).expect("invoice doc build failed");
+        let mut warnings = Vec::new();
+        let pdf = doc.save(&PdfSaveOptions::default(), &mut warnings);
+        for w in &warnings {
+            let m = w.msg.to_lowercase();
+            assert!(
+                !m.contains("subset") && !m.contains("full font"),
+                "save warning indicates a subsetting fallback: {}",
+                w.msg
+            );
+        }
+        let s = String::from_utf8_lossy(&pdf);
+        let mut tagged = 0usize;
+        for (i, _) in s.match_indices("/BaseFont") {
+            let rest = s[i + "/BaseFont".len()..].trim_start();
+            let name = rest.trim_start_matches('/');
+            let b = name.as_bytes();
+            if b.len() > 7 && b[6] == b'+' && b[..6].iter().all(|c| c.is_ascii_uppercase()) {
+                tagged += 1;
+            }
+        }
+        assert!(
+            tagged >= 2,
+            "expected both embedded fonts subset-tagged (XXXXXX+Name), found {tagged}"
+        );
+    }
+
+    /// Subsetting renumbers glyph ids; the content stream, /W and /ToUnicode
+    /// must stay consistent. Parse the saved PDF back and check the invoice
+    /// text survives — a broken gid_remap renders garbage.
+    #[test]
+    fn invoice_text_survives_subset_round_trip() {
+        let pdf = generate_invoice_pdf(&sample_invoice()).expect("pdf generation failed");
+        let mut warnings = Vec::new();
+        let parsed = printpdf::parse_pdf_from_bytes(
+            &pdf,
+            &printpdf::PdfParseOptions::default(),
+            &mut warnings,
+        )
+        .expect("parse saved invoice");
+        let mut text = String::new();
+        for page in &parsed.pages {
+            for op in &page.ops {
+                if let Op::ShowText { items } = op {
+                    for item in items {
+                        match item {
+                            // Concatenate runs without separators: kerning
+                            // offsets split one visual line into several items.
+                            TextItem::Text(t) => text.push_str(t),
+                            // The parser decodes saved text through /ToUnicode
+                            // into glyph runs whose `cid` carries the character.
+                            TextItem::GlyphIds(cps) => {
+                                for cp in cps {
+                                    if let Some(ch) = &cp.cid {
+                                        text.push_str(ch);
+                                    }
+                                }
+                            }
+                            TextItem::Offset(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("ORD123456"),
+            "order number missing from parsed text: {text:?}"
+        );
+        assert!(text.contains("$125.00"), "total missing from parsed text");
+        assert!(
+            text.contains("John Doe"),
+            "billing name missing from parsed text"
+        );
+        assert!(
+            text.contains("support@example.com"),
+            "footer email missing from parsed text"
+        );
+        assert!(
+            text.contains("Example Premium Longboard Wheels"),
+            "item title missing from parsed text"
+        );
     }
 }
