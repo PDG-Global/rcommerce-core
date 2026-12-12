@@ -1,4 +1,6 @@
-//! WooCommerce order-write security tests (items 1+2)
+//! WooCommerce order-write security tests (items 1+2), plus the read-side
+//! status-label pin (#137 item 1, Woo site): an on-hold order must report
+//! "on-hold" to Woo clients on both the single-order and list surfaces.
 //!
 //! The `/wp-json/wc/v3/orders/:id` write path must require an orders-write
 //! scope, must not let a customer key touch another customer's order, must
@@ -581,6 +583,27 @@ impl TestApp {
             // as HTTP Basic, the way the ERP sends them
             .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
             .json(&serde_json::json!({ "status": status }))
+            .send()
+            .await?;
+        let status_code = response.status().as_u16();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        Ok((status_code, body))
+    }
+
+    /// GET a WooCommerce order with an API key (read-side status-label pin)
+    pub async fn wc_get_order(
+        &self,
+        order_id: Uuid,
+        key: &(String, String),
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let response = self
+            .http_client
+            .get(format!(
+                "{}/wp-json/wc/v3/orders/{}",
+                self.base_url(),
+                order_id
+            ))
+            .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
             .send()
             .await?;
         let status_code = response.status().as_u16();
@@ -1585,5 +1608,52 @@ async fn woo_tracking_opposite_order_shipments_no_deadlock() -> anyhow::Result<(
         assert_eq!(app.reserved_quantity(pid, location_id).await?, 0);
         assert_eq!(app.available_quantity(pid, location_id).await?, 100);
     }
+    Ok(())
+}
+
+/// An on-hold order must report "on-hold" to Woo clients, not "pending":
+/// map_order feeds the mapper the database label (as_label), so the
+/// on_hold arm fires. Debug-lowercase ("onhold") missed that arm and
+/// misreported the order as "pending" (#137 item 1, Woo site).
+/// Single-order and list share map_order;
+/// both are pinned here. A genuinely pending order is the control.
+#[tokio::test]
+async fn on_hold_order_reports_on_hold_on_get_and_list() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P").await?;
+    let on_hold = app
+        .create_order_full(Some(&customer), product_id, "on_hold", "paid", "pending")
+        .await?;
+    let pending = app
+        .create_order_full(Some(&customer), product_id, "pending", "paid", "pending")
+        .await?;
+    let key = app.create_api_key(None, &["orders:read"]).await?;
+
+    let (status, body) = app.wc_get_order(on_hold, &key).await?;
+    assert_eq!(status, 200, "on-hold order get must succeed: {body}");
+    assert_eq!(body["status"], "on-hold", "single-order status: {body}");
+
+    // Control: a genuinely pending order still reports "pending".
+    let (status, body) = app.wc_get_order(pending, &key).await?;
+    assert_eq!(status, 200, "pending order get must succeed: {body}");
+    assert_eq!(body["status"], "pending", "pending control: {body}");
+
+    // The list surface shares map_order.
+    let response = app
+        .http_client
+        .get(format!("{}/wp-json/wc/v3/orders", app.base_url()))
+        .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
+        .send()
+        .await?;
+    assert_eq!(response.status().as_u16(), 200, "order list must succeed");
+    let list: serde_json::Value = response.json().await?;
+    let arr = list.as_array().expect("order list is an array");
+    let on_hold_int = app.wc_order_int(on_hold).await?.to_string();
+    let entry = arr
+        .iter()
+        .find(|o| o["id"].as_str() == Some(on_hold_int.as_str()))
+        .expect("the on-hold order must appear in the list");
+    assert_eq!(entry["status"], "on-hold", "list status: {entry}");
     Ok(())
 }

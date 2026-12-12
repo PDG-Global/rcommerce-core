@@ -291,7 +291,7 @@ async fn map_order(
         ),
         created_via: "checkout".to_string(),
         version: "9.9.0".to_string(),
-        status: map_order_status(&format!("{:?}", order.status).to_lowercase()),
+        status: map_order_status(order.status.as_label()),
         currency: order.currency.to_string(),
         date_created: order.created_at.to_rfc3339(),
         date_created_gmt: order.created_at.to_rfc3339().replace("+00:00", "Z"),
@@ -1131,6 +1131,54 @@ pub async fn update_order(
 
     // Return updated order
     get_order(State(state), Extension(auth), Path(order_id.to_string())).await
+}
+
+#[cfg(test)]
+mod status_label_tests {
+    use super::*;
+    use rcommerce_core::models::OrderStatus;
+
+    /// The Woo status each database label must report. `shipped`/`delivered`
+    /// fall through to "pending" — that mapping decision is still open under
+    /// #137 and is pinned here as-is, not endorsed.
+    fn expected_wc(s: OrderStatus) -> &'static str {
+        match s {
+            OrderStatus::Pending => "pending",
+            OrderStatus::Confirmed => "processing",
+            OrderStatus::Processing => "processing",
+            OrderStatus::OnHold => "on-hold",
+            OrderStatus::Shipped | OrderStatus::Delivered => "pending",
+            OrderStatus::Completed => "completed",
+            OrderStatus::Cancelled => "cancelled",
+            OrderStatus::Refunded => "refunded",
+        }
+    }
+
+    /// map_order must feed the mapper the database label, not Debug
+    /// lowercase: "onhold" misses the on_hold arm and misreports an on-hold
+    /// order as "pending" (#137 item 1, Woo site). The exhaustive match is
+    /// the coverage guard — a new variant cannot ship without an expectation.
+    #[test]
+    fn every_order_status_label_maps_to_its_woo_status() {
+        for s in [
+            OrderStatus::Pending,
+            OrderStatus::Confirmed,
+            OrderStatus::Processing,
+            OrderStatus::OnHold,
+            OrderStatus::Shipped,
+            OrderStatus::Delivered,
+            OrderStatus::Completed,
+            OrderStatus::Cancelled,
+            OrderStatus::Refunded,
+        ] {
+            assert_eq!(
+                map_order_status(s.as_label()),
+                expected_wc(s),
+                "Woo status for {s:?} ({})",
+                s.as_label()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

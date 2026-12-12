@@ -1,6 +1,7 @@
 //! Enum labels (#106): every label of the `order_status` / `payment_status`
-//! Postgres enums must be bindable AND decodable through every sqlx enum
-//! that maps the type, in both directions across the two Order structs.
+//! / `fulfillment_status` Postgres enums must be bindable AND decodable
+//! through every sqlx enum that maps the type, in both directions across
+//! the two Order structs.
 //!
 //! Migration 029 adds `shipped`/`delivered` to order_status (the lifecycle
 //! state machine already uses them: Processing -> Shipped -> Delivered ->
@@ -19,10 +20,10 @@
 
 use rcommerce_core::{
     models::{
-        Order as ModelsOrder, OrderStatus as ModelsOrderStatus,
-        PaymentStatus as ModelsPaymentStatus,
+        FulfillmentStatus as ModelsFulfillmentStatus, Order as ModelsOrder,
+        OrderStatus as ModelsOrderStatus, PaymentStatus as ModelsPaymentStatus,
     },
-    order::{OrderStatus, PaymentStatus},
+    order::{FulfillmentStatus, OrderStatus, PaymentStatus},
     repository::{OrderRepository, PostgresOrderRepository},
 };
 use sqlx::PgPool;
@@ -97,6 +98,56 @@ async fn labels(pool: &PgPool, id: Uuid) -> (String, String) {
     .await
     .unwrap()
 }
+
+async fn fulfillment_label(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT fulfillment_status::text FROM orders WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn fulfillment_idx(s: FulfillmentStatus) -> usize {
+    match s {
+        FulfillmentStatus::Pending => 0,
+        FulfillmentStatus::Processing => 1,
+        FulfillmentStatus::Partial => 2,
+        FulfillmentStatus::Shipped => 3,
+        FulfillmentStatus::Delivered => 4,
+        FulfillmentStatus::Canceled => 5,
+        FulfillmentStatus::Returned => 6,
+    }
+}
+
+const FULFILLMENT_ALL: [FulfillmentStatus; 7] = [
+    FulfillmentStatus::Pending,
+    FulfillmentStatus::Processing,
+    FulfillmentStatus::Partial,
+    FulfillmentStatus::Shipped,
+    FulfillmentStatus::Delivered,
+    FulfillmentStatus::Canceled,
+    FulfillmentStatus::Returned,
+];
+
+const MODELS_FULFILLMENT_ALL: [ModelsFulfillmentStatus; 7] = [
+    ModelsFulfillmentStatus::Pending,
+    ModelsFulfillmentStatus::Processing,
+    ModelsFulfillmentStatus::Partial,
+    ModelsFulfillmentStatus::Shipped,
+    ModelsFulfillmentStatus::Delivered,
+    ModelsFulfillmentStatus::Cancelled,
+    ModelsFulfillmentStatus::Returned,
+];
+
+const FULFILLMENT_LABELS: [&str; 7] = [
+    "pending",
+    "processing",
+    "partial",
+    "shipped",
+    "delivered",
+    "cancelled",
+    "returned",
+];
 
 /// The admin order route's column list (rcommerce-api routes/order.rs
 /// ORDER_COLUMNS): the production decode shape for models::Order.
@@ -299,6 +350,78 @@ async fn models_payment_status_round_trip_all_variants() {
         );
         assert_eq!(labels(&pool, id).await.1, PAYMENT_LABELS[i]);
         assert_eq!(s.as_label(), PAYMENT_LABELS[i], "as_label drift for {s:?}");
+    }
+}
+
+/// Every lifecycle FulfillmentStatus variant binds through the real
+/// repository update path and decodes back from a fresh read. `Canceled`
+/// renames to the British `cancelled` label — the two `cancelled` arms
+/// had no round-trip pin before this test: an as_label drift on either
+/// survived every existing check.
+#[tokio::test]
+async fn lifecycle_fulfillment_status_round_trip_all_variants() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    for (i, s) in FULFILLMENT_ALL.iter().enumerate() {
+        assert_eq!(
+            fulfillment_idx(*s),
+            i,
+            "round-trip array covers every variant"
+        );
+        let id = seed_order(&pool, customer).await;
+        repo(&pool).update_fulfillment_status(id, *s).await.unwrap();
+        let fetched = repo(&pool).find_by_id(id).await.unwrap().unwrap();
+        assert_eq!(
+            fetched.fulfillment_status, *s,
+            "fresh read decode for {s:?}"
+        );
+        assert_eq!(fulfillment_label(&pool, id).await, FULFILLMENT_LABELS[i]);
+        assert_eq!(
+            s.as_label(),
+            FULFILLMENT_LABELS[i],
+            "as_label drift for {s:?}"
+        );
+    }
+    // The rename trap, cross-surface: a lifecycle Canceled write decodes
+    // as models Cancelled on the admin read path.
+    let id = seed_order(&pool, customer).await;
+    repo(&pool)
+        .update_fulfillment_status(id, FulfillmentStatus::Canceled)
+        .await
+        .unwrap();
+    assert!(matches!(
+        models_order(&pool, id).await.fulfillment_status,
+        ModelsFulfillmentStatus::Cancelled
+    ));
+}
+
+/// Every models::FulfillmentStatus variant binds typed and decodes through
+/// the admin route's models::Order shape; as_label equals the database
+/// label for every arm, including `cancelled`.
+#[tokio::test]
+async fn models_fulfillment_status_round_trip_all_variants() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    for (i, s) in MODELS_FULFILLMENT_ALL.iter().enumerate() {
+        let id = seed_order(&pool, customer).await;
+        sqlx::query("UPDATE orders SET fulfillment_status = $1 WHERE id = $2")
+            .bind(*s)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let decoded = models_order(&pool, id).await;
+        assert_eq!(
+            std::mem::discriminant(&decoded.fulfillment_status),
+            std::mem::discriminant(s),
+            "models decode for {s:?}"
+        );
+        assert_eq!(fulfillment_label(&pool, id).await, FULFILLMENT_LABELS[i]);
+        assert_eq!(
+            s.as_label(),
+            FULFILLMENT_LABELS[i],
+            "as_label drift for {s:?}"
+        );
     }
 }
 

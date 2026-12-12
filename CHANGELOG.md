@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- WooCommerce-compatible API: an on-hold order now reports `on-hold`
+  instead of `pending` (#137, the Woo site of the status-spelling fix).
+  `map_order` fed the status mapper `Debug`-lowercase (`onhold`), which
+  missed the `on_hold` arm; it now uses the same `as_label()` database
+  label as the admin surfaces. Single-order and list responses share the
+  builder, so both change. Only on-hold orders are affected; every other
+  status is single-word and identical under both serializations. ERP
+  consumers that treated those orders as `pending` will now see `on-hold`.
+  Pinned over HTTP on both surfaces with a pending control, plus a
+  label-to-Woo mapping pin for every variant. The `shipped`/`delivered`
+  -> `pending` mapping and the accounting payment-status gap remain open
+  under #137 (separate decisions).
+
+- Enum-label round-trip pins now cover `fulfillment_status` on both enum
+  surfaces (#137 follow-up): every lifecycle and models FulfillmentStatus
+  variant binds through the real update path / typed bind, decodes back,
+  and its `as_label()` equals the database label — including the two
+  `cancelled` arms whose drift mutants previously survived. A lifecycle
+  `Canceled` write is also pinned to decode as models `Cancelled`
+  cross-surface. This makes the #137 entry's "every variant" claim true.
+
 - API order statuses now serialize as their database labels (#137):
   `on_hold` and `partially_refunded` keep their underscores on the order
   list/detail, checkout order-detail and invoice surfaces. They were
