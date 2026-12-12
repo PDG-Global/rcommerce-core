@@ -239,6 +239,11 @@ impl Migrator {
                 "inventory_levels_nullsafe_unique",
                 include_str!("../../migrations/028_inventory_levels_nullsafe_unique.sql"),
             ),
+            (
+                29,
+                "enum_labels",
+                include_str!("../../migrations/029_enum_labels.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

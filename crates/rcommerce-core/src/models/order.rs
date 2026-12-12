@@ -71,6 +71,11 @@ pub struct Order {
 }
 
 /// Order status
+///
+/// Every label of the `order_status` Postgres enum must be decodable
+/// here: rows written through the lifecycle enum (which includes
+/// `Shipped`/`Delivered`) are read back through this one on the API
+/// surfaces, and vice versa (migration 029, #106).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "order_status", rename_all = "snake_case")]
 pub enum OrderStatus {
@@ -78,6 +83,8 @@ pub enum OrderStatus {
     Confirmed,
     Processing,
     OnHold,
+    Shipped,
+    Delivered,
     Completed,
     Cancelled,
     Refunded,
@@ -97,6 +104,10 @@ pub enum FulfillmentStatus {
 }
 
 /// Payment status
+///
+/// Every label of the `payment_status` Postgres enum must be decodable
+/// here, including `partially_refunded` written through
+/// `order::PaymentStatus` (migration 029, #106).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "payment_status", rename_all = "snake_case")]
 pub enum PaymentStatus {
@@ -106,6 +117,7 @@ pub enum PaymentStatus {
     Failed,
     Cancelled,
     Refunded,
+    PartiallyRefunded,
 }
 
 /// Order item

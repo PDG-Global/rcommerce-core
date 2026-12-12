@@ -308,6 +308,7 @@ async fn persist_payment_outcome(
         let order_payment_status = match payment.status.as_str() {
             "failed" => "failed",
             "refunded" => "refunded",
+            "partially_refunded" => "partially_refunded",
             _ => "pending",
         };
         sqlx::query(
