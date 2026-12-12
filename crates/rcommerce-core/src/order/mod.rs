@@ -98,6 +98,23 @@ pub enum PaymentStatus {
     PartiallyRefunded,
 }
 
+impl PaymentStatus {
+    /// The exact `payment_status` label this variant binds through sqlx;
+    /// see [`super::lifecycle::OrderStatus::as_label`].
+    /// `partially_refunded` keeps its underscore (#137).
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Authorized => "authorized",
+            Self::Paid => "paid",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Refunded => "refunded",
+            Self::PartiallyRefunded => "partially_refunded",
+        }
+    }
+}
+
 /// Order query filter
 #[derive(Debug, Clone, Default)]
 pub struct OrderFilter {

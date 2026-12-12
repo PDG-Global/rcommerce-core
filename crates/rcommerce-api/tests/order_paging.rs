@@ -482,3 +482,51 @@ async fn item_count_skips_bundle_components() {
     assert_eq!(newest["id"], ids2[0].to_string());
     assert_eq!(newest["item_count"], 2);
 }
+
+/// #137: API statuses serialize as their database labels, underscores
+/// intact. Debug-lowercase used to return "onhold" / "partiallyrefunded",
+/// which no client matching the real value could match (the storefront
+/// admin badge keys on 'on_hold'). Covers the list and single-order
+/// surfaces; reverting any cluster to Debug-lowercase reddens this.
+#[tokio::test]
+async fn status_labels_keep_their_underscores() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let state = build_app_state(pool.clone()).await.unwrap();
+    let base = base_url(state).await;
+    let (customer, token) = customer_token(&base, &pool).await;
+    let product = seed_product(&pool).await;
+    let ids = seed_orders(&pool, customer, product, 1).await;
+    sqlx::query(
+        "UPDATE orders SET status = 'on_hold', payment_status = 'partially_refunded', \
+         fulfillment_status = 'partial' WHERE id = $1",
+    )
+    .bind(ids[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let list = body(get_orders(&base, &token, "").await).await;
+    let o = &list["orders"][0];
+    assert_eq!(o["id"], ids[0].to_string());
+    assert_eq!(o["status"], "on_hold", "list: {o}");
+    assert_eq!(o["payment_status"], "partially_refunded", "list: {o}");
+    assert_eq!(o["fulfillment_status"], "partial", "list: {o}");
+
+    let single = body(
+        client()
+            .get(format!("{base}/orders/{}", ids[0]))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(single["status"], "on_hold", "single: {single}");
+    assert_eq!(
+        single["payment_status"], "partially_refunded",
+        "single: {single}"
+    );
+    assert_eq!(single["fulfillment_status"], "partial", "single: {single}");
+}

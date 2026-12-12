@@ -222,6 +222,11 @@ async fn lifecycle_order_status_round_trip_all_variants() {
         let fetched = repo(&pool).find_by_id(id).await.unwrap().unwrap();
         assert_eq!(fetched.status, *s, "fresh read decode for {s:?}");
         assert_eq!(labels(&pool, id).await.0, LIFECYCLE_LABELS[i]);
+        assert_eq!(
+            s.as_label(),
+            LIFECYCLE_LABELS[i],
+            "as_label drift for {s:?}"
+        );
     }
 }
 
@@ -239,6 +244,7 @@ async fn order_payment_status_round_trip_all_variants() {
         let fetched = repo(&pool).find_by_id(id).await.unwrap().unwrap();
         assert_eq!(fetched.payment_status, *s, "fresh read decode for {s:?}");
         assert_eq!(labels(&pool, id).await.1, PAYMENT_LABELS[i]);
+        assert_eq!(s.as_label(), PAYMENT_LABELS[i], "as_label drift for {s:?}");
     }
 }
 
@@ -263,6 +269,11 @@ async fn models_order_status_round_trip_all_variants() {
             "models decode for {s:?}"
         );
         assert_eq!(labels(&pool, id).await.0, LIFECYCLE_LABELS[i]);
+        assert_eq!(
+            s.as_label(),
+            LIFECYCLE_LABELS[i],
+            "as_label drift for {s:?}"
+        );
     }
 }
 
@@ -287,6 +298,7 @@ async fn models_payment_status_round_trip_all_variants() {
             "models decode for {s:?}"
         );
         assert_eq!(labels(&pool, id).await.1, PAYMENT_LABELS[i]);
+        assert_eq!(s.as_label(), PAYMENT_LABELS[i], "as_label drift for {s:?}");
     }
 }
 

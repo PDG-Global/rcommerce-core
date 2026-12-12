@@ -143,7 +143,7 @@ pub fn invoice_data_from_order(
     InvoiceData {
         order_number: order.order_number.clone(),
         order_date: order.created_at.format("%B %d, %Y").to_string(),
-        status: format!("{:?}", order.status).to_lowercase(),
+        status: order.status.as_label().to_string(),
         currency: order.currency.to_string(),
         customer_email: order.customer_email.clone(),
         billing,

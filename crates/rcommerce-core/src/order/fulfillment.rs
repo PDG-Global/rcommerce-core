@@ -35,6 +35,21 @@ pub enum FulfillmentStatus {
 }
 
 impl FulfillmentStatus {
+    /// The exact `fulfillment_status` label this variant binds through
+    /// sqlx (`Canceled` renames to the British `cancelled`); see
+    /// [`super::lifecycle::OrderStatus::as_label`].
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Partial => "partial",
+            Self::Canceled => "cancelled",
+            Self::Returned => "returned",
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,

@@ -331,10 +331,9 @@ impl From<CheckoutResult> for CheckoutResultResponse {
                 order_number: order_detail.order.order_number,
                 customer_id: order_detail.order.customer_id,
                 customer_email: order_detail.order.customer_email.clone(),
-                status: format!("{:?}", order_detail.order.status).to_lowercase(),
-                payment_status: format!("{:?}", order_detail.order.payment_status).to_lowercase(),
-                fulfillment_status: format!("{:?}", order_detail.order.fulfillment_status)
-                    .to_lowercase(),
+                status: order_detail.order.status.as_label().to_string(),
+                payment_status: order_detail.order.payment_status.as_label().to_string(),
+                fulfillment_status: order_detail.order.fulfillment_status.as_label().to_string(),
                 currency: order_detail.order.currency.to_string(),
                 subtotal: order_detail.order.subtotal,
                 tax_total: order_detail.order.tax_total,

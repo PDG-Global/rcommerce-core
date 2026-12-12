@@ -90,6 +90,26 @@ pub enum OrderStatus {
     Refunded,
 }
 
+impl OrderStatus {
+    /// The exact `order_status` label this variant binds through sqlx
+    /// (`rename_all = "snake_case"`). API responses serialize with this,
+    /// not `Debug` lowercase, so `on_hold` keeps its underscore (#137).
+    /// Pinned against the database in tests/enum_labels.rs.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Processing => "processing",
+            Self::OnHold => "on_hold",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Refunded => "refunded",
+        }
+    }
+}
+
 /// Fulfillment status
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "fulfillment_status", rename_all = "snake_case")]
@@ -101,6 +121,22 @@ pub enum FulfillmentStatus {
     Delivered,
     Cancelled,
     Returned,
+}
+
+impl FulfillmentStatus {
+    /// The exact `fulfillment_status` label this variant binds through
+    /// sqlx; see [`OrderStatus::as_label`].
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Partial => "partial",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Cancelled => "cancelled",
+            Self::Returned => "returned",
+        }
+    }
 }
 
 /// Payment status
@@ -118,6 +154,23 @@ pub enum PaymentStatus {
     Cancelled,
     Refunded,
     PartiallyRefunded,
+}
+
+impl PaymentStatus {
+    /// The exact `payment_status` label this variant binds through sqlx;
+    /// see [`OrderStatus::as_label`]. `partially_refunded` keeps its
+    /// underscore (#137).
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Authorized => "authorized",
+            Self::Paid => "paid",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Refunded => "refunded",
+            Self::PartiallyRefunded => "partially_refunded",
+        }
+    }
 }
 
 /// Order item
