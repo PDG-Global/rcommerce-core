@@ -25,6 +25,25 @@ pub enum OrderStatus {
 }
 
 impl OrderStatus {
+    /// The exact `order_status` label this variant binds through sqlx
+    /// (`Canceled` renames to the British `cancelled`). API responses
+    /// serialize with this, not `Debug` lowercase, so `on_hold` keeps its
+    /// underscore (#137). Pinned against the database in
+    /// tests/enum_labels.rs.
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Processing => "processing",
+            Self::OnHold => "on_hold",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Completed => "completed",
+            Self::Canceled => "cancelled",
+            Self::Refunded => "refunded",
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,

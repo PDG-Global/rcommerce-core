@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- API order statuses now serialize as their database labels (#137):
+  `on_hold` and `partially_refunded` keep their underscores on the order
+  list/detail, checkout order-detail and invoice surfaces. They were
+  `Debug`-lowercased (`onhold`, `partiallyrefunded`), which no client
+  matching the real value could match — the storefront admin badge keys
+  on `on_hold`. New `as_label()` on the models and lifecycle status enums
+  returns the exact sqlx label, pinned against the database for every
+  variant and over HTTP for the underscore values. Client-visible
+  correction: any consumer that had adapted to the collapsed spelling
+  must use the real label. Checkout's order-detail `status` and
+  `fulfillment_status` also align from the American `canceled` to the
+  database's `cancelled`; every other surface already emitted `cancelled`.
+
 - Invoice PDFs are now ~10x smaller (#70): printpdf's `text_layout` feature
   is enabled, so saving subsets the embedded Helvetica fonts to the glyphs
   the invoice actually uses instead of embedding both full TTFs (~436 KB ->
