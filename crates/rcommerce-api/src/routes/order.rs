@@ -988,6 +988,8 @@ fn map_models_status(status: rcommerce_core::models::OrderStatus) -> LifecycleOr
         rcommerce_core::models::OrderStatus::Confirmed => LifecycleOrderStatus::Confirmed,
         rcommerce_core::models::OrderStatus::Processing => LifecycleOrderStatus::Processing,
         rcommerce_core::models::OrderStatus::OnHold => LifecycleOrderStatus::OnHold,
+        rcommerce_core::models::OrderStatus::Shipped => LifecycleOrderStatus::Shipped,
+        rcommerce_core::models::OrderStatus::Delivered => LifecycleOrderStatus::Delivered,
         rcommerce_core::models::OrderStatus::Completed => LifecycleOrderStatus::Completed,
         rcommerce_core::models::OrderStatus::Cancelled => LifecycleOrderStatus::Canceled,
         rcommerce_core::models::OrderStatus::Refunded => LifecycleOrderStatus::Refunded,

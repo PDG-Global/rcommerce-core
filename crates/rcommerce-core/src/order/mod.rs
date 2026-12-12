@@ -81,6 +81,11 @@ pub struct OrderItem {
 }
 
 /// Payment status for orders
+///
+/// Every label of the `payment_status` Postgres enum must be decodable
+/// here: the API writes `cancelled` (payment cancellation route), and
+/// rows written through `models::PaymentStatus` are read back through
+/// this one on the repository surface (#106).
 #[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
 #[sqlx(type_name = "payment_status", rename_all = "snake_case")]
 pub enum PaymentStatus {
@@ -88,6 +93,7 @@ pub enum PaymentStatus {
     Authorized,
     Paid,
     Failed,
+    Cancelled,
     Refunded,
     PartiallyRefunded,
 }

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The order/payment status enums now cover every database label (#106):
+  migration 029 adds `shipped` and `delivered` to `order_status` (the
+  lifecycle state machine already transitions through them) and
+  `partially_refunded` to `payment_status`, which previously failed to bind
+  through `sqlx::Type` with a clean type error. The models enums gain the
+  same variants, and `order::PaymentStatus` gains `Cancelled` (the API
+  payment-cancellation route already writes that label), so a row written
+  through any surface decodes through every other. The payment-status sync
+  no longer maps a `partially_refunded` payment to `pending`. Pinned per
+  variant against a real database, in both directions across the two Order
+  structs. Adding enum values is irreversible.
+
 - `count_orders` now applies the same filters as `list_orders` (#104): both
   queries build their WHERE clauses and binds from one shared filter plan,
   so payment status, fulfillment status and date bounds can no longer apply
