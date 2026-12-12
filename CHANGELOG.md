@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `count_orders` now applies the same filters as `list_orders` (#104): both
+  queries build their WHERE clauses and binds from one shared filter plan,
+  so payment status, fulfillment status and date bounds can no longer apply
+  to the list but not the count (a paginated caller's total was too high).
+  The previously dead `search` filter is wired in both: a case-insensitive
+  substring match on order number or customer email, with `%`, `_` and `\`
+  matched literally (escaped ILIKE); an empty term is no filter, not a
+  match-all pattern. Pinned per filter and combination
+  against a real database, including the search semantics and inclusive
+  date bounds.
+
 - Inventory writers now serialize on the product row (#124): the shared level
   helper (admin stock writes and Woo re-import), the refund restock, and stock
   receipts all lock the product BEFORE any level write, removing the

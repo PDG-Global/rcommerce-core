@@ -74,7 +74,107 @@ pub struct OrderFilter {
     pub fulfillment_status: Option<FulfillmentStatus>,
     pub date_from: Option<DateTime<Utc>>,
     pub date_to: Option<DateTime<Utc>>,
+    /// Case-insensitive substring match on `order_number` OR
+    /// `customer_email`. `%`, `_` and `\` in the term are matched literally
+    /// (ILIKE with backslash escaping), so a search for "100%" finds order
+    /// numbers containing "100%", not every order. An empty string is
+    /// treated as no filter (not as a match-all pattern), so it cannot drop
+    /// rows if either column ever becomes nullable.
     pub search: Option<String>,
+}
+
+/// One bound filter value, in clause order. [`filter_plan`] produces the
+/// clause text and this bind plan together, and both `list_orders` and
+/// `count_orders` apply the same plan through [`bind_filter!`], so a filter
+/// can never apply to one query and not the other (#104: count used to
+/// honour only customer_id and status while list honoured six fields).
+enum FilterBind {
+    Customer(Uuid),
+    Status(OrderStatus),
+    Payment(PaymentStatus),
+    Fulfillment(FulfillmentStatus),
+    DateFrom(DateTime<Utc>),
+    DateTo(DateTime<Utc>),
+    Search(String),
+}
+
+/// Build the shared WHERE suffix (leading " AND ..." clauses, numbered
+/// placeholders) and its bind plan for an order filter. One fixed field
+/// order; the placeholder numbers and the plan are produced in the same
+/// pass, so they cannot drift apart.
+fn filter_plan(filter: &OrderFilter) -> (String, Vec<FilterBind>) {
+    let mut sql = String::new();
+    let mut binds = Vec::new();
+    let mut idx = 0;
+    if let Some(customer_id) = filter.customer_id {
+        idx += 1;
+        sql.push_str(&format!(" AND customer_id = ${idx}"));
+        binds.push(FilterBind::Customer(customer_id));
+    }
+    if let Some(status) = &filter.status {
+        idx += 1;
+        sql.push_str(&format!(" AND status = ${idx}"));
+        binds.push(FilterBind::Status(*status));
+    }
+    if let Some(payment_status) = &filter.payment_status {
+        idx += 1;
+        sql.push_str(&format!(" AND payment_status = ${idx}"));
+        binds.push(FilterBind::Payment(*payment_status));
+    }
+    if let Some(fulfillment_status) = &filter.fulfillment_status {
+        idx += 1;
+        sql.push_str(&format!(" AND fulfillment_status = ${idx}"));
+        binds.push(FilterBind::Fulfillment(*fulfillment_status));
+    }
+    if let Some(date_from) = filter.date_from {
+        idx += 1;
+        sql.push_str(&format!(" AND created_at >= ${idx}"));
+        binds.push(FilterBind::DateFrom(date_from));
+    }
+    if let Some(date_to) = filter.date_to {
+        idx += 1;
+        sql.push_str(&format!(" AND created_at <= ${idx}"));
+        binds.push(FilterBind::DateTo(date_to));
+    }
+    // Empty term = no filter, not a match-all "%%" pattern (which would
+    // silently drop rows with a NULL number/email if those ever became
+    // nullable).
+    if let Some(search) = filter.search.as_deref().filter(|s| !s.is_empty()) {
+        idx += 1;
+        // Escape the LIKE metacharacters so the term matches literally, then
+        // wrap it in % for a substring match. One placeholder reused for both
+        // columns. ESCAPE '\' is explicit (it is also the ILIKE default).
+        let escaped = search
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        sql.push_str(&format!(
+            " AND (order_number ILIKE ${idx} ESCAPE '\\' OR customer_email ILIKE ${idx} ESCAPE '\\')"
+        ));
+        binds.push(FilterBind::Search(format!("%{escaped}%")));
+    }
+    (sql, binds)
+}
+
+/// Apply a [`filter_plan`] bind plan to a sqlx query. Works for both the
+/// `query_as` (list) and `query_scalar` (count) shapes: every arm binds one
+/// value and returns the same query type.
+macro_rules! bind_filter {
+    ($query:expr, $binds:expr) => {{
+        let mut query = $query;
+        for bind in $binds {
+            query = match bind {
+                FilterBind::Customer(v) => query.bind(v),
+                FilterBind::Status(v) => query.bind(v),
+                FilterBind::Payment(v) => query.bind(v),
+                FilterBind::Fulfillment(v) => query.bind(v),
+                FilterBind::DateFrom(v) => query.bind(v),
+                FilterBind::DateTo(v) => query.bind(v),
+                FilterBind::Search(v) => query.bind(v),
+            };
+        }
+        query
+    }};
 }
 
 /// PostgreSQL implementation of OrderRepository
@@ -112,92 +212,24 @@ impl OrderRepository for PostgresOrderRepository {
     }
 
     async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>> {
-        let mut sql = String::from("SELECT * FROM orders WHERE 1=1");
-        let mut bind_idx = 0;
-
-        if filter.customer_id.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND customer_id = ${}", bind_idx));
-        }
-        if filter.status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND status = ${}", bind_idx));
-        }
-        if filter.payment_status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND payment_status = ${}", bind_idx));
-        }
-        if filter.fulfillment_status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND fulfillment_status = ${}", bind_idx));
-        }
-        if filter.date_from.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND created_at >= ${}", bind_idx));
-        }
-        if filter.date_to.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND created_at <= ${}", bind_idx));
-        }
-
-        sql.push_str(" ORDER BY created_at DESC");
-
-        let mut query = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(sql.as_str()));
-
-        if let Some(customer_id) = filter.customer_id {
-            query = query.bind(customer_id);
-        }
-        if let Some(status) = &filter.status {
-            query = query.bind(status);
-        }
-        if let Some(payment_status) = &filter.payment_status {
-            query = query.bind(payment_status);
-        }
-        if let Some(fulfillment_status) = &filter.fulfillment_status {
-            query = query.bind(fulfillment_status);
-        }
-        if let Some(date_from) = filter.date_from {
-            query = query.bind(date_from);
-        }
-        if let Some(date_to) = filter.date_to {
-            query = query.bind(date_to);
-        }
-
-        let orders = query
+        let (clauses, binds) = filter_plan(filter);
+        let sql = format!("SELECT * FROM orders WHERE 1=1{clauses} ORDER BY created_at DESC");
+        let query = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(sql.as_str()));
+        let orders = bind_filter!(query, binds)
             .fetch_all(&self.db)
             .await
             .map_err(|e| Error::Other(format!("Failed to fetch orders: {}", e)))?;
-
         Ok(orders)
     }
 
     async fn count_orders(&self, filter: &OrderFilter) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM orders WHERE 1=1");
-        let mut bind_idx = 0;
-
-        if filter.customer_id.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND customer_id = ${}", bind_idx));
-        }
-        if filter.status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND status = ${}", bind_idx));
-        }
-
-        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()));
-
-        if let Some(customer_id) = filter.customer_id {
-            query = query.bind(customer_id);
-        }
-        if let Some(status) = &filter.status {
-            query = query.bind(status);
-        }
-
-        let count = query
+        let (clauses, binds) = filter_plan(filter);
+        let sql = format!("SELECT COUNT(*) FROM orders WHERE 1=1{clauses}");
+        let query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()));
+        let count = bind_filter!(query, binds)
             .fetch_one(&self.db)
             .await
             .map_err(|e| Error::Other(format!("Failed to count orders: {}", e)))?;
-
         Ok(count)
     }
 
