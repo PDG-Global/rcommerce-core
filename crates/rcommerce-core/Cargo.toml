@@ -118,7 +118,7 @@ handlebars = { workspace = true }
 lru = "0.19"
 
 # PDF generation (invoices)
-printpdf = { version = "0.13", default-features = false, features = ["images"] }
+printpdf = { version = "0.13", default-features = false, features = ["images", "text_layout"] }
 png = "0.18"
 
 [dev-dependencies]

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Invoice PDFs are now ~10x smaller (#70): printpdf's `text_layout` feature
+  is enabled, so saving subsets the embedded Helvetica fonts to the glyphs
+  the invoice actually uses instead of embedding both full TTFs (~436 KB ->
+  ~41 KB for a standard invoice). Pinned: a size ceiling, the PDF subset tag
+  on both embedded fonts with no subsetting-fallback save warning, and a
+  parse-back round trip proving the text survives the glyph-id remap.
+
 - The order/payment status enums now cover every database label (#106):
   migration 029 adds `shipped` and `delivered` to `order_status` (the
   lifecycle state machine already transitions through them) and
