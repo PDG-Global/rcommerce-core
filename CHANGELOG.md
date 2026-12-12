@@ -11,7 +11,9 @@
   returns the exact sqlx label, pinned against the database for every
   variant and over HTTP for the underscore values. Client-visible
   correction: any consumer that had adapted to the collapsed spelling
-  must use the real label.
+  must use the real label. Checkout's order-detail `status` and
+  `fulfillment_status` also align from the American `canceled` to the
+  database's `cancelled`; every other surface already emitted `cancelled`.
 
 - Invoice PDFs are now ~10x smaller (#70): printpdf's `text_layout` feature
   is enabled, so saving subsets the embedded Helvetica fonts to the glyphs
