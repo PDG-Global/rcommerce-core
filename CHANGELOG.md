@@ -61,10 +61,24 @@
   to the list but not the count (a paginated caller's total was too high).
   The previously dead `search` filter is wired in both: a case-insensitive
   substring match on order number or customer email, with `%`, `_` and `\`
-  matched literally (escaped ILIKE); an empty term is no filter, not a
-  match-all pattern. Pinned per filter and combination
+  matched literally (escaped ILIKE, no explicit ESCAPE clause so it also
+  works under standard_conforming_strings = off); an empty or
+  whitespace-only term is no filter, not a match-all pattern. Pinned per
+  filter and combination
   against a real database, including the search semantics and inclusive
   date bounds.
+
+- Order-list search edge cases and tie-break hardening (#134): NUL bytes in
+  a search term are stripped (PostgreSQL text cannot contain 0x00; the bind
+  failed with `invalid byte sequence 0x00`), and a term left empty afterwards
+  is no filter; `list_orders` breaks equal-`created_at` ties by `id DESC`
+  (previously unstable physical order across runs); the `OrderFilter.search`
+  doc notes that non-ASCII case-insensitivity follows the database collation
+  (`en_US.UTF-8`/ICU match `ÉMILE@` to `émile@`, `LC_CTYPE=C` does not) and
+  that surrounding whitespace in a non-empty term stays literal. Pinned: a
+  NUL-carrying term searches its printable remainder in both queries, a
+  NUL-only term is no filter, and 20 consecutive lists of equal-timestamp
+  rows agree on id-descending order.
 
 - Inventory writers now serialize on the product row (#124): the shared level
   helper (admin stock writes and Woo re-import), the refund restock, and stock

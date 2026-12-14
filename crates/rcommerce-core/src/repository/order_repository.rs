@@ -77,9 +77,15 @@ pub struct OrderFilter {
     /// Case-insensitive substring match on `order_number` OR
     /// `customer_email`. `%`, `_` and `\` in the term are matched literally
     /// (ILIKE with backslash escaping), so a search for "100%" finds order
-    /// numbers containing "100%", not every order. An empty string is
-    /// treated as no filter (not as a match-all pattern), so it cannot drop
-    /// rows if either column ever becomes nullable.
+    /// numbers containing "100%", not every order. An empty or
+    /// whitespace-only string is treated as no filter (not as a match-all
+    /// pattern), so it cannot drop rows if either column ever becomes
+    /// nullable; surrounding whitespace in a non-empty term stays literal.
+    /// NUL bytes are stripped (they cannot exist in a PostgreSQL text value
+    /// and would fail the bind); a term left empty afterwards is no filter.
+    /// Non-ASCII case-insensitivity follows the database collation: under
+    /// `en_US.UTF-8` or ICU, `ÉMILE@` matches `émile@`; under `LC_CTYPE=C`
+    /// it does not.
     pub search: Option<String>,
 }
 
@@ -136,20 +142,26 @@ fn filter_plan(filter: &OrderFilter) -> (String, Vec<FilterBind>) {
         sql.push_str(&format!(" AND created_at <= ${idx}"));
         binds.push(FilterBind::DateTo(date_to));
     }
-    // Empty term = no filter, not a match-all "%%" pattern (which would
-    // silently drop rows with a NULL number/email if those ever became
-    // nullable).
-    if let Some(search) = filter.search.as_deref().filter(|s| !s.is_empty()) {
+    // Empty or whitespace-only term = no filter, not a match-all "%%"
+    // pattern (which would silently drop rows with a NULL number/email if
+    // those ever became nullable). NUL bytes are stripped first: they cannot
+    // exist in a PostgreSQL text value, and binding one fails with `invalid
+    // byte sequence 0x00` (a 500 for any HTTP caller); a term left empty
+    // afterwards is no filter, like any empty term.
+    let search_nul_free = filter.search.as_deref().map(|s| s.replace('\0', ""));
+    if let Some(search) = search_nul_free.as_deref().filter(|s| !s.trim().is_empty()) {
         idx += 1;
         // Escape the LIKE metacharacters so the term matches literally, then
         // wrap it in % for a substring match. One placeholder reused for both
-        // columns. ESCAPE '\' is explicit (it is also the ILIKE default).
+        // columns. No explicit ESCAPE clause: backslash is already the
+        // LIKE/ILIKE default, and an ESCAPE '\' literal is a syntax error
+        // under standard_conforming_strings = off.
         let escaped = search
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
         sql.push_str(&format!(
-            " AND (order_number ILIKE ${idx} ESCAPE '\\' OR customer_email ILIKE ${idx} ESCAPE '\\')"
+            " AND (order_number ILIKE ${idx} OR customer_email ILIKE ${idx})"
         ));
         binds.push(FilterBind::Search(format!("%{escaped}%")));
     }
@@ -213,7 +225,11 @@ impl OrderRepository for PostgresOrderRepository {
 
     async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>> {
         let (clauses, binds) = filter_plan(filter);
-        let sql = format!("SELECT * FROM orders WHERE 1=1{clauses} ORDER BY created_at DESC");
+        // id DESC breaks created_at ties deterministically (the API route
+        // already does this); without it, equal-timestamp rows come back in
+        // unstable physical order across runs.
+        let sql =
+            format!("SELECT * FROM orders WHERE 1=1{clauses} ORDER BY created_at DESC, id DESC");
         let query = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(sql.as_str()));
         let orders = bind_filter!(query, binds)
             .fetch_all(&self.db)

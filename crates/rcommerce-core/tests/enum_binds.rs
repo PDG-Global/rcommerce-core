@@ -238,7 +238,7 @@ async fn repo_list_and_count_filters_use_enum_labels() {
     assert_eq!(repo(&pool).count_orders(&filter).await.unwrap(), 1);
 
     // Fulfillment and payment filters bind typed too (single-word labels).
-    // count_orders only supports customer+status, so count via list here.
+    // count_orders applies the same shared filter plan as list (#104).
     let mut filter = repo_filter(customer, None);
     filter.fulfillment_status = Some(FulfillmentStatus::Partial);
     filter.payment_status = Some(PaymentStatus::Authorized);
