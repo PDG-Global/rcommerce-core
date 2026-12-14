@@ -269,7 +269,13 @@ fn load_logo_image() -> Result<RawImage> {
 pub fn generate_invoice_pdf(data: &InvoiceData) -> Result<Vec<u8>> {
     let doc = build_invoice_doc(data)?;
     let mut save_warnings = Vec::new();
-    Ok(doc.save(&PdfSaveOptions::default(), &mut save_warnings))
+    let pdf = doc.save(&PdfSaveOptions::default(), &mut save_warnings);
+    // #139: a silent subsetting fallback (back to ~436 KB full-font invoices)
+    // must not go unlogged.
+    for w in &save_warnings {
+        tracing::warn!("invoice PDF save warning: {}", w.msg);
+    }
+    Ok(pdf)
 }
 
 /// Build the invoice document without saving it, so tests can capture the
@@ -837,7 +843,9 @@ mod tests {
 
     /// Subset evidence: a subset font carries the six-uppercase-letter '+'
     /// tag on /BaseFont (a full embed must not), and save() reports no
-    /// subsetting fallback. Both embedded fonts must be tagged.
+    /// subsetting fallback. Each embedded font appears TWICE under /BaseFont
+    /// (4 tagged entries for two fonts); #139: require all 4 entries AND 2
+    /// distinct tagged names, so one subset font alone cannot pass.
     #[test]
     fn invoice_fonts_are_subset_tagged_no_fallback() {
         let doc = build_invoice_doc(&sample_invoice()).expect("invoice doc build failed");
@@ -853,23 +861,41 @@ mod tests {
         }
         let s = String::from_utf8_lossy(&pdf);
         let mut tagged = 0usize;
+        let mut names: Vec<String> = Vec::new();
         for (i, _) in s.match_indices("/BaseFont") {
             let rest = s[i + "/BaseFont".len()..].trim_start();
             let name = rest.trim_start_matches('/');
             let b = name.as_bytes();
             if b.len() > 7 && b[6] == b'+' && b[..6].iter().all(|c| c.is_ascii_uppercase()) {
                 tagged += 1;
+                // The font name token ends at whitespace or a PDF delimiter.
+                let token: String = name
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !"()<>[]{}/%".contains(*c))
+                    .collect();
+                if !names.contains(&token) {
+                    names.push(token);
+                }
             }
         }
         assert!(
-            tagged >= 2,
-            "expected both embedded fonts subset-tagged (XXXXXX+Name), found {tagged}"
+            tagged >= 4,
+            "expected 4 subset-tagged /BaseFont entries (each of the two fonts appears twice), found {tagged}"
+        );
+        assert!(
+            names.len() >= 2,
+            "expected 2 distinct subset-tagged font names, found {names:?}"
         );
     }
 
     /// Subsetting renumbers glyph ids; the content stream, /W and /ToUnicode
     /// must stay consistent. Parse the saved PDF back and check the invoice
     /// text survives — a broken gid_remap renders garbage.
+    ///
+    /// #139 limitation: this reads through /ToUnicode, so it cannot catch a
+    /// wrong glyph remap INSIDE the font program (ToUnicode could still map
+    /// the wrong glyph back to the right character). The pixel-level
+    /// comparison covers that today; keep one if this pin suite is reworked.
     #[test]
     fn invoice_text_survives_subset_round_trip() {
         let pdf = generate_invoice_pdf(&sample_invoice()).expect("pdf generation failed");

@@ -117,8 +117,11 @@ handlebars = { workspace = true }
 # LRU Cache support  
 lru = "0.19"
 
-# PDF generation (invoices)
-printpdf = { version = "0.13", default-features = false, features = ["images", "text_layout"] }
+# PDF generation (invoices). Exact pin (#139): the text_layout feature pulls
+# azul-layout (~900k-line GUI framework, telemetry module compiled but never
+# called on the invoice path); an exact version keeps that tree from drifting
+# unnoticed. Superseded by the Typst invoice move (#138) when it lands.
+printpdf = { version = "=0.13.1", default-features = false, features = ["images", "text_layout"] }
 png = "0.18"
 
 [dev-dependencies]
