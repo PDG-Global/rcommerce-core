@@ -353,8 +353,22 @@ pub async fn list_orders(
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
     let customer_id = auth.customer_id;
 
-    // Map WooCommerce status to rCommerce status
-    let rcommerce_status = params.status.as_ref().map(|s| unmap_order_status(s));
+    // Parse the WooCommerce status filter: `any`/empty = no filter, a comma
+    // list = match any listed. Unknown values are a 400, never a silent
+    // "pending" subset (#145).
+    let rcommerce_status = match params.status.as_deref() {
+        None => None,
+        Some(raw) => match parse_status_filter(raw) {
+            Ok(statuses) => statuses,
+            Err(bad) => {
+                return super::super::woocommerce_error(
+                    400,
+                    "woocommerce_rest_invalid_status",
+                    &format!("Invalid order status: {bad}."),
+                );
+            }
+        },
+    };
 
     // Parse after date filter (ISO8601 format)
     let after_date = params
@@ -368,18 +382,21 @@ pub async fn list_orders(
         });
 
     // If querying for "processing" status and no after parameter, filter to last 72 hours
-    let effective_after =
-        if rcommerce_status.as_deref() == Some("confirmed") && after_date.is_none() {
-            Some(chrono::Utc::now() - chrono::Duration::hours(72))
-        } else {
-            after_date
-        };
+    let effective_after = if rcommerce_status
+        .as_ref()
+        .is_some_and(|statuses| statuses.iter().any(|s| s == "confirmed"))
+        && after_date.is_none()
+    {
+        Some(chrono::Utc::now() - chrono::Duration::hours(72))
+    } else {
+        after_date
+    };
 
     let orders = if let Some(cid) = customer_id {
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = $2::order_status AND created_at >= $3 ORDER BY created_at DESC LIMIT $4 OFFSET $5",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[]) AND created_at >= $3 ORDER BY created_at DESC LIMIT $4 OFFSET $5",
                 )
                 .bind(cid)
                 .bind(status)
@@ -390,7 +407,7 @@ pub async fn list_orders(
                 .await
             } else {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = $2::order_status ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[]) ORDER BY created_at DESC LIMIT $3 OFFSET $4",
                 )
                 .bind(cid)
                 .bind(status)
@@ -425,7 +442,7 @@ pub async fn list_orders(
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = $1::order_status AND created_at >= $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = ANY($1::order_status[]) AND created_at >= $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4",
                 )
                 .bind(status)
                 .bind(after)
@@ -435,7 +452,7 @@ pub async fn list_orders(
                 .await
             } else {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = $1::order_status ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = ANY($1::order_status[]) ORDER BY created_at DESC LIMIT $2 OFFSET $3",
                 )
                 .bind(status)
                 .bind(per_page)
@@ -486,7 +503,7 @@ pub async fn list_orders(
     let total: i64 = if customer_id.is_some() {
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = $2::order_status AND created_at >= $3")
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[]) AND created_at >= $3")
                     .bind(customer_id)
                     .bind(status)
                     .bind(after)
@@ -494,7 +511,7 @@ pub async fn list_orders(
                     .await
                     .unwrap_or(0)
             } else {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = $2::order_status")
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[])")
                     .bind(customer_id)
                     .bind(status)
                     .fetch_one(state.db.pool())
@@ -522,18 +539,20 @@ pub async fn list_orders(
     } else {
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE status = $1::order_status AND created_at >= $2")
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE status = ANY($1::order_status[]) AND created_at >= $2")
                     .bind(status)
                     .bind(after)
                     .fetch_one(state.db.pool())
                     .await
                     .unwrap_or(0)
             } else {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE status = $1::order_status")
-                    .bind(status)
-                    .fetch_one(state.db.pool())
-                    .await
-                    .unwrap_or(0)
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM orders WHERE status = ANY($1::order_status[])",
+                )
+                .bind(status)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap_or(0)
             }
         } else {
             if let Some(after) = effective_after {

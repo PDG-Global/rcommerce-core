@@ -1657,3 +1657,171 @@ async fn on_hold_order_reports_on_hold_on_get_and_list() -> anyhow::Result<()> {
     assert_eq!(entry["status"], "on-hold", "list status: {entry}");
     Ok(())
 }
+
+/// GET the Woo order list with an optional status filter (per_page=100 so a
+/// shared scratch DB's older rows can't push this test's fresh orders off the
+/// page). Returns (http status, listed ids, body).
+async fn wc_order_list(
+    app: &TestApp,
+    key: &(String, String),
+    status: Option<&str>,
+) -> anyhow::Result<(u16, Vec<String>, serde_json::Value)> {
+    let mut req = app
+        .http_client
+        .get(format!("{}/wp-json/wc/v3/orders", app.base_url()))
+        .basic_auth(format!("ck_{}", key.0), Some(format!("cs_{}", key.1)))
+        .query(&[("per_page", "100")]);
+    if let Some(s) = status {
+        req = req.query(&[("status", s)]);
+    }
+    let response = req.send().await?;
+    let code = response.status().as_u16();
+    let body: serde_json::Value = response.json().await?;
+    let ids = body
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| o["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((code, ids, body))
+}
+
+/// #145: `status=any` is the standard WooCommerce "all statuses" value — it
+/// must return orders of every status, not a silent pending-only subset.
+/// No status parameter is the control and behaves the same.
+#[tokio::test]
+async fn status_any_returns_orders_of_every_status() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P-any").await?;
+    let key = app.create_api_key(None, &["orders:read"]).await?;
+    let mut ids = Vec::new();
+    for status in [
+        "pending",
+        "confirmed",
+        "processing",
+        "on_hold",
+        "completed",
+        "cancelled",
+        "refunded",
+    ] {
+        ids.push(
+            app.create_order_full(Some(&customer), product_id, status, "paid", "pending")
+                .await?,
+        );
+    }
+    for filter in [Some("any"), None] {
+        let (code, listed, body) = wc_order_list(&app, &key, filter).await?;
+        assert_eq!(code, 200, "filter {filter:?} must succeed: {body}");
+        for id in &ids {
+            let int = app.wc_order_int(*id).await?.to_string();
+            assert!(
+                listed.contains(&int),
+                "filter {filter:?} must include order {id} ({int}): {listed:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// #145: a comma-separated status list matches the union of the listed
+/// statuses, and nothing else.
+#[tokio::test]
+async fn status_comma_list_matches_union() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P-list").await?;
+    let key = app.create_api_key(None, &["orders:read"]).await?;
+    let confirmed = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+    let processing = app
+        .create_order_full(Some(&customer), product_id, "processing", "paid", "pending")
+        .await?;
+    let on_hold = app
+        .create_order_full(Some(&customer), product_id, "on_hold", "paid", "pending")
+        .await?;
+    let pending = app
+        .create_order_full(Some(&customer), product_id, "pending", "paid", "pending")
+        .await?;
+    let completed = app
+        .create_order_full(Some(&customer), product_id, "completed", "paid", "shipped")
+        .await?;
+
+    let (code, listed, body) = wc_order_list(&app, &key, Some("processing,on-hold")).await?;
+    assert_eq!(code, 200, "comma list must succeed: {body}");
+    for id in [confirmed, processing, on_hold] {
+        let int = app.wc_order_int(id).await?.to_string();
+        assert!(
+            listed.contains(&int),
+            "union must include {id} ({int}): {listed:?}"
+        );
+    }
+    for id in [pending, completed] {
+        let int = app.wc_order_int(id).await?.to_string();
+        assert!(
+            !listed.contains(&int),
+            "union must exclude {id} ({int}): {listed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// #145: `status=processing` matches BOTH internal statuses that
+/// map_order_status reports as "processing" (confirmed and processing).
+#[tokio::test]
+async fn status_processing_matches_confirmed_and_processing() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P-proc").await?;
+    let key = app.create_api_key(None, &["orders:read"]).await?;
+    let confirmed = app
+        .create_order_full(Some(&customer), product_id, "confirmed", "paid", "pending")
+        .await?;
+    let processing = app
+        .create_order_full(Some(&customer), product_id, "processing", "paid", "pending")
+        .await?;
+    let pending = app
+        .create_order_full(Some(&customer), product_id, "pending", "paid", "pending")
+        .await?;
+
+    let (code, listed, body) = wc_order_list(&app, &key, Some("processing")).await?;
+    assert_eq!(code, 200, "processing filter must succeed: {body}");
+    for id in [confirmed, processing] {
+        let int = app.wc_order_int(id).await?.to_string();
+        assert!(
+            listed.contains(&int),
+            "processing must include {id} ({int}): {listed:?}"
+        );
+    }
+    let int = app.wc_order_int(pending).await?.to_string();
+    assert!(
+        !listed.contains(&int),
+        "processing must exclude pending {int}: {listed:?}"
+    );
+    Ok(())
+}
+
+/// #145: unknown status values are refused with a 400 and a clear Woo error
+/// code — never a 200 with a silent pending-only subset.
+#[tokio::test]
+async fn list_unknown_status_refused_with_400() -> anyhow::Result<()> {
+    let app = TestApp::new().await?;
+    let (customer, _) = app.create_test_customer().await?;
+    let product_id = app.create_test_product("P-bad").await?;
+    let key = app.create_api_key(None, &["orders:read"]).await?;
+    app.create_order_full(Some(&customer), product_id, "pending", "paid", "pending")
+        .await?;
+
+    for bad in ["bogus", "trash", "processing,bogus", "processing,", "ANY"] {
+        let (code, _, body) = wc_order_list(&app, &key, Some(bad)).await?;
+        assert_eq!(code, 400, "status={bad} must be refused: {body}");
+        assert_eq!(
+            body["code"], "woocommerce_rest_invalid_status",
+            "status={bad} error code: {body}"
+        );
+    }
+    Ok(())
+}

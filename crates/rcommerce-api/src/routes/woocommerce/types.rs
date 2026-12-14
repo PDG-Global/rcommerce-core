@@ -193,6 +193,40 @@ pub fn unmap_order_status(wc_status: &str) -> String {
     .to_string()
 }
 
+/// Parse a WooCommerce `status` list filter into internal order statuses.
+///
+/// Standard WooCommerce semantics: `any` (or an empty value) means no status
+/// filter; a comma-separated list matches any of the listed statuses.
+/// Unrecognized values are an error — never a silent fall-through to
+/// "pending" (#145). `processing` covers both internal `confirmed` and
+/// `processing`, since map_order_status reports both as "processing".
+pub fn parse_status_filter(raw: &str) -> Result<Option<Vec<String>>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "any" {
+        return Ok(None);
+    }
+    let mut statuses: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        let mapped: &[&str] = match part {
+            "pending" => &["pending"],
+            "processing" => &["confirmed", "processing"],
+            "on-hold" => &["on_hold"],
+            "completed" => &["completed"],
+            "cancelled" => &["cancelled"],
+            "refunded" => &["refunded"],
+            "failed" => &["cancelled"],
+            _ => return Err(part.to_string()),
+        };
+        for status in mapped {
+            if !statuses.iter().any(|s| s == status) {
+                statuses.push((*status).to_string());
+            }
+        }
+    }
+    Ok(Some(statuses))
+}
+
 /// Fulfillment status implied by a WooCommerce order status, if any
 pub fn fulfillment_for_wc_status(wc_status: &str) -> Option<&'static str> {
     match wc_status {
@@ -228,5 +262,51 @@ mod wc_status_tests {
         assert_eq!(unmap_order_status("processing"), "confirmed");
         assert_eq!(unmap_order_status("on-hold"), "on_hold");
         assert_eq!(unmap_order_status("cancelled"), "cancelled");
+    }
+
+    #[test]
+    fn test_parse_status_filter_any_and_empty() {
+        assert_eq!(parse_status_filter("any"), Ok(None));
+        assert_eq!(parse_status_filter(""), Ok(None));
+        assert_eq!(parse_status_filter("  "), Ok(None));
+    }
+
+    #[test]
+    fn test_parse_status_filter_single_and_list() {
+        assert_eq!(
+            parse_status_filter("completed"),
+            Ok(Some(vec!["completed".to_string()]))
+        );
+        // processing covers both internal statuses that report as "processing"
+        assert_eq!(
+            parse_status_filter("processing,on-hold"),
+            Ok(Some(vec![
+                "confirmed".to_string(),
+                "processing".to_string(),
+                "on_hold".to_string()
+            ]))
+        );
+        // failed maps to cancelled; duplicates collapse
+        assert_eq!(
+            parse_status_filter("failed,cancelled"),
+            Ok(Some(vec!["cancelled".to_string()]))
+        );
+        assert_eq!(
+            parse_status_filter(" processing , completed "),
+            Ok(Some(vec![
+                "confirmed".to_string(),
+                "processing".to_string(),
+                "completed".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_parse_status_filter_unknown_is_error() {
+        assert_eq!(parse_status_filter("bogus"), Err("bogus".to_string()));
+        assert!(parse_status_filter("trash").is_err());
+        assert!(parse_status_filter("ANY").is_err());
+        assert!(parse_status_filter("processing,bogus").is_err());
+        assert!(parse_status_filter("processing,").is_err());
     }
 }
