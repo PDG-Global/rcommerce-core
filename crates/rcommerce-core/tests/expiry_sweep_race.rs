@@ -13,7 +13,14 @@ use rcommerce_core::{
     repository::Database,
 };
 use sqlx::PgPool;
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// The tests in this file all drive the same expiry sweep; without
+/// serialization one test's sweep can release another's freshly seeded
+/// reservation mid-test (observed flake: the gap test's claim swept
+/// before its commit).
+static FILE_LOCK: Mutex<()> = Mutex::const_new(());
 
 fn test_db_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -120,6 +127,7 @@ async fn reserved_units(pool: &PgPool, product_id: Uuid) -> i32 {
 /// committed and its units must stay reserved.
 #[tokio::test]
 async fn sweep_skips_claim_committed_in_the_gap() {
+    let _guard = FILE_LOCK.lock().await;
     let Some(pool) = pool().await else {
         return;
     };
@@ -154,6 +162,7 @@ async fn sweep_skips_claim_committed_in_the_gap() {
 /// Normal path still works: an untouched expired reservation is released.
 #[tokio::test]
 async fn sweep_releases_still_expired_claim() {
+    let _guard = FILE_LOCK.lock().await;
     let Some(pool) = pool().await else {
         return;
     };
@@ -169,6 +178,7 @@ async fn sweep_releases_still_expired_claim() {
 /// sweep variant is a no-op.
 #[tokio::test]
 async fn sweep_release_refuses_committed_directly() {
+    let _guard = FILE_LOCK.lock().await;
     let Some(pool) = pool().await else {
         return;
     };
