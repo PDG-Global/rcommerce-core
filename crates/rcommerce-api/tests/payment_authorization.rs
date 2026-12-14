@@ -430,8 +430,11 @@ async fn send_webhook(
 #[ignore = "Requires PostgreSQL TEST_DATABASE_URL"]
 async fn payment_lookups_are_scoped_to_owner_and_gateway_disambiguated() -> anyhow::Result<()> {
     let pool = test_pool().await?;
-    let primary_id = "identity-primary";
-    let other_id = "identity-other";
+    // Gateway ids carry a per-run suffix (#140): the partial unique index on
+    // (gateway, gateway_payment_id) would otherwise reject a re-run against
+    // the same database, since the seeded intent ids are fixed literals.
+    let primary_id = format!("identity-primary-{}", &Uuid::new_v4().to_string()[..8]);
+    let other_id = format!("identity-other-{}", &Uuid::new_v4().to_string()[..8]);
     let primary = SecondaryGateway::default();
     let other = SecondaryGateway::default();
     let mut payment_service = PaymentService::new(primary_id.to_string());
@@ -444,11 +447,18 @@ async fn payment_lookups_are_scoped_to_owner_and_gateway_disambiguated() -> anyh
     let first_order = create_order(&pool, Some(owner), "identity@example.com").await?;
     let other_order = create_order(&pool, Some(owner), "identity@example.com").await?;
     // The same provider identifier at two gateways.
-    seed_payment(&pool, first_order, primary_id, "secondary_intent_1", "paid").await?;
+    seed_payment(
+        &pool,
+        first_order,
+        &primary_id,
+        "secondary_intent_1",
+        "paid",
+    )
+    .await?;
     let other_payment_id = seed_payment(
         &pool,
         other_order,
-        other_id,
+        &other_id,
         "secondary_intent_1",
         "pending",
     )
@@ -538,7 +548,7 @@ async fn payment_lookups_are_scoped_to_owner_and_gateway_disambiguated() -> anyh
 #[ignore = "Requires PostgreSQL TEST_DATABASE_URL"]
 async fn webhook_lookup_is_scoped_to_path_gateway() -> anyhow::Result<()> {
     let pool = test_pool().await?;
-    let gateway_id = "webhook-owner";
+    let gateway_id = format!("webhook-owner-{}", &Uuid::new_v4().to_string()[..8]);
     let secondary = SecondaryGateway::default();
     let mut payment_service = PaymentService::new(gateway_id.to_string());
     payment_service.register_gateway(gateway_id.to_string(), Box::new(secondary));
@@ -549,7 +559,14 @@ async fn webhook_lookup_is_scoped_to_path_gateway() -> anyhow::Result<()> {
     let state = test_app_state(pool.clone(), payment_service).await;
     let owner = create_customer(&pool, &format!("webhook-{}@example.com", Uuid::new_v4())).await?;
     let order_id = create_order(&pool, Some(owner), "webhook@example.com").await?;
-    seed_payment(&pool, order_id, gateway_id, "secondary_intent_1", "pending").await?;
+    seed_payment(
+        &pool,
+        order_id,
+        &gateway_id,
+        "secondary_intent_1",
+        "pending",
+    )
+    .await?;
 
     send_webhook(
         &state,
@@ -571,7 +588,7 @@ async fn webhook_lookup_is_scoped_to_path_gateway() -> anyhow::Result<()> {
 
     send_webhook(
         &state,
-        gateway_id,
+        &gateway_id,
         WebhookEventType::PaymentSucceeded,
         "secondary_intent_1",
         None,
@@ -593,7 +610,7 @@ async fn webhook_lookup_is_scoped_to_path_gateway() -> anyhow::Result<()> {
 #[ignore = "Requires PostgreSQL TEST_DATABASE_URL"]
 async fn synchronous_partial_refund_stays_paid_without_a_webhook() -> anyhow::Result<()> {
     let pool = test_pool().await?;
-    let gateway_id = "refund-sync-partial";
+    let gateway_id = format!("refund-sync-partial-{}", &Uuid::new_v4().to_string()[..8]);
     let secondary = SecondaryGateway::default();
     let mut payment_service = PaymentService::new(gateway_id.to_string());
     payment_service.register_gateway(gateway_id.to_string(), Box::new(secondary));
@@ -603,7 +620,7 @@ async fn synchronous_partial_refund_stays_paid_without_a_webhook() -> anyhow::Re
         &format!("sync-refund-{}@example.com", Uuid::new_v4()),
     )
     .await?;
-    let order_id = create_paid_order(&state, &pool, owner, gateway_id).await?;
+    let order_id = create_paid_order(&state, &pool, owner, &gateway_id).await?;
 
     let _ = refund_payment(
         State(state.clone()),
@@ -636,7 +653,7 @@ async fn synchronous_partial_refund_stays_paid_without_a_webhook() -> anyhow::Re
 
     send_webhook(
         &state,
-        gateway_id,
+        &gateway_id,
         WebhookEventType::PaymentPartiallyRefunded,
         "secondary_intent_1",
         Some("secondary_refund_1"),
@@ -664,7 +681,10 @@ async fn synchronous_partial_refund_stays_paid_without_a_webhook() -> anyhow::Re
 #[ignore = "Requires PostgreSQL TEST_DATABASE_URL"]
 async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> anyhow::Result<()> {
     let pool = test_pool().await?;
-    let gateway_id = "refund-webhook-cumulative";
+    let gateway_id = format!(
+        "refund-webhook-cumulative-{}",
+        &Uuid::new_v4().to_string()[..8]
+    );
     let secondary = SecondaryGateway::default();
     let mut payment_service = PaymentService::new(gateway_id.to_string());
     payment_service.register_gateway(gateway_id.to_string(), Box::new(secondary));
@@ -674,7 +694,7 @@ async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> an
         &format!("webhook-refund-{}@example.com", Uuid::new_v4()),
     )
     .await?;
-    let order_id = create_paid_order(&state, &pool, owner, gateway_id).await?;
+    let order_id = create_paid_order(&state, &pool, owner, &gateway_id).await?;
     let payment_id: Uuid = sqlx::query_scalar("SELECT id FROM payments WHERE order_id = $1")
         .bind(order_id)
         .fetch_one(&pool)
@@ -690,7 +710,7 @@ async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> an
 
     send_webhook(
         &state,
-        gateway_id,
+        &gateway_id,
         WebhookEventType::PaymentPartiallyRefunded,
         "webhook_refund_partial",
         Some("secondary_intent_1"),
@@ -718,7 +738,7 @@ async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> an
 
     send_webhook(
         &state,
-        gateway_id,
+        &gateway_id,
         WebhookEventType::PaymentRefunded,
         "webhook_refund_full",
         Some("secondary_intent_1"),
@@ -747,7 +767,7 @@ async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> an
 
     send_webhook(
         &state,
-        gateway_id,
+        &gateway_id,
         WebhookEventType::PaymentRefunded,
         "webhook_refund_full",
         Some("secondary_intent_1"),
@@ -768,7 +788,7 @@ async fn refund_webhooks_reconcile_partial_then_full_with_actual_amounts() -> an
 #[ignore = "Requires PostgreSQL TEST_DATABASE_URL"]
 async fn migration_022_upgrade_handles_legacy_duplicate_identifiers() -> anyhow::Result<()> {
     let pool = test_pool().await?;
-    let schema = format!("payment_022_{}", Uuid::new_v4().simple());
+    let schema = format!("payment_022_{}", &Uuid::new_v4().to_string()[..8]);
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&pool)
         .await?;
@@ -880,7 +900,7 @@ async fn migration_022_upgrade_handles_legacy_duplicate_identifiers() -> anyhow:
 #[ignore = "Requires PostgreSQL TEST_DATABASE_URL"]
 async fn cancelled_status_polls_finalize_orders_and_release_reservations() -> anyhow::Result<()> {
     let pool = test_pool().await?;
-    let gateway_id = "cancel-poll";
+    let gateway_id = format!("cancel-poll-{}", &Uuid::new_v4().to_string()[..8]);
     let poll_gateway = SecondaryGateway::default();
     let mut payment_service = PaymentService::new(gateway_id.to_string());
     payment_service.register_gateway(gateway_id.to_string(), Box::new(poll_gateway.clone()));
@@ -896,7 +916,7 @@ async fn cancelled_status_polls_finalize_orders_and_release_reservations() -> an
     seed_payment(
         &pool,
         poll_order,
-        gateway_id,
+        &gateway_id,
         "cancel_poll_intent",
         "pending",
     )
@@ -919,7 +939,10 @@ async fn cancelled_status_polls_finalize_orders_and_release_reservations() -> an
 async fn succeeded_failed_and_cancelled_webhooks_preserve_refunded_payments() -> anyhow::Result<()>
 {
     let pool = test_pool().await?;
-    let gateway_id = "refunded-terminal-webhooks";
+    let gateway_id = format!(
+        "refunded-terminal-webhooks-{}",
+        &Uuid::new_v4().to_string()[..8]
+    );
     let secondary = SecondaryGateway::default();
     let mut payment_service = PaymentService::new(gateway_id.to_string());
     payment_service.register_gateway(gateway_id.to_string(), Box::new(secondary));
@@ -929,7 +952,7 @@ async fn succeeded_failed_and_cancelled_webhooks_preserve_refunded_payments() ->
         &format!("terminal-refund-{}@example.com", Uuid::new_v4()),
     )
     .await?;
-    let order_id = create_paid_order(&state, &pool, owner, gateway_id).await?;
+    let order_id = create_paid_order(&state, &pool, owner, &gateway_id).await?;
     let _ = refund_payment(
         State(state.clone()),
         Extension(admin()),
@@ -948,7 +971,7 @@ async fn succeeded_failed_and_cancelled_webhooks_preserve_refunded_payments() ->
     ] {
         send_webhook(
             &state,
-            gateway_id,
+            &gateway_id,
             event_type,
             "secondary_intent_1",
             None,
