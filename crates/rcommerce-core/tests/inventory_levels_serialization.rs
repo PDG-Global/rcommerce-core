@@ -1507,3 +1507,104 @@ async fn concurrent_helper_sets_serialize_on_product_lock() {
     );
     assert_eq!(reserved, 0);
 }
+
+/// #130: the expiry sweep must never release a claim that committed in the
+/// list-then-lock gap. Staged: the sweep's unlocked list sees the expired
+/// ACTIVE claim; a payment tx holds the row, flips it COMMITTED and lands
+/// while the sweep's flip queues on the row lock; the guarded UPDATE then
+/// matches nothing — the claim stays committed and its units stay reserved.
+/// Reverting the sweep to the old per-row release_reservation reddens this
+/// pin: the committed branch restocks a paid claim and flips it to released.
+#[tokio::test]
+async fn expiry_sweep_skips_claim_committed_in_the_gap() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let (product_id, location_id) = seed(&pool).await;
+    insert_level(&pool, product_id, location_id, 10).await;
+    let reservation_id = seed_reservation(&pool, product_id, location_id, 2, "active").await;
+    sqlx::query(
+        "UPDATE stock_reservations SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+    )
+    .bind(reservation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The payment commit that lands in the gap: holds the reservation row,
+    // moves the level exactly as commit_reservation does (8/2), flips the
+    // claim — all uncommitted while the sweep lists and queues.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM stock_reservations WHERE id = $1 FOR UPDATE")
+        .bind(reservation_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE inventory_levels SET available_quantity = available_quantity - 2, \
+         reserved_quantity = reserved_quantity + 2 \
+         WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL",
+    )
+    .bind(product_id)
+    .bind(location_id)
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+
+    let pool_s = pool.clone();
+    let sweep = tokio::spawn(async move {
+        InventoryService::new(Database::new(pool_s), InventoryConfig::default())
+            .cleanup_expired_reservations()
+            .await
+    });
+    // Gate: the sweep is parked on the held reservation row (its list already
+    // ran — unlocked, it saw the still-ACTIVE expired claim).
+    let waits = || async {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE NOT l.granted AND l.locktype IN ('transactionid', 'tuple') \
+             AND a.state = 'active' AND a.pid <> pg_backend_pid() \
+                 AND a.datname = current_database() \
+             AND a.query ILIKE '%stock_reservations%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        n
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while waits().await < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waits().await >= 1,
+        "sweep never parked on the held reservation row"
+    );
+
+    sqlx::query(
+        "UPDATE stock_reservations SET status = 'committed' WHERE id = $1 AND status = 'active'",
+    )
+    .bind(reservation_id)
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+    hold.commit().await.unwrap();
+
+    let released = sweep.await.unwrap().unwrap();
+    assert_eq!(
+        released, 0,
+        "the claim committed in the gap must be skipped"
+    );
+    let (count, available, reserved) = key_rows(&pool, product_id, location_id).await;
+    assert_eq!(
+        (count, available, reserved),
+        (1, 8, 2),
+        "no restock: the paid claim's units stay reserved"
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status::text FROM stock_reservations WHERE id = $1")
+            .bind(reservation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "committed", "the paid claim must stay committed");
+}
