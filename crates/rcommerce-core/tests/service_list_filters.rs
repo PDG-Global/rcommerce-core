@@ -120,6 +120,21 @@ async fn setup() -> Option<(OrderService, Seed)> {
         customer_a: Uuid::new_v4(),
         customer_c: Uuid::new_v4(),
     };
+    // orders.customer_id FKs customers — seed the three customer rows
+    // (emails carry the id: the column is UNIQUE across runs).
+    let customer_b = Uuid::new_v4();
+    for (cid, email) in [
+        (seed.customer_a, "alpha"),
+        (customer_b, "beta"),
+        (seed.customer_c, "alpha2"),
+    ] {
+        sqlx::query("INSERT INTO customers (id, email) VALUES ($1, $2)")
+            .bind(cid)
+            .bind(format!("{email}-{cid}@example.com"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let insert = |id: Uuid,
                   number: String,
                   email: &'static str,
@@ -131,7 +146,7 @@ async fn setup() -> Option<(OrderService, Seed)> {
         let pool = pool.clone();
         async move {
             sqlx::query(
-                "INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status, created_at) VALUES ($1, $2, $3, $4, 'USD', 100, 100, $5, $6, $7, $8)",
+                "INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status, created_at) VALUES ($1, $2, $3, $4, 'USD', 100, 100, $5::order_status, $6::payment_status, $7::fulfillment_status, $8)",
             )
             .bind(id)
             .bind(number)
@@ -149,7 +164,7 @@ async fn setup() -> Option<(OrderService, Seed)> {
     let now = Utc::now();
     insert(
         seed.a,
-        "SVC132-A".into(),
+        format!("SVC132-A-{}", seed.a),
         "alpha@example.com",
         seed.customer_a,
         "confirmed",
@@ -160,9 +175,9 @@ async fn setup() -> Option<(OrderService, Seed)> {
     .await;
     insert(
         seed.b,
-        "SVC132-B".into(),
+        format!("SVC132-B-{}", seed.b),
         "beta@example.com",
-        Uuid::new_v4(),
+        customer_b,
         "cancelled",
         "refunded",
         "shipped",
@@ -171,7 +186,7 @@ async fn setup() -> Option<(OrderService, Seed)> {
     .await;
     insert(
         seed.c,
-        "OTHER-C".into(),
+        format!("OTHER-C-{}", seed.c),
         "alpha@example.com",
         seed.customer_c,
         "on_hold",
@@ -226,7 +241,8 @@ async fn service_list_honours_every_filter_field() {
         })
         .await
         .unwrap();
-    assert_eq!(ids(&got), vec![seed.b], "shipped filter isolates B");
+    assert!(ids(&got).contains(&seed.b), "shipped filter finds B");
+    assert!(!ids(&got).contains(&seed.a) && !ids(&got).contains(&seed.c));
 
     // created range: after B's day only C (A, B older).
     let got = service
@@ -260,7 +276,8 @@ async fn service_list_honours_every_filter_field() {
         })
         .await
         .unwrap();
-    assert_eq!(ids(&got), vec![seed.c], "on_hold filter isolates C");
+    assert!(ids(&got).contains(&seed.c), "on_hold filter finds C");
+    assert!(!ids(&got).contains(&seed.a) && !ids(&got).contains(&seed.b));
 
     let got = service
         .list_orders(OrderFilter {
@@ -269,5 +286,9 @@ async fn service_list_honours_every_filter_field() {
         })
         .await
         .unwrap();
-    assert_eq!(ids(&got), vec![seed.a], "customer filter isolates A");
+    assert_eq!(
+        ids(&got),
+        vec![seed.a],
+        "customer filter isolates A (customer ids are unique per run)"
+    );
 }
