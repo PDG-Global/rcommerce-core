@@ -575,7 +575,7 @@ impl OrderService {
             .ok_or_else(|| Error::not_found("Order not found"))?;
 
         // Validate transition
-        if !self.is_valid_status_transition(order.order.status, new_status) {
+        if !Self::is_valid_status_transition(order.order.status, new_status) {
             return Err(Error::validation(format!(
                 "Invalid status transition from {:?} to {:?}",
                 order.order.status, new_status
@@ -1449,7 +1449,7 @@ impl OrderService {
         Ok(())
     }
 
-    fn is_valid_status_transition(&self, from: OrderStatus, to: OrderStatus) -> bool {
+    fn is_valid_status_transition(from: OrderStatus, to: OrderStatus) -> bool {
         use OrderStatus::*;
 
         match (from, to) {
@@ -1459,6 +1459,14 @@ impl OrderService {
             (Confirmed, Processing) => true,
             // Can go from processing to shipped (sent to customer)
             (Processing, Shipped) => true,
+            // Processing can be put on hold and resumed — the lifecycle
+            // table (lifecycle::can_transition_to) and the admin dropdown
+            // both allow it; this table used to lack any path into
+            // OnHold, so the admin action always failed validation
+            // (#143). OnHold -> Canceled is covered by the wildcard
+            // below, as in the lifecycle table.
+            (Processing, OnHold) => true,
+            (OnHold, Processing) => true,
             // Can go from shipped to delivered (customer received)
             (Shipped, Delivered) => true,
             // Can go from delivered to completed (all done)
@@ -1755,6 +1763,20 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn test_service_transition_table_on_hold() {
+        // #143: the service table must agree with the lifecycle table on
+        // the OnHold paths or the admin's on_hold action always fails
+        // validation.
+        use OrderStatus::*;
+        assert!(OrderService::is_valid_status_transition(Processing, OnHold));
+        assert!(OrderService::is_valid_status_transition(OnHold, Processing));
+        assert!(OrderService::is_valid_status_transition(OnHold, Canceled));
+        // And it must NOT have widened: no skipping Pending -> Shipped.
+        assert!(!OrderService::is_valid_status_transition(Pending, Shipped));
+        assert!(!OrderService::is_valid_status_transition(OnHold, Shipped));
+    }
+
     fn test_is_valid_status_transition() {
         // Test the OrderStatus transitions directly without needing a database
         use OrderStatus::*;
