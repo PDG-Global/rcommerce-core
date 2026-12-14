@@ -849,12 +849,17 @@ async fn migration_lock_blocks_concurrent_insert() {
         // migration can block table-level RowExclusive requests). Without the
         // migration lock the insert lands immediately and the gate panics at
         // its deadline. The hold must be released before either can finish.
+        // #131: scope to THIS database — pg_locks is cluster-wide and test
+        // databases built from the same migrations can share relation OIDs,
+        // so another database's waiter could fire the gate (same class as the
+        // activity-join gates fixed in #129).
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let queued: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_locks \
-                 WHERE NOT granted AND relation = 'inventory_levels'::regclass \
-                 AND mode = 'RowExclusiveLock'",
+                "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                 WHERE NOT l.granted AND l.relation = 'inventory_levels'::regclass \
+                 AND l.mode = 'RowExclusiveLock' \
+                 AND a.datname = current_database() AND a.pid <> pg_backend_pid()",
             )
             .fetch_one(&inner_pool)
             .await
