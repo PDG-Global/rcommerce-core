@@ -1763,7 +1763,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn test_service_transition_table_on_hold() {
         // #143: the service table must agree with the lifecycle table on
         // the OnHold paths or the admin's on_hold action always fails
@@ -1777,6 +1776,7 @@ mod tests {
         assert!(!OrderService::is_valid_status_transition(OnHold, Shipped));
     }
 
+    #[test]
     fn test_is_valid_status_transition() {
         // Test the OrderStatus transitions directly without needing a database
         use OrderStatus::*;
