@@ -556,15 +556,53 @@ impl InventoryService {
         let mut released_count = 0;
 
         for reservation in expired {
-            if self
-                .release_reservation(reservation.id, reservation.quantity)
-                .await?
-            {
+            // Sweep-guarded release (#130): a claim committed since the
+            // unlocked list is skipped, never restocked-and-released.
+            if self.release_expired_reservation(reservation.id).await? {
                 released_count += 1;
             }
         }
 
         Ok(released_count)
+    }
+
+    /// Sweep-only release: end a reservation ONLY when it is still
+    /// active/expired under the row lock (#130). The expiry sweep lists
+    /// expired-active rows unlocked, then releases one by one — a payment
+    /// committing the claim in that list-then-lock gap used to hit the
+    /// Committed arm of `release_reservation_on`, which restocks and
+    /// flips the claim to released: a paid claim cancelled by the sweep,
+    /// its units handed back to available while the order expects them.
+    /// A committed claim is no longer expirable — fulfilment or refund
+    /// owns it — so the sweep skips it. The refund walk's committed
+    /// release is untouched (a fully-refunded order must restock).
+    pub async fn release_expired_reservation(&self, reservation_id: uuid::Uuid) -> Result<bool> {
+        let mut tx = self.db.pool().begin().await?;
+        let reservation = sqlx::query_as::<_, StockReservation>(
+            "SELECT * FROM stock_reservations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let changed = match reservation {
+            Some(r)
+                if matches!(
+                    r.status,
+                    ReservationStatus::Active | ReservationStatus::Expired
+                ) =>
+            {
+                sqlx::query(
+                    "UPDATE stock_reservations SET status = 'released', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(reservation_id)
+                .execute(&mut *tx)
+                .await?;
+                true
+            }
+            _ => false,
+        };
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Helper: Get available stock for a product/variant at a location.
