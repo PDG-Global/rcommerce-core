@@ -525,41 +525,31 @@ impl OrderService {
 
     /// List orders with filtering
     pub async fn list_orders(&self, filter: super::OrderFilter) -> Result<Vec<Order>> {
-        let mut query = String::from("SELECT * FROM orders WHERE 1=1");
-        let mut param_count = 0;
-
-        // Track which parameters we need to bind
-        let has_customer = filter.customer_id.is_some();
-        let has_status = filter.status.is_some();
-
-        if has_customer {
-            param_count += 1;
-            query.push_str(&format!(" AND customer_id = ${}", param_count));
-        }
-
-        if has_status {
-            param_count += 1;
-            query.push_str(&format!(" AND status = ${}", param_count));
-        }
-
-        query.push_str(" ORDER BY created_at DESC");
-
-        // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(query.as_str()));
-
-        if let Some(customer_id) = filter.customer_id {
-            query_builder = query_builder.bind(customer_id);
-        }
-        if let Some(status) = filter.status {
-            // Typed bind: sqlx::Type maps the lifecycle enum to the database
-            // labels (its Debug spelling "canceled" is NOT the Postgres
-            // value "cancelled").
-            query_builder = query_builder.bind(status);
-        }
-
-        let orders = query_builder.fetch_all(self.db.pool()).await?;
-
-        Ok(orders)
+        // Delegate to the repository: the hand-rolled query here used to
+        // honour only customer_id and status, silently dropping
+        // payment_status, fulfillment_status, the date range and
+        // order_number (#132, sibling of #104). The repository's filter
+        // plan is shared with count_orders and pinned against a real
+        // database in tests/order_filter_count.rs.
+        //
+        // Field mapping: created_after/before -> date_from/to.
+        // order_number goes through the repository's `search`
+        // (case-insensitive substring on order_number OR customer_email):
+        // a substring rather than exact match, chosen so partial order
+        // numbers work the way the admin UI's search box does.
+        let repo = crate::repository::order_repository::PostgresOrderRepository::new(
+            self.db.pool().clone(),
+        );
+        let repo_filter = crate::repository::order_repository::OrderFilter {
+            customer_id: filter.customer_id,
+            status: filter.status,
+            payment_status: filter.payment_status,
+            fulfillment_status: filter.fulfillment_status,
+            date_from: filter.created_after,
+            date_to: filter.created_before,
+            search: filter.order_number,
+        };
+        crate::repository::order_repository::OrderRepository::list_orders(&repo, &repo_filter).await
     }
 
     /// Update order status
