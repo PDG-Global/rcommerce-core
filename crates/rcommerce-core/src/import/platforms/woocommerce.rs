@@ -2167,6 +2167,46 @@ impl WooCommerceImporter {
             }
         };
 
+        // Respect an admin-set out-of-stock state (#146): when the
+        // product row says inventory_quantity = 0, a positive level write
+        // would resurrect stock the admin deliberately zeroed (the
+        // storefront reads ONLY inventory_levels, so the level alone
+        // puts it back in stock — that is how ORD-20261212-3710447845
+        // oversold). Variant level writes are exempt: variant stock
+        // lives only in inventory_levels, there is no variant-side zero
+        // to respect.
+        if variant_id.is_none() && quantity > 0 {
+            // Fail closed: if the product's stock state cannot be read,
+            // skip the write rather than risk resurrecting zeroed stock.
+            let product_stock: Option<i32> = match sqlx::query_scalar(
+                "SELECT inventory_quantity FROM products WHERE id = $1",
+            )
+            .bind(product_id)
+            .fetch_optional(pool)
+            .await
+            {
+                Ok(row) => row,
+                Err(e) => {
+                    tracing::warn!(
+                        "Skipping inventory level import for product {}: stock state unreadable: {}",
+                        product_id,
+                        e
+                    );
+                    stats.skipped += 1;
+                    return;
+                }
+            };
+            if product_stock == Some(0) {
+                tracing::warn!(
+                    "Skipping inventory level import for product {}: product is marked out of stock (inventory_quantity = 0); not resurrecting stock from Woo quantity {}",
+                    product_id,
+                    quantity
+                );
+                stats.skipped += 1;
+                return;
+            }
+        }
+
         // Re-import derives available from the committed reservations exactly
         // like the product write path: an absolute SET would hand committed
         // stock back to available (available + reserved = N + committed) and
@@ -2861,7 +2901,10 @@ mod inventory_reimport_tests {
 
     async fn insert_product(pool: &PgPool, title: &str) -> Uuid {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO products (id, title, slug, price) VALUES ($1, $2, $3, 10.00)")
+        // Mirrors an import-created product: the row carries the Woo
+        // stock quantity. Tests for the #146 out-of-stock guard set 0
+        // explicitly to represent the admin-zeroed case.
+        sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, $2, $3, 10.00, 10)")
             .bind(id)
             .bind(title)
             .bind(format!("reimport-{id}"))
@@ -3063,6 +3106,70 @@ mod inventory_reimport_tests {
             "2 on hand against a 4-unit committed claim = −2 available"
         );
         cleanup(&pool, product, customer, order).await;
+    }
+
+    /// #146: an admin-zeroed product (inventory_quantity = 0) must NOT have
+    /// stock resurrected by an import level write — the storefront reads
+    /// only inventory_levels, so the level alone would put it back on sale
+    /// (ORD-20261212-3710447845 oversold exactly this way).
+    #[tokio::test]
+    async fn reimport_skips_level_for_admin_zeroed_product() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "Admin Zeroed").await;
+        sqlx::query("UPDATE products SET inventory_quantity = 0 WHERE id = $1")
+            .bind(product)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 112, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.skipped, 1, "the level write is skipped, not written");
+        assert_eq!(
+            levels(&pool, product, None, location).await,
+            None,
+            "no level row exists for the zeroed product"
+        );
+        cleanup(&pool, product, Uuid::nil(), Uuid::nil()).await;
+    }
+
+    /// Positive control for the #146 guard: a product with stock on its row
+    /// gets its level written as before.
+    #[tokio::test]
+    async fn reimport_writes_level_when_product_in_stock() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let location = first_location(&pool).await;
+        let product = insert_product(&pool, "In Stock").await;
+        sqlx::query("UPDATE products SET inventory_quantity = 5 WHERE id = $1")
+            .bind(product)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let importer = WooCommerceImporter::new();
+        let mut stats = ImportStats::default();
+        importer
+            .create_inventory_level(&pool, product, None, 112, &mut stats)
+            .await;
+
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(
+            levels(&pool, product, None, location).await,
+            Some((112, 0)),
+            "Woo quantity lands when the product row is not zeroed"
+        );
+        cleanup(&pool, product, Uuid::nil(), Uuid::nil()).await;
     }
 
     /// First import (no level row yet) still INSERTs available = quantity with
