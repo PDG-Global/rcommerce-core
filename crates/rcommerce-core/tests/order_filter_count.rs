@@ -576,3 +576,210 @@ async fn empty_search_is_no_filter() {
     assert_parity(&pool, &none, &[a, b], "search None").await;
     assert_parity(&pool, &empty, &[a, b], "search empty").await;
 }
+
+/// A whitespace-only search term is no filter, like an empty one: it must
+/// select exactly what `search: None` selects, not only rows containing
+/// literal spaces. Removing the trim reddens this pin.
+#[tokio::test]
+async fn whitespace_only_search_is_no_filter() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let a = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-A"),
+        "a@flt.example",
+        "confirmed",
+        "paid",
+        "pending",
+        base,
+    )
+    .await;
+    let b = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-B"),
+        "b@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    let filter = OrderFilter {
+        customer_id: Some(customer),
+        search: Some("   ".into()),
+        ..Default::default()
+    };
+    assert_parity(&pool, &filter, &[a, b], "search whitespace-only").await;
+}
+
+/// Search must work under standard_conforming_strings = off: an explicit
+/// `ESCAPE '\'` clause is a syntax error there (the backslash escapes the
+/// quote), failing EVERY search in both queries. Backslash is already the
+/// LIKE/ILIKE default escape, so the plan omits the clause. This pin runs
+/// the repository on a pool whose every connection sets the legacy mode;
+/// restoring the explicit ESCAPE reddens it.
+#[tokio::test]
+async fn search_works_with_standard_conforming_strings_off() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let p = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-SCS-100%-X"),
+        "p@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+    let _q = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-SCS-PLAIN"),
+        "q@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    let scs_off = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET standard_conforming_strings = off")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&test_db_url())
+        .await
+        .unwrap();
+    let filter = OrderFilter {
+        customer_id: Some(customer),
+        search: Some("100%".into()),
+        ..Default::default()
+    };
+    let count = repo(&scs_off).count_orders(&filter).await.unwrap();
+    let listed = repo(&scs_off).list_orders(&filter).await.unwrap();
+    assert_eq!(count, 1, "count under standard_conforming_strings = off");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, p);
+}
+
+/// A NUL byte in the search term must not error: PostgreSQL text cannot
+/// contain 0x00, so the bind would fail with `invalid byte sequence 0x00`
+/// (a 500 for any HTTP caller). The plan strips NULs — the term searches
+/// for its printable remainder in BOTH queries — and a term left empty
+/// afterwards is no filter. Removing the strip reddens this pin.
+#[tokio::test]
+async fn nul_in_search_is_stripped_not_an_error() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+    let a = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-NUL-ABC"),
+        "a@flt.example",
+        "confirmed",
+        "paid",
+        "pending",
+        base,
+    )
+    .await;
+    let _b = seed_order(
+        &pool,
+        customer,
+        &format!("{tag}-NUL-OTHER"),
+        "b@flt.example",
+        "pending",
+        "pending",
+        "pending",
+        base,
+    )
+    .await;
+
+    // NUL inside the term: the printable remainder still matches.
+    let filter = OrderFilter {
+        customer_id: Some(customer),
+        search: Some(format!("{tag}-NUL\0-ABC")),
+        ..Default::default()
+    };
+    assert_parity(&pool, &filter, &[a], "search with embedded NUL").await;
+
+    // NUL-only term: empty after stripping = no filter, like "" or None.
+    let nul_only = OrderFilter {
+        customer_id: Some(customer),
+        search: Some("\0\0".into()),
+        ..Default::default()
+    };
+    let none = OrderFilter {
+        customer_id: Some(customer),
+        ..Default::default()
+    };
+    assert_parity(&pool, &nul_only, &[a, _b], "search NUL-only").await;
+    assert_parity(&pool, &none, &[a, _b], "search None (parity)").await;
+}
+
+/// Equal `created_at` rows must come back in a deterministic order:
+/// `ORDER BY created_at DESC, id DESC`. Three rows share one timestamp and
+/// are inserted in ASCENDING id order, so the physical (heap) order is the
+/// reverse of the required output — dropping the id tie-break reddens this
+/// pin on the first pass, and 20 consecutive runs must agree.
+#[tokio::test]
+async fn list_order_breaks_created_at_ties_by_id_desc() {
+    let Some(pool) = pool().await else { return };
+    let customer = seed_customer(&pool).await;
+    let base = Utc::now();
+    let tag = run_tag();
+
+    // Draw three ids in strictly ascending order; insert in that order.
+    let mut ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    ids.sort();
+    for (i, id) in ids.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, \
+             status, payment_status, fulfillment_status, created_at) \
+             VALUES ($1, $2, $3, $4, 'USD', 20, 20, 'pending'::order_status, 'pending'::payment_status, \
+             'pending'::fulfillment_status, $5)",
+        )
+        .bind(id)
+        .bind(format!("{tag}-TIE-{i}"))
+        .bind(customer)
+        .bind(format!("tie{i}@flt.example"))
+        .bind(base)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let filter = OrderFilter {
+        customer_id: Some(customer),
+        ..Default::default()
+    };
+    let mut expected = ids.clone();
+    expected.reverse(); // id DESC
+    let mut first: Option<Vec<Uuid>> = None;
+    for run in 0..20 {
+        let listed = repo(&pool).list_orders(&filter).await.unwrap();
+        let got: Vec<Uuid> = listed.iter().map(|o| o.id).collect();
+        assert_eq!(got, expected, "tie-break order on run {run}");
+        if let Some(f) = &first {
+            assert_eq!(&got, f, "order changed between runs {run}");
+        } else {
+            first = Some(got);
+        }
+    }
+}
