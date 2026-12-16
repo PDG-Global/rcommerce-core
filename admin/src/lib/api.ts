@@ -124,19 +124,13 @@ export async function changeStatus(id: string, from: string, to: string, note: s
 export interface ShipmentInput {
   carrier: string;
   trackingNumber: string;
-  items: { id: string; quantity: number }[];
-  notifyCustomer: boolean;
-  shipsEverything: boolean;
 }
 export async function addShipment(id: string, s: ShipmentInput): Promise<void> {
-  if (STUB) return stub.stubAddShipment(id, s.carrier, s.trackingNumber, s.shipsEverything);
-  // The API today takes carrier and tracking_number and marks the whole order shipped.
-  // items and notify_customer are sent for when partial shipments land; unknown today.
+  if (STUB) return stub.stubAddShipment(id, s.carrier, s.trackingNumber, true);
+  // The API takes carrier and tracking_number and marks the whole order shipped.
   await request('POST', `/api/v1/orders/${encodeURIComponent(id)}/fulfillments`, {
     carrier: s.carrier,
     tracking_number: s.trackingNumber,
-    items: s.items,
-    notify_customer: s.notifyCustomer,
   });
 }
 
@@ -145,12 +139,10 @@ export async function refundOrder(id: string, amount: number, reason: string): P
   await request('POST', `/api/v1/orders/${encodeURIComponent(id)}/refund`, { amount: amount.toFixed(2), reason });
 }
 
-/** Cancel, and optionally refund the whole paid amount afterwards. */
+/** Cancel. The server refunds a paid order in full as part of the cancel. */
 export async function cancelOrder(id: string, reason: string, refundAmount: number): Promise<void> {
   if (STUB) return stub.stubCancel(id, reason, refundAmount);
-  const base = `/api/v1/orders/${encodeURIComponent(id)}`;
-  await request('POST', `${base}/cancel`, { reason });
-  if (refundAmount > 0) await request('POST', `${base}/refund`, { amount: refundAmount.toFixed(2), reason });
+  await request('POST', `/api/v1/orders/${encodeURIComponent(id)}/cancel`, { reason });
 }
 
 // ---- customers ----

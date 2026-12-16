@@ -114,28 +114,23 @@ export async function shipView(root: HTMLElement): Promise<void> {
   const r = await load(root);
   if (!r) return;
   const { o } = r;
-  const lines = o.items.map((i) => html`<tr><td>${i.name}</td><td class="num">Ship <input type="number" min="0" max="${i.quantity}" value="${i.quantity}" data-item="${i.id}" data-max="${i.quantity}" aria-label="quantity for ${i.name}"> of ${i.quantity}</td></tr>`);
+  const lines = o.items.map((i) => html`<tr><td>${i.name}</td><td class="num">${i.quantity}</td></tr>`);
   root.innerHTML = html`<form class="card wide" novalidate>
   ${head(o, 'Add shipment')}
   <h2 style="font-size:18px">Add a shipment</h2>
   <table class="lines"><tbody>${lines}</tbody></table>
   <div class="field"><label for="cr">Carrier</label><select id="cr">${CARRIERS.map((c) => html`<option>${c}</option>`)}</select></div>
   <div class="field"><label for="tn">Tracking number</label><input id="tn" autocomplete="off"></div>
-  <label class="fine check"><input type="checkbox" id="nt" checked> Email the customer the tracking number</label>
-  <p class="logged">Saved as a shipment on the order and in its history. Fulfilment becomes Shipped when every item is shipped, Partial otherwise.</p>
+  <p class="logged">Marks the whole order shipped, with this carrier and tracking number, and saves it to the history with your name.</p>
   <button class="btn primary" type="submit">Add shipment</button>${back(o)}
 </form>`.s;
   const form = $<HTMLFormElement>('form', root);
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const inputs = Array.from(form.querySelectorAll<HTMLInputElement>('[data-item]'));
-    const items = inputs.map((i) => ({ id: i.dataset.item!, quantity: Math.max(0, Math.min(parseInt(i.value || '0', 10) || 0, Number(i.dataset.max))) }));
-    if (!items.some((i) => i.quantity > 0)) { showErr(form, 'Ship at least one item.'); return; }
     const tracking = $<HTMLInputElement>('#tn', form).value.trim();
     if (!tracking) { showErr(form, 'Enter the tracking number.'); return; }
-    const all = inputs.every((i) => parseInt(i.value || '0', 10) >= Number(i.dataset.max));
     void guarded(form, null, async () => {
-      await addShipment(o.id, { carrier: $<HTMLSelectElement>('#cr', form).value, trackingNumber: tracking, items, notifyCustomer: $<HTMLInputElement>('#nt', form).checked, shipsEverything: all });
+      await addShipment(o.id, { carrier: $<HTMLSelectElement>('#cr', form).value, trackingNumber: tracking });
       done(o);
     });
   });
@@ -199,8 +194,7 @@ export async function cancelView(root: HTMLElement): Promise<void> {
   root.innerHTML = html`<form class="card wide" novalidate>
   ${head(o, 'Cancel order')}
   <h2 style="font-size:18px">Cancel this order?</h2>
-  <dl class="sum"><dt>What happens</dt><dd>The order becomes Cancelled and its ${units} ${units === 1 ? 'item goes' : 'items go'} back in stock.</dd><dt>Payment</dt><dd>${t.paid > 0 ? `${money(t.paid, o.currency)} paid by ${cardText(pay)}` : 'No payment taken'}</dd></dl>
-  ${t.left > 0 ? html`<label class="fine check"><input type="checkbox" id="rf" checked> Also refund the full ${money(t.left, o.currency)}</label>` : ''}
+  <dl class="sum"><dt>What happens</dt><dd>The order becomes Cancelled and its ${units} ${units === 1 ? 'item goes' : 'items go'} back in stock.</dd><dt>Payment</dt><dd>${t.left > 0 ? `Cancelling refunds the ${money(t.left, o.currency)} paid by ${cardText(pay)}.` : 'No payment taken, so nothing is refunded.'}</dd></dl>
   <div class="field"><label for="cnr">Reason</label><select id="cnr">${CANCEL_REASONS.map((x) => html`<option>${x}</option>`)}</select></div>
   <div data-rc>${reconfirmBlock(s)}</div>
   <p class="logged" data-logged></p>
@@ -209,18 +203,14 @@ export async function cancelView(root: HTMLElement): Promise<void> {
   const form = $<HTMLFormElement>('form', root);
   const rcWrap = $('[data-rc]', form);
   const rc = mountReconfirm(rcWrap);
-  const box = form.querySelector<HTMLInputElement>('#rf');
-  const sync = () => {
-    const refund = !!box?.checked;
-    rcWrap.hidden = !refund;
-    $('button[type=submit]', form).textContent = refund ? `Cancel order and refund ${money(t.left, o.currency)}` : 'Cancel order';
-    $('[data-logged]', form).textContent = refund ? 'Saved to the history with your name, the reason and the refund.' : 'Saved to the history with your name and the reason.';
-  };
-  box?.addEventListener('change', sync);
-  sync();
+  // The server refunds a paid order in full when it is cancelled, so a paid
+  // order always re-confirms, like a refund.
+  const refund = t.left > 0;
+  rcWrap.hidden = !refund;
+  $('button[type=submit]', form).textContent = refund ? `Cancel order and refund ${money(t.left, o.currency)}` : 'Cancel order';
+  $('[data-logged]', form).textContent = refund ? 'Saved to the history with your name, the reason and the refund.' : 'Saved to the history with your name and the reason.';
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const refund = !!box?.checked;
     void guarded(form, refund ? rc : null, async () => {
       await cancelOrder(o.id, $<HTMLSelectElement>('#cnr', form).value, refund ? t.left : 0);
       done(o);

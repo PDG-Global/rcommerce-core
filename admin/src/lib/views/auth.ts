@@ -109,7 +109,7 @@ export async function enrolView(root: HTMLElement): Promise<void> {
   <span class="eyebrow">Account settings · recommended · step 1 of 2</span>
   <h2 style="font-size:18px">Add an authenticator</h2>
   <p class="fine" style="margin:0;font-size:14px">Scan this with Google Authenticator, 1Password or any authenticator app, then enter the code it shows.</p>
-  ${start.qrSvg ? html`<img class="qr" src="data:image/svg+xml;base64,${btoa(start.qrSvg)}" alt="QR code for your authenticator app">` : ''}
+  ${start.qrSvg ? html`<img class="qr" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(start.qrSvg)}" alt="QR code for your authenticator app">` : ''}
   <p class="fine" style="text-align:center">${start.qrSvg ? "Can't scan? " : ''}Key: <span class="mono">${start.secret}</span></p>
   <div class="field"><label for="ec">Code from the app</label><input id="ec" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits" maxlength="6"></div>
   <button class="btn primary" type="submit">Turn on two-step sign-in</button>
