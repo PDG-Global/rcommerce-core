@@ -12,7 +12,7 @@ Built with Astro (static output), TypeScript and plain CSS. No React, no Tailwin
 
 ## Run it with made-up data
 
-Sign-in, sign-out and session keep-alive use the API's `/api/v1/admin/session` endpoints (an HttpOnly cookie). Two-step sign-in and the re-confirm before money moves (refunds, paid cancels, confirm without payment) wait on the API's 2FA change; until then those actions fail with "two-step sign-in is not available yet". A stub mode serves example data from `src/lib/stub.ts`.
+Sign-in, sign-out and session keep-alive use the API's `/api/v1/admin/session` endpoints (an HttpOnly cookie). Two-step sign-in, authenticator set-up and the re-confirm before money moves (refunds, paid cancels, confirm without payment) use the API's 2FA endpoints; they need `admin.totp_key` on the API (see `docs/api/admin-sessions.md`), and without it set-up says the store has not turned on authenticators. The QR code is drawn in the browser. A stub mode serves example data from `src/lib/stub.ts`.
 
 ```sh
 cd admin
