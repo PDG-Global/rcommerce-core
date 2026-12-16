@@ -188,6 +188,12 @@ pub enum Commands {
         command: ApiKeyCommands,
     },
 
+    /// Admin account management (role, two-factor sign-in)
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommands,
+    },
+
     /// Import data from platforms or files
     Import {
         #[command(subcommand)]
@@ -580,6 +586,30 @@ pub enum ApiKeyCommands {
 
         #[arg(long, help = "Skip confirmation")]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AdminCommands {
+    /// Give an account the admin role (ends its sessions)
+    Promote {
+        #[arg(help = "E-mail of the account")]
+        email: String,
+    },
+
+    /// Take the admin role away; the account becomes a customer (ends its
+    /// sessions)
+    Demote {
+        #[arg(help = "E-mail of the account")]
+        email: String,
+    },
+
+    /// Remove an admin's two-factor sign-in (authenticator and recovery
+    /// codes) and end all their admin sessions, e.g. after a lost phone
+    #[command(name = "reset-2fa")]
+    Reset2fa {
+        #[arg(help = "E-mail of the account")]
+        email: String,
     },
 }
 
@@ -1084,6 +1114,78 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 },
+            }
+        }
+
+        Commands::Admin { command } => {
+            use rcommerce_core::services::admin_operator::{self, RoleChange, TwoFactorReset};
+
+            if let Err(e) = security::check_not_root() {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            let pool = create_pool(&config).await?;
+            let fail = |what: &str, e: rcommerce_core::Error| -> ! {
+                eprintln!("{}", format!("❌ Failed to {what}: {e}").red());
+                std::process::exit(1);
+            };
+            let no_account = |email: &str| -> ! {
+                eprintln!("{}", format!("❌ No account with e-mail '{email}'").red());
+                std::process::exit(1);
+            };
+            let report_role = |email: &str, change: RoleChange| match change {
+                RoleChange::NoSuchAccount => no_account(email),
+                RoleChange::Unchanged { role, .. } => println!(
+                    "{}",
+                    format!("Nothing to do: '{email}' has the role '{role}'").yellow()
+                ),
+                RoleChange::Changed { from, to, .. } => {
+                    println!(
+                        "{}",
+                        format!("✅ '{email}': role {from} → {to}").green().bold()
+                    );
+                    println!("   All of the account's sessions were ended.");
+                }
+            };
+            match command {
+                AdminCommands::Promote { email } => {
+                    match admin_operator::promote(&pool, &email).await {
+                        Ok(change) => report_role(&email, change),
+                        Err(e) => fail("promote", e),
+                    }
+                }
+                AdminCommands::Demote { email } => {
+                    match admin_operator::demote(&pool, &email).await {
+                        Ok(change) => report_role(&email, change),
+                        Err(e) => fail("demote", e),
+                    }
+                }
+                AdminCommands::Reset2fa { email } => {
+                    match admin_operator::reset_two_factor(&pool, &email).await {
+                        Ok(TwoFactorReset::NoSuchAccount) => no_account(&email),
+                        Ok(TwoFactorReset::Reset {
+                            had_two_factor,
+                            sessions_ended,
+                            ..
+                        }) => {
+                            if had_two_factor {
+                                println!(
+                                    "{}",
+                                    format!("✅ Two-factor sign-in removed for '{email}'")
+                                        .green()
+                                        .bold()
+                                );
+                            } else {
+                                println!(
+                                    "{}",
+                                    format!("'{email}' had no two-factor sign-in").yellow()
+                                );
+                            }
+                            println!("   Admin sessions ended: {sessions_ended}");
+                        }
+                        Err(e) => fail("reset two-factor sign-in", e),
+                    }
+                }
             }
         }
 

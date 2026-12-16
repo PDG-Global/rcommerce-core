@@ -65,6 +65,12 @@ hex = { workspace = true }
 hmac = "0.13"
 rand = { workspace = true }
 base64 = { workspace = true }
+# Admin two-factor sign-in (services/admin_two_factor.rs): AES-256-GCM for
+# secrets at rest and HMAC-SHA1 for TOTP (ring, already the TLS provider),
+# RFC 4648 base32 for authenticator secrets, constant-time comparison
+ring = "0.17"
+data-encoding = "2"
+subtle = "2"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 pkcs8 = { version = "0.11", features = ["pem"] }
 

@@ -507,6 +507,7 @@ async fn payment_lookups_are_scoped_to_owner_and_gateway_disambiguated() -> anyh
     let customer_refund = refund_payment(
         State(state.clone()),
         Extension(auth(owner)),
+        None,
         rcommerce_api::admin_audit::AuditContext::default(),
         axum::extract::Path(format!("{primary_id}:secondary_intent_1")),
         Json(RefundRequest {
@@ -520,6 +521,7 @@ async fn payment_lookups_are_scoped_to_owner_and_gateway_disambiguated() -> anyh
     let ambiguous_refund = refund_payment(
         State(state.clone()),
         Extension(admin()),
+        None,
         rcommerce_api::admin_audit::AuditContext::default(),
         axum::extract::Path("secondary_intent_1".to_string()),
         Json(RefundRequest {
@@ -534,6 +536,7 @@ async fn payment_lookups_are_scoped_to_owner_and_gateway_disambiguated() -> anyh
     let _ = refund_payment(
         State(state.clone()),
         Extension(admin()),
+        None,
         rcommerce_api::admin_audit::AuditContext::default(),
         axum::extract::Path(format!("{primary_id}:secondary_intent_1")),
         Json(RefundRequest {
@@ -628,6 +631,7 @@ async fn synchronous_partial_refund_stays_paid_without_a_webhook() -> anyhow::Re
     let _ = refund_payment(
         State(state.clone()),
         Extension(admin()),
+        None,
         rcommerce_api::admin_audit::AuditContext::default(),
         axum::extract::Path(format!("{gateway_id}:secondary_intent_1")),
         Json(RefundRequest {
@@ -975,6 +979,7 @@ async fn succeeded_failed_and_cancelled_webhooks_preserve_refunded_payments() ->
     let _ = refund_payment(
         State(state.clone()),
         Extension(admin()),
+        None,
         rcommerce_api::admin_audit::AuditContext::default(),
         axum::extract::Path(format!("{gateway_id}:secondary_intent_1")),
         Json(RefundRequest {

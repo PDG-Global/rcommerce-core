@@ -424,12 +424,22 @@ enabled = false
 # sends the right Origin and defeats any header check.
 [admin]
 # origin = "https://admin.example.com"
-# Sessions signed in without a second factor (today: every session)
+# Sessions signed in without a second factor
 session_idle_minutes = 15
 session_absolute_hours = 4
-# Sessions signed in with a second factor (once two-factor sign-in exists)
+# Sessions signed in with a second factor (TOTP authenticator app)
 session_idle_minutes_second_factor = 30
 session_absolute_hours_second_factor = 8
+# Key that seals admins' authenticator secrets at rest (AES-256-GCM):
+# base64 of 32 random bytes, e.g. `openssl rand -base64 32`. Keep it secret
+# and keep it stable: enrolled admins cannot finish signing in without it
+# (an operator can run `rcommerce admin reset-2fa <email>`). The environment
+# variable RCOMMERCE_ADMIN_TOTP_KEY is used when this is not set. Unset:
+# two-factor enrolment is refused (two_factor_unavailable).
+# totp_key = "<base64 32-byte key>"
+# Require every admin to sign in with a second factor; admins without one
+# can only enrol until they do. Needs totp_key (startup fails otherwise).
+require_2fa = false
 
 # =============================================================================
 # FEATURE FLAGS

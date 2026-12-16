@@ -252,6 +252,47 @@ pub struct AppState {
     /// `admin.origin`, normalised. None: cookie admin sessions are disabled
     /// (sign-in refused, cookie not honoured).
     pub admin_origin: Option<String>,
+    /// Two-factor sign-in settings for browser admin sessions (`[admin]`)
+    pub admin_two_factor: AdminTwoFactorSettings,
+}
+
+/// `[admin]` two-factor settings, resolved once at startup
+#[derive(Clone, Debug)]
+pub struct AdminTwoFactorSettings {
+    /// Key sealing TOTP secrets (`admin.totp_key`). None: enrolment and code
+    /// checks are refused with `two_factor_unavailable`.
+    pub key: Option<rcommerce_core::services::admin_two_factor::TotpKey>,
+    /// `admin.require_2fa`
+    pub require: bool,
+    /// `issuer` of the otpauth URI: the accounting store name, else
+    /// "rCommerce"
+    pub issuer: String,
+}
+
+impl AdminTwoFactorSettings {
+    pub fn from_config(
+        admin: &rcommerce_core::config::AdminConfig,
+        accounting: &rcommerce_core::config::AccountingConfig,
+    ) -> Self {
+        // Server startup validates the key; a hand-built state with an
+        // invalid one runs without (enrolment refused), never with a guess.
+        let key = admin.totp_key().unwrap_or_else(|e| {
+            tracing::error!("Ignoring invalid admin TOTP key: {}", e);
+            None
+        });
+        let issuer = accounting
+            .store_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(rcommerce_core::services::admin_two_factor::DEFAULT_ISSUER)
+            .to_string();
+        Self {
+            key,
+            require: admin.require_2fa,
+            issuer,
+        }
+    }
 }
 
 impl AppState {
@@ -379,6 +420,9 @@ impl AppState {
             }
         });
 
+        let admin_two_factor =
+            AdminTwoFactorSettings::from_config(&params.admin, &params.accounting);
+
         Self {
             product_service: params.product_service,
             customer_service: params.customer_service,
@@ -425,6 +469,7 @@ impl AppState {
             admin_session_policy:
                 rcommerce_core::services::admin_session::SessionPolicy::from_config(&params.admin),
             admin_origin: params.admin.normalized_origin(),
+            admin_two_factor,
         }
     }
 }

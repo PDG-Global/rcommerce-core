@@ -1,5 +1,8 @@
 pub mod admin_audit;
+pub mod admin_lockout;
+pub mod admin_operator;
 pub mod admin_session;
+pub mod admin_two_factor;
 pub mod api_key_scopes;
 pub mod auth_service;
 pub mod auth_session;

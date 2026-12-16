@@ -198,8 +198,19 @@ impl std::fmt::Debug for TurnstileConfig {
 ///
 /// A session ends after `idle` minutes without an authenticated request, and
 /// at `absolute` hours after sign-in whatever the activity. Sessions signed in
-/// with a second factor get the longer pair. Second factors do not exist yet,
-/// so today every session uses the shorter pair (15 min / 4 h by default).
+/// with a second factor get the longer pair (30 min / 8 h by default), the
+/// others the shorter pair (15 min / 4 h).
+///
+/// Two-factor sign-in (TOTP authenticator apps, see
+/// `services::admin_two_factor`) needs `totp_key`: a base64 32-byte key that
+/// seals the authenticator secrets at rest (AES-256-GCM). The environment
+/// variable `RCOMMERCE_ADMIN_TOTP_KEY` is used when the file does not set it.
+/// Without a key, enrolment is refused (`two_factor_unavailable`); accounts
+/// that already enrolled cannot finish signing in, so do not remove or change
+/// the key while enrolments exist (an operator can `rcommerce admin
+/// reset-2fa`). The key is never logged (`Debug` is redacted).
+/// `require_2fa = true` confines every admin without a second factor to
+/// enrolling one, and needs the key (startup fails otherwise).
 ///
 /// There is deliberately no switch to drop the cookie's `Secure` attribute
 /// for plain-http development: the `__Host-` cookie needs it, and current
@@ -210,7 +221,7 @@ impl std::fmt::Debug for TurnstileConfig {
 /// against it (see `rcommerce_api::admin_session`). Unset, cookie sessions
 /// are off: sign-in is refused and the cookie is not honoured. It is never
 /// derived from the request's `Host` header.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminConfig {
     /// The admin app's origin, `scheme://host[:port]` (http or https, no
     /// path). None: cookie admin sessions are disabled.
@@ -228,6 +239,37 @@ pub struct AdminConfig {
     /// Absolute limit of a session signed in with a second factor (hours)
     #[serde(default = "default_admin_absolute_hours_second_factor")]
     pub session_absolute_hours_second_factor: u32,
+    /// Base64 32-byte key sealing TOTP secrets at rest. None (and no
+    /// `RCOMMERCE_ADMIN_TOTP_KEY`): two-factor enrolment is unavailable.
+    #[serde(default)]
+    pub totp_key: Option<String>,
+    /// Require every admin to sign in with a second factor; those without one
+    /// may only enrol. Needs `totp_key`.
+    #[serde(default)]
+    pub require_2fa: bool,
+}
+
+/// Environment variable consulted when `admin.totp_key` is not set
+pub const ADMIN_TOTP_KEY_ENV: &str = "RCOMMERCE_ADMIN_TOTP_KEY";
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("origin", &self.origin)
+            .field("session_idle_minutes", &self.session_idle_minutes)
+            .field("session_absolute_hours", &self.session_absolute_hours)
+            .field(
+                "session_idle_minutes_second_factor",
+                &self.session_idle_minutes_second_factor,
+            )
+            .field(
+                "session_absolute_hours_second_factor",
+                &self.session_absolute_hours_second_factor,
+            )
+            .field("totp_key", &self.totp_key.as_ref().map(|_| "[redacted]"))
+            .field("require_2fa", &self.require_2fa)
+            .finish()
+    }
 }
 
 fn default_admin_idle_minutes() -> u32 {
@@ -251,6 +293,8 @@ impl Default for AdminConfig {
             session_absolute_hours: default_admin_absolute_hours(),
             session_idle_minutes_second_factor: default_admin_idle_minutes_second_factor(),
             session_absolute_hours_second_factor: default_admin_absolute_hours_second_factor(),
+            totp_key: None,
+            require_2fa: false,
         }
     }
 }
@@ -291,11 +335,43 @@ impl AdminConfig {
             .and_then(|origin| normalize_origin(origin).ok())
     }
 
+    /// The configured TOTP key material: `totp_key`, else
+    /// `RCOMMERCE_ADMIN_TOTP_KEY` (blank counts as unset)
+    fn totp_key_material(&self) -> Option<String> {
+        self.totp_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| {
+                std::env::var(ADMIN_TOTP_KEY_ENV)
+                    .ok()
+                    .filter(|key| !key.trim().is_empty())
+            })
+    }
+
+    /// The key sealing TOTP secrets, if configured. An invalid key is an
+    /// error (the message never contains the key).
+    pub fn totp_key(&self) -> Result<Option<crate::services::admin_two_factor::TotpKey>, String> {
+        self.totp_key_material()
+            .map(|material| {
+                crate::services::admin_two_factor::TotpKey::from_base64(&material)
+                    .map_err(|e| format!("admin.totp_key ({ADMIN_TOTP_KEY_ENV}) {e}"))
+            })
+            .transpose()
+    }
+
     /// `origin`, if set, is a valid origin; every limit is positive and no
-    /// idle limit outlasts its absolute one.
+    /// idle limit outlasts its absolute one; `totp_key`, if set, is a base64
+    /// 32-byte key, and set whenever `require_2fa` is on.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(origin) = &self.origin {
             normalize_origin(origin).map_err(|e| format!("admin.origin: {e}"))?;
+        }
+        let key = self.totp_key()?;
+        if self.require_2fa && key.is_none() {
+            return Err(format!(
+                "admin.require_2fa = true needs admin.totp_key (or {ADMIN_TOTP_KEY_ENV}): \
+                 a base64-encoded 32-byte key"
+            ));
         }
         let pairs = [
             (
@@ -2222,6 +2298,46 @@ allowed_origins = ["https://shop.example.com"]
             ..AdminConfig::default()
         };
         assert!(idle_past_absolute.validate().is_err());
+    }
+
+    #[test]
+    fn admin_totp_key_is_optional_validated_and_never_printed() {
+        // Tests run without RCOMMERCE_ADMIN_TOTP_KEY in the environment.
+        if std::env::var(ADMIN_TOTP_KEY_ENV).is_ok() {
+            return;
+        }
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert_eq!(config.admin.totp_key, None);
+        assert!(!config.admin.require_2fa);
+        assert!(config.admin.totp_key().unwrap().is_none());
+
+        // require_2fa without a key: refused at startup
+        let config: Config = toml::from_str("[admin]\nrequire_2fa = true\n").expect("parses");
+        let err = config.admin.validate().unwrap_err();
+        assert!(err.contains("totp_key"), "{err}");
+        assert!(config.validate().is_err() || config.security.jwt.secret.is_empty());
+
+        // A valid key (32 bytes of 0x2a), never shown by Debug
+        let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
+        let config: Config = toml::from_str(&format!(
+            "[admin]\nrequire_2fa = true\ntotp_key = \"{key}\"\n"
+        ))
+        .expect("parses");
+        assert!(config.admin.validate().is_ok());
+        assert!(config.admin.totp_key().unwrap().is_some());
+        let printed = format!("{:?} {:#?}", config.admin, config);
+        assert!(!printed.contains(key), "key leaked into Debug");
+        assert!(printed.contains("[redacted]"));
+
+        // Wrong length or not base64: refused, without echoing the value
+        for bad in ["c2hvcnQ=", "not base64 at all!"] {
+            let admin = AdminConfig {
+                totp_key: Some(bad.to_string()),
+                ..AdminConfig::default()
+            };
+            let err = admin.validate().unwrap_err();
+            assert!(!err.contains(bad), "{err}");
+        }
     }
 
     #[test]
