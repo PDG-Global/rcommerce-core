@@ -1,7 +1,8 @@
-import { enrolConfirm, enrolStart, signIn, verifyCode, ApiError } from '../api';
+import { renderSVG } from 'uqr';
+import { enrolConfirm, enrolStart, signIn, signOut, verifyCode, ApiError } from '../api';
 import { codeBoxes, mountCode } from '../codeinput';
 import { html, $, param } from '../dom';
-import { requireSession } from '../shell';
+import { goToLogin, requireSession } from '../shell';
 
 const STORE = import.meta.env.PUBLIC_STORE_NAME || 'Your store';
 const brand = html`<div class="brand">r<b>Commerce</b> Admin</div><div class="sub">${STORE}</div>`;
@@ -24,6 +25,7 @@ const submitBtn = (form: HTMLElement) => $<HTMLButtonElement>('button[type=submi
 function reasonText(): string {
   const r = param('reason');
   if (r === 'expired') return 'Your session has ended. Sign in again to continue.';
+  if (r === 'code') return 'That sign-in has ended. Enter your email and password again.';
   const m = /^idle-(\d+)$/.exec(r);
   return m ? `You were signed out after ${m[1]} minutes without activity.` : '';
 }
@@ -48,7 +50,7 @@ export function signInView(root: HTMLElement): void {
     submitBtn(form).disabled = true;
     try {
       const r = await signIn(email, pw);
-      location.assign(r.needsCode ? '/login/code/' : r.offerEnrol ? '/account/security/?first=1' : '/orders/');
+      location.assign(r.needsCode ? '/login/code/' : r.enrolRequired ? '/account/security/?required=1' : r.offerEnrol ? '/account/security/?first=1' : '/orders/');
     } catch (e) {
       // Never say which part was wrong. A missing API is the one thing worth naming.
       fail(form, e instanceof ApiError ? (e.status === 429 ? 'Too many attempts. Try again later.' : WRONG) : WRONG);
@@ -65,7 +67,7 @@ export function codeView(root: HTMLElement): void {
   ${brand}
   <h2 style="font-size:18px">${recovery ? 'Enter a recovery code' : 'Enter the 6-digit code'}</h2>
   <p class="fine" style="margin:0;font-size:14px">${recovery ? 'Type one of the recovery codes you saved. Each works once.' : 'Open your authenticator app and type the code shown for rCommerce Admin.'}</p>
-  ${recovery ? html`<div class="field"><label for="rcode">Recovery code</label><input id="rcode" autocomplete="off" placeholder="XXXX-XXXX"></div>` : codeBoxes('c')}
+  ${recovery ? html`<div class="field"><label for="rcode">Recovery code</label><input id="rcode" autocomplete="off" placeholder="XXXXX-XXXXX"></div>` : codeBoxes('c')}
   <button class="btn primary" type="submit">Sign in</button>
   <p class="fine">${recovery ? html`<a href="#" data-toggle>Use the 6-digit code instead</a>.` : html`Lost your phone? <a href="#" data-toggle>Use a recovery code</a>.`} Lost those too? Ask the store owner to reset your 2FA from the command line. There is no reset by email.</p>
 </form>`.s;
@@ -83,7 +85,10 @@ export function codeView(root: HTMLElement): void {
         await verifyCode(v);
         location.assign('/orders/');
       } catch (e) {
-        fail(form, e instanceof ApiError && e.status === 429 ? 'Too many attempts. Try again later.' : e instanceof Error && /not available/.test(e.message) ? 'Two-step sign-in is not available yet.' : WRONG);
+        // The pending sign-in has ended (expired, too many wrong codes, or a locked
+        // account): start again from email and password.
+        if (e instanceof ApiError && (e.code === 'admin_session_required' || e.code === 'no_code_pending')) { goToLogin('code'); return; }
+        fail(form, e instanceof ApiError && e.status === 429 ? 'Too many attempts. Try again later.' : WRONG);
         code?.clear();
         submitBtn(form).disabled = false;
       }
@@ -95,7 +100,15 @@ export function codeView(root: HTMLElement): void {
 export async function enrolView(root: HTMLElement): Promise<void> {
   const s = await requireSession();
   const first = param('first') === '1';
-  const leave = html`<a href="/orders/" class="fine" style="text-align:center;color:var(--rust-deep)">${first ? 'Not now' : 'Back to orders'}</a>`;
+  // When the store requires an authenticator, set-up is the only way on; offer sign-out instead.
+  const leave = s.enrolRequired
+    ? html`<a href="#" data-leave class="fine" style="text-align:center;color:var(--rust-deep)">Sign out</a>`
+    : html`<a href="/orders/" class="fine" style="text-align:center;color:var(--rust-deep)">${first ? 'Not now' : 'Back to orders'}</a>`;
+  const wireLeave = () => root.querySelector('[data-leave]')?.addEventListener('click', async (e) => {
+    e.preventDefault();
+    try { await signOut(); } catch { /* still leave */ }
+    goToLogin();
+  });
   if (s.twoFactor) {
     root.innerHTML = html`<div class="card" style="width:min(440px,100%)"><span class="eyebrow">Account settings</span><h2 style="font-size:18px">Two-step sign-in is on</h2><p class="fine" style="margin:0;font-size:14px">Your account asks for an authenticator code when you sign in, and sessions last up to 8 hours.</p>${leave}</div>`.s;
     return;
@@ -104,19 +117,24 @@ export async function enrolView(root: HTMLElement): Promise<void> {
   try {
     start = await enrolStart();
   } catch (e) {
-    root.innerHTML = html`<div class="card" style="width:min(440px,100%)"><span class="eyebrow">Account settings</span><h2 style="font-size:18px">Add an authenticator</h2><div class="err" role="alert">${e instanceof Error ? e.message : 'Could not start set-up.'}</div>${leave}</div>`.s;
+    root.innerHTML = html`<div class="card" style="width:min(440px,100%)"><span class="eyebrow">Account settings</span><h2 style="font-size:18px">Add an authenticator</h2><div class="err" role="alert">${e instanceof ApiError && e.code === 'two_factor_unavailable' ? 'This store has not turned on authenticators yet. Ask the store owner.' : e instanceof Error ? e.message : 'Could not start set-up.'}</div>${leave}</div>`.s;
+    wireLeave();
     return;
   }
+  // Drawn here from the otpauth URI; the secret never leaves the browser for an image service.
+  const qr = renderSVG(start.otpauthUri, { border: 2, whiteColor: '#FCFAF6', blackColor: '#241A14' });
   root.innerHTML = html`<form class="card" style="width:min(440px,100%)" novalidate>
-  <span class="eyebrow">Account settings · recommended · step 1 of 2</span>
+  <span class="eyebrow">Account settings · ${s.enrolRequired ? 'required' : 'recommended'} · step 1 of 2</span>
   <h2 style="font-size:18px">Add an authenticator</h2>
+  ${s.enrolRequired ? html`<p class="fine" style="margin:0;font-size:14px">This store asks every admin to use two-step sign-in. Set it up to continue.</p>` : ''}
   <p class="fine" style="margin:0;font-size:14px">Scan this with Google Authenticator, 1Password or any authenticator app, then enter the code it shows.</p>
-  ${start.qrSvg ? html`<img class="qr" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(start.qrSvg)}" alt="QR code for your authenticator app">` : ''}
-  <p class="fine" style="text-align:center">${start.qrSvg ? "Can't scan? " : ''}Key: <span class="mono">${start.secret}</span></p>
+  <img class="qr" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr)}" alt="QR code for your authenticator app">
+  <p class="fine" style="text-align:center">Can't scan? Key: <span class="mono">${start.secret.replace(/\s+/g, '').replace(/(.{4})(?=.)/g, '$1 ')}</span></p>
   <div class="field"><label for="ec">Code from the app</label><input id="ec" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits" maxlength="6"></div>
   <button class="btn primary" type="submit">Turn on two-step sign-in</button>
   ${leave}
 </form>`.s;
+  wireLeave();
   const form = $<HTMLFormElement>('form', root);
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -137,7 +155,7 @@ export async function enrolView(root: HTMLElement): Promise<void> {
         try { await navigator.clipboard.writeText(codes.join('\n')); b.textContent = 'Copied'; } catch { b.textContent = 'Copy failed, select the codes by hand'; }
       });
     } catch (e) {
-      fail(form, e instanceof Error ? e.message : 'That code is not right.');
+      fail(form, e instanceof ApiError && e.code === 'invalid_code' ? 'That code is not right. Check the time on your phone and try the next code.' : e instanceof Error ? e.message : 'That code is not right.');
       submitBtn(form).disabled = false;
     }
   });

@@ -1,4 +1,4 @@
-import { addShipment, cancelOrder, changeStatus, getOrder, refundOrder, reconfirm } from '../api';
+import { addShipment, ApiError, cancelOrder, changeStatus, getOrder, refundOrder, reconfirm } from '../api';
 import { html, $, param, type Raw } from '../dom';
 import { allowedMoves, canCancel, isUnpaidConfirm, moveLabel } from '../lifecycle';
 import { label, money, num, plain, statusPill } from '../format';
@@ -41,6 +41,17 @@ async function load(root: HTMLElement): Promise<{ o: OrderDetail; s: Session } |
   }
 }
 
+const RC_TEXT: Record<string, string> = {
+  reconfirm_failed: "That code or password isn't right. Nothing was changed.",
+  reconfirm_required: 'Confirm it\'s you again, then try once more. Nothing was changed.',
+  reconfirm_kind_not_allowed: 'Your account settings changed. Reload the page and try again.',
+  too_many_requests: 'Too many wrong attempts. Your account is locked for 15 minutes. Nothing was changed.',
+};
+function errText(e: unknown): string {
+  if (e instanceof ApiError && RC_TEXT[e.code]) return RC_TEXT[e.code];
+  return e instanceof Error ? e.message : 'Something went wrong.';
+}
+
 /** Runs the fresh-credential check, then the action. */
 async function guarded(form: HTMLFormElement, rc: ReconfirmField | null, act: () => Promise<void>) {
   setBusy(form, true);
@@ -50,7 +61,7 @@ async function guarded(form: HTMLFormElement, rc: ReconfirmField | null, act: ()
     await act();
   } catch (e) {
     rc?.clear();
-    showErr(form, e instanceof Error ? e.message : 'Something went wrong.');
+    showErr(form, errText(e));
     setBusy(form, false);
   }
 }

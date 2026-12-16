@@ -136,21 +136,24 @@ export interface Session {
   email: string;
   store: string;
   twoFactor: boolean;
+  /** The server requires an authenticator and this account has none: only set-up is open. */
+  enrolRequired?: boolean;
   /** Idle limit in ms, from the server's idle expiry when it looks sane. */
   idleMs?: number;
 }
 
 export interface SignInResult {
   needsCode: boolean;
+  /** The server requires an authenticator and this account has none. */
+  enrolRequired?: boolean;
   /** True when the server wants to offer 2FA set-up once (first sign-in). */
   offerEnrol: boolean;
 }
 
 export interface EnrolStart {
   secret: string;
+  /** Drawn as a QR code in the browser; the API sends no image. */
   otpauthUri: string;
-  /** Inline SVG of the QR code, if the API supplies one. */
-  qrSvg?: string;
 }
 
 export interface Reconfirm {
