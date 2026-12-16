@@ -49,7 +49,7 @@ export function signInView(root: HTMLElement): void {
       location.assign(r.needsCode ? '/login/code/' : r.offerEnrol ? '/account/security/?first=1' : '/orders/');
     } catch (e) {
       // Never say which part was wrong. A missing API is the one thing worth naming.
-      fail(form, e instanceof ApiError ? (e.status === 429 ? 'Too many attempts. Try again later.' : WRONG) : e instanceof Error && /not available/.test(e.message) ? 'Sign-in is not available yet: the admin session API is not ready.' : WRONG);
+      fail(form, e instanceof ApiError ? (e.status === 429 ? 'Too many attempts. Try again later.' : WRONG) : WRONG);
       $<HTMLInputElement>('#p1', form).value = '';
       submitBtn(form).disabled = false;
     }
@@ -81,7 +81,7 @@ export function codeView(root: HTMLElement): void {
         await verifyCode(v);
         location.assign('/orders/');
       } catch (e) {
-        fail(form, e instanceof ApiError && e.status === 429 ? 'Too many attempts. Try again later.' : e instanceof Error && /not available/.test(e.message) ? 'Sign-in is not available yet: the admin session API is not ready.' : WRONG);
+        fail(form, e instanceof ApiError && e.status === 429 ? 'Too many attempts. Try again later.' : e instanceof Error && /not available/.test(e.message) ? 'Two-step sign-in is not available yet.' : WRONG);
         code?.clear();
         submitBtn(form).disabled = false;
       }

@@ -10,7 +10,7 @@ Built with Astro (static output), TypeScript and plain CSS. No React, no Tailwin
 
 ## Run it with made-up data
 
-The admin session endpoints (sign-in, 2FA, re-confirm, sign-out) do not exist in the API yet. Until they do, a stub mode serves example data from `src/lib/stub.ts`.
+Sign-in, sign-out and session keep-alive use the API's `/api/v1/admin/session` endpoints (an HttpOnly cookie). Two-step sign-in and the re-confirm before money moves (refunds, paid cancels, confirm without payment) wait on the API's 2FA change; until then those actions fail with "two-step sign-in is not available yet". A stub mode serves example data from `src/lib/stub.ts`.
 
 ```sh
 cd admin
@@ -27,7 +27,7 @@ npm run build      # astro check && astro build, output in dist/
 npm run preview
 ```
 
-A normal build has stub mode off, so the session functions in `src/lib/api.ts` throw "admin session API not available yet". To build a demo, run `PUBLIC_ADMIN_STUB=1 npm run build`.
+A normal build has stub mode off and talks to the API. To build a demo, run `PUBLIC_ADMIN_STUB=1 npm run build`.
 
 ## Settings
 
