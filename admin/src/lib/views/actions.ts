@@ -191,10 +191,21 @@ export async function cancelView(root: HTMLElement): Promise<void> {
   const t = paidTotals(o);
   const units = o.items.reduce((a, i) => a + i.quantity, 0);
   const pay = o.payments[0];
+  // Mirrors the server's cancel: it refunds in full only when the payment
+  // status is paid, releases the hold when authorized, and otherwise moves
+  // no money.
+  const ps = o.payment_status;
+  const payText = ps === 'paid'
+    ? html`Cancelling refunds the ${money(t.left, o.currency)} paid by ${cardText(pay)}.`
+    : ps === 'authorized'
+      ? html`Cancelling releases the ${money(o.total, o.currency)} card hold. Nothing was charged.`
+      : t.left > 0
+        ? html`The remaining ${money(t.left, o.currency)} is not refunded by cancelling: <a href="${orderHref('order-refund', o.id)}" style="color:var(--rust-deep)">refund it first</a>.`
+        : 'No payment taken, so nothing is refunded.';
   root.innerHTML = html`<form class="card wide" novalidate>
   ${head(o, 'Cancel order')}
   <h2 style="font-size:18px">Cancel this order?</h2>
-  <dl class="sum"><dt>What happens</dt><dd>The order becomes Cancelled and its ${units} ${units === 1 ? 'item goes' : 'items go'} back in stock.</dd><dt>Payment</dt><dd>${t.left > 0 ? `Cancelling refunds the ${money(t.left, o.currency)} paid by ${cardText(pay)}.` : 'No payment taken, so nothing is refunded.'}</dd></dl>
+  <dl class="sum"><dt>What happens</dt><dd>The order becomes Cancelled and its ${units} ${units === 1 ? 'item goes' : 'items go'} back in stock.</dd><dt>Payment</dt><dd>${payText}</dd></dl>
   <div class="field"><label for="cnr">Reason</label><select id="cnr">${CANCEL_REASONS.map((x) => html`<option>${x}</option>`)}</select></div>
   <div data-rc>${reconfirmBlock(s)}</div>
   <p class="logged" data-logged></p>
@@ -203,15 +214,15 @@ export async function cancelView(root: HTMLElement): Promise<void> {
   const form = $<HTMLFormElement>('form', root);
   const rcWrap = $('[data-rc]', form);
   const rc = mountReconfirm(rcWrap);
-  // The server refunds a paid order in full when it is cancelled, so a paid
-  // order always re-confirms, like a refund.
-  const refund = t.left > 0;
-  rcWrap.hidden = !refund;
-  $('button[type=submit]', form).textContent = refund ? `Cancel order and refund ${money(t.left, o.currency)}` : 'Cancel order';
+  // Money moves on a paid or authorized order, so those re-confirm, like a refund.
+  const refund = ps === 'paid';
+  const moves = refund || ps === 'authorized';
+  rcWrap.hidden = !moves;
+  $('button[type=submit]', form).textContent = refund ? `Cancel order and refund ${money(t.left, o.currency)}` : ps === 'authorized' ? 'Cancel order and release the hold' : 'Cancel order';
   $('[data-logged]', form).textContent = refund ? 'Saved to the history with your name, the reason and the refund.' : 'Saved to the history with your name and the reason.';
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    void guarded(form, refund ? rc : null, async () => {
+    void guarded(form, moves ? rc : null, async () => {
       await cancelOrder(o.id, $<HTMLSelectElement>('#cnr', form).value, refund ? t.left : 0);
       done(o);
     });
