@@ -1,7 +1,10 @@
 //! Admin audit log: an append-only record of privileged activity.
 //!
 //! One row in `admin_audit_log` (migration 030) per admin sign-in, per admin
-//! view of a customer's data, and per admin change to an order. The table
+//! view of a customer's data, per admin change to an order, and per
+//! two-factor event (enrolment, codes, re-confirmation, lockout) and operator
+//! command (`rcommerce admin ...`, actor `cli`). Rows never hold passwords,
+//! codes, secrets or recovery codes. The table
 //! refuses UPDATE, DELETE and TRUNCATE, so rows written here are final.
 //!
 //! Build an [`AuditEvent`] and pass it to [`record`] with either the pool or
@@ -50,6 +53,27 @@ pub enum AuditAction {
     FulfillmentCreated,
     /// An admin flagged or unflagged an order as a test order
     OrderTestFlagChanged,
+    /// The password of an account with a second factor was accepted; the
+    /// session waits for the code
+    AdminSignInCodeRequired,
+    /// A wrong second-factor code was offered at sign-in
+    AdminSignInCodeFailed,
+    /// A recovery code was spent (sign-in)
+    AdminRecoveryCodeUsed,
+    /// An admin confirmed a TOTP authenticator
+    AdminTwoFactorEnrolled,
+    /// An operator removed an admin's second factor
+    AdminTwoFactorReset,
+    /// An admin re-confirmed (code or password) before a money-moving action
+    AdminReconfirmed,
+    /// A re-confirmation failed
+    AdminReconfirmFailed,
+    /// The account was locked at the admin sign-in surface
+    AdminLockedOut,
+    /// An operator gave an account the admin role
+    AdminPromoted,
+    /// An operator took the admin role away
+    AdminDemoted,
 }
 
 impl AuditAction {
@@ -68,6 +92,16 @@ impl AuditAction {
             AuditAction::PaymentRefunded => "payment.refunded",
             AuditAction::FulfillmentCreated => "fulfillment.created",
             AuditAction::OrderTestFlagChanged => "order.test_flag_changed",
+            AuditAction::AdminSignInCodeRequired => "admin.sign_in_code_required",
+            AuditAction::AdminSignInCodeFailed => "admin.sign_in_code_failed",
+            AuditAction::AdminRecoveryCodeUsed => "admin.recovery_code_used",
+            AuditAction::AdminTwoFactorEnrolled => "admin.two_factor_enrolled",
+            AuditAction::AdminTwoFactorReset => "admin.two_factor_reset",
+            AuditAction::AdminReconfirmed => "admin.reconfirmed",
+            AuditAction::AdminReconfirmFailed => "admin.reconfirm_failed",
+            AuditAction::AdminLockedOut => "admin.locked_out",
+            AuditAction::AdminPromoted => "admin.promoted",
+            AuditAction::AdminDemoted => "admin.demoted",
         }
     }
 }
@@ -84,6 +118,9 @@ pub enum AuditActor {
     },
     /// The application itself (scheduled jobs, webhooks)
     System,
+    /// An operator at the command line (`rcommerce admin ...`): whoever can
+    /// run the CLI against the database; no account is attached
+    Cli,
 }
 
 impl AuditActor {
@@ -93,6 +130,7 @@ impl AuditActor {
             AuditActor::Admin { .. } => "admin",
             AuditActor::ApiKey { .. } => "api_key",
             AuditActor::System => "system",
+            AuditActor::Cli => "cli",
         }
     }
 
@@ -100,7 +138,7 @@ impl AuditActor {
         match self {
             AuditActor::Admin { customer_id } => Some(customer_id),
             AuditActor::ApiKey { customer_id, .. } => customer_id,
-            AuditActor::System => None,
+            AuditActor::System | AuditActor::Cli => None,
         }
     }
 
@@ -416,6 +454,23 @@ mod tests {
         assert_eq!(admin().kind(), "admin");
         assert_eq!(AuditActor::System.kind(), "system");
         assert_eq!(AuditActor::System.customer_id(), None);
+        assert_eq!(AuditActor::Cli.kind(), "cli");
+        assert_eq!(AuditActor::Cli.customer_id(), None);
+        for action in [
+            AuditAction::AdminSignInCodeRequired,
+            AuditAction::AdminSignInCodeFailed,
+            AuditAction::AdminRecoveryCodeUsed,
+            AuditAction::AdminTwoFactorEnrolled,
+            AuditAction::AdminTwoFactorReset,
+            AuditAction::AdminReconfirmed,
+            AuditAction::AdminReconfirmFailed,
+            AuditAction::AdminLockedOut,
+            AuditAction::AdminPromoted,
+            AuditAction::AdminDemoted,
+        ] {
+            assert!(action.as_str().starts_with("admin."));
+            assert!(action.as_str().len() <= 64);
+        }
 
         assert_eq!(AuditAction::AdminSignIn.as_str(), "admin.sign_in");
         assert_eq!(

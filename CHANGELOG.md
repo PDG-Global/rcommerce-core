@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Two-factor sign-in for browser admin sessions (TOTP, RFC 6238: 6 digits,
+  30 s, ±1 step; replayed codes refused). New `[admin]` settings:
+  `totp_key` (base64 32-byte key sealing authenticator secrets with
+  AES-256-GCM; or `RCOMMERCE_ADMIN_TOTP_KEY`) and `require_2fa`
+  (startup fails if set without a key). Migration 032.
+  - `POST /api/v1/admin/2fa/enrol/start` and `/enrol/confirm`: set up an
+    authenticator; confirming returns ten single-use recovery codes once
+    (only hashes are stored), rotates the session token and ends the
+    account's other sessions. Without a key: 503 `two_factor_unavailable`.
+  - Sign-in of an enrolled admin answers `{"state": "code_required"}` with
+    a 5-minute session that can only `POST /api/v1/admin/session/code` or
+    sign out (other routes: 401 `code_required`); the right code (or an
+    unused recovery code) rotates the token and gives the 30 min / 8 h
+    limits; the 5th wrong code ends the pending session. Sign-in without a
+    second factor adds `offer_enrol`; with `require_2fa` such admins get
+    `{"state": "enrol_required"}` and every other route answers 403
+    `two_factor_required` until they enrol. `GET /admin/session` reports
+    `state` and the real `has_second_factor`.
+  - Per-account lockout at `POST /admin/session`: 10 attempts in 15 min
+    lock the e-mail for 15 min (generic 429), for every e-mail alike,
+    known or not; second-factor codes and re-confirmations count too.
+    Bearer login and API keys are never locked.
+  - Re-confirmation before money moves: `POST /api/v1/admin/session/reconfirm`
+    (`{"kind": "code"|"password", "value"}`, code for enrolled admins,
+    password otherwise) allows ONE money-moving action within 2 minutes.
+    Through a cookie session, `POST /orders/{id}/refund`,
+    `POST /payments/{id}/refund`, cancelling a paid order and
+    `PUT /orders/{id}/status` pending → confirmed now answer 403
+    `reconfirm_required` without it. Bearer-token and API-key callers are
+    unchanged.
+  - CLI: `rcommerce admin promote|demote|reset-2fa <email>`, audited with
+    actor kind `cli`.
+  - New audit actions: `admin.two_factor_enrolled`,
+    `admin.sign_in_code_required`, `admin.sign_in_code_failed`,
+    `admin.recovery_code_used`, `admin.reconfirmed`,
+    `admin.reconfirm_failed`, `admin.locked_out`, `admin.two_factor_reset`,
+    `admin.promoted`, `admin.demoted`.
 - Browser admin sessions are bound to the admin app's origin: new
   `admin.origin` setting (`scheme://host[:port]`, validated at startup).
   Every cookie-authenticated request, GET included, and sign-in must carry

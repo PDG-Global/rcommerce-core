@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::admin_session::{require_reconfirm, AdminSessionAuth, GuardedError};
 use crate::{admin_audit::AuditContext, middleware::JwtAuth, state::AppState};
 use rcommerce_core::payment::agnostic::*;
 use rcommerce_core::services::admin_audit::{self, AuditAction, AuditEvent};
@@ -369,15 +370,20 @@ pub struct RefundRequest {
     pub reason: String,
 }
 
+/// POST /payments/:id/refund (admin only). Through a browser admin session
+/// it needs a fresh re-confirmation, used up by this call (403
+/// `reconfirm_required` otherwise; see `admin_session::require_reconfirm`).
+/// Bearer-token and API-key callers are unchanged.
 pub async fn refund_payment(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
     audit: AuditContext,
     Path(payment_id): Path<String>,
     Json(request): Json<RefundRequest>,
-) -> Result<Json<RefundResponse>, Error> {
+) -> Result<Json<RefundResponse>, GuardedError> {
     if !auth.is_admin() {
-        return Err(Error::forbidden("Admin access required for refunds"));
+        return Err(Error::forbidden("Admin access required for refunds").into());
     }
     let payment = find_payment_for_api(&state.db, &payment_id)
         .await?
@@ -396,8 +402,9 @@ pub async fn refund_payment(
         })
         .transpose()?;
     if amount.is_some_and(|amount| amount <= Decimal::ZERO) {
-        return Err(Error::validation("Refund amount must be positive"));
+        return Err(Error::validation("Refund amount must be positive").into());
     }
+    require_reconfirm(&state, admin_session.as_deref()).await?;
     let gateway = state
         .payment_service
         .get_gateway(Some(&payment.gateway))
@@ -406,19 +413,17 @@ pub async fn refund_payment(
         .refund_payment(&gateway_payment_id, amount, &request.reason)
         .await?;
     if response.payment_id != gateway_payment_id {
-        return Err(Error::payment_error(
-            "Gateway returned a refund for a different payment",
-        ));
+        return Err(
+            Error::payment_error("Gateway returned a refund for a different payment").into(),
+        );
     }
     if !response.currency.eq_ignore_ascii_case(&payment.currency) {
-        return Err(Error::payment_error(
-            "Gateway returned a refund in a different currency",
-        ));
+        return Err(
+            Error::payment_error("Gateway returned a refund in a different currency").into(),
+        );
     }
     if response.amount < Decimal::ZERO {
-        return Err(Error::payment_error(
-            "Gateway returned a negative refund amount",
-        ));
+        return Err(Error::payment_error("Gateway returned a negative refund amount").into());
     }
 
     let settled_at = (response.status == RefundStatus::Succeeded).then_some(response.created_at);

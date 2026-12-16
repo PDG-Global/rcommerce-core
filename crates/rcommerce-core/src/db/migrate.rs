@@ -254,6 +254,11 @@ impl Migrator {
                 "admin_sessions",
                 include_str!("../../migrations/031_admin_sessions.sql"),
             ),
+            (
+                32,
+                "admin_two_factor",
+                include_str!("../../migrations/032_admin_two_factor.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

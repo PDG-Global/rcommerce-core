@@ -29,6 +29,23 @@
 //!
 //! Any failure in 4 or 5 answers 401 and clears the cookie.
 //!
+//! 6. The session's state must allow the route ([`SessionAccess`]). Every
+//!    route behind `auth_middleware`/`admin_middleware` (and every handler
+//!    taking [`AdminSessionAuth`]) needs a fully signed-in session:
+//!    - a `code_required` session (password accepted, second factor still
+//!      due) is refused with 401 `code_required`; it may only call
+//!      `POST /admin/session/code` and `DELETE /admin/session`;
+//!    - an `enrol_required` session (`admin.require_2fa` on, no second factor)
+//!      is refused with 403 `two_factor_required`; it may only read
+//!      `GET /admin/session`, enrol, and sign out. With `require_2fa` on, an
+//!      active session that did not pass a second factor (e.g. one opened
+//!      before the switch) is treated the same way.
+//!
+//! Money-moving actions (refunds, cancelling a paid order, confirming an
+//! unpaid order) called through a cookie session also need a fresh
+//! re-confirmation, consumed by the action ([`require_reconfirm`]).
+//! Bearer-token and API-key callers are not affected.
+//!
 //! These header checks cannot help if hostile script runs on the admin origin
 //! itself: never serve the admin API on the storefront's origin.
 //!
@@ -47,7 +64,9 @@ use serde_json::json;
 
 use rcommerce_core::config::normalize_origin;
 use rcommerce_core::models::{Customer, CustomerRole};
-use rcommerce_core::services::admin_session::{self, AdminSession, RevokeReason, COOKIE_NAME};
+use rcommerce_core::services::admin_session::{
+    self, AdminSession, RevokeReason, SessionState, COOKIE_NAME,
+};
 
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
@@ -72,6 +91,40 @@ pub fn grants_admin(role: &CustomerRole) -> bool {
 pub struct AdminSessionAuth {
     pub session: AdminSession,
     pub customer: Customer,
+    /// What the session may do: its stored state, except that with
+    /// `admin.require_2fa` on an active session without a second factor
+    /// counts as `enrol_required`
+    pub state: SessionState,
+}
+
+/// Which session states a route accepts (step 6 of the module docs)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAccess {
+    /// Fully signed in only: every admin route
+    Full,
+    /// Fully signed in, or confined to enrolling: reading the session,
+    /// enrolment
+    FullOrEnrol,
+    /// Waiting for the second factor only: submitting the code
+    PendingCode,
+    /// Any live session: sign-out
+    Any,
+}
+
+impl SessionAccess {
+    /// Whether a session in `state` may use a route with this access, and
+    /// if not, the refusal
+    fn check(self, state: SessionState) -> Result<(), Response> {
+        match (self, state) {
+            (SessionAccess::Any, _)
+            | (SessionAccess::Full | SessionAccess::FullOrEnrol, SessionState::Active)
+            | (SessionAccess::FullOrEnrol, SessionState::EnrolRequired)
+            | (SessionAccess::PendingCode, SessionState::CodeRequired) => Ok(()),
+            (_, SessionState::CodeRequired) => Err(code_required()),
+            (_, SessionState::EnrolRequired) => Err(two_factor_required()),
+            (SessionAccess::PendingCode, SessionState::Active) => Err(no_code_pending()),
+        }
+    }
 }
 
 impl AdminSessionAuth {
@@ -228,6 +281,56 @@ pub fn session_ended() -> Response {
     response
 }
 
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// 401 for a session still waiting for its second factor. The cookie is kept:
+/// the code can still be submitted.
+pub fn code_required() -> Response {
+    error_response(
+        StatusCode::UNAUTHORIZED,
+        "code_required",
+        "Enter the code from your authenticator app to finish signing in",
+    )
+}
+
+/// 403 for a session confined to enrolling a second factor
+pub fn two_factor_required() -> Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "two_factor_required",
+        "Set up two-factor sign-in before using the admin",
+    )
+}
+
+/// 409 for a code submitted on a session that is not waiting for one
+pub fn no_code_pending() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        "no_code_pending",
+        "This session is not waiting for a code",
+    )
+}
+
+/// 403 for a money-moving action without a fresh re-confirmation
+pub fn reconfirm_required() -> Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "reconfirm_required",
+        "Confirm it's you (POST /api/v1/admin/session/reconfirm) right before this action",
+    )
+}
+
 /// 403 for a state-changing request without the CSRF header
 pub fn csrf_refused() -> Response {
     (
@@ -244,10 +347,21 @@ pub fn csrf_refused() -> Response {
 
 /// Turn the session cookie of a request into the signed-in admin (see the
 /// module docs for the checks). Counts the request as session activity.
+/// Only fully signed-in sessions pass ([`SessionAccess::Full`]).
 pub async fn authenticate(
     state: &AppState,
     method: &Method,
     headers: &HeaderMap,
+) -> Result<AdminSessionAuth, Response> {
+    authenticate_with(state, method, headers, SessionAccess::Full).await
+}
+
+/// [`authenticate`] for a route that accepts the session states of `access`
+pub async fn authenticate_with(
+    state: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+    access: SessionAccess,
 ) -> Result<AdminSessionAuth, Response> {
     check_origin(state, method, headers)?;
     if needs_csrf_header(method) && !has_csrf_header(headers) {
@@ -287,7 +401,23 @@ pub async fn authenticate(
         }
         return Err(session_ended());
     };
-    Ok(AdminSessionAuth { session, customer })
+    let effective = effective_state(&session, state.admin_two_factor.require);
+    access.check(effective)?;
+    Ok(AdminSessionAuth {
+        session,
+        customer,
+        state: effective,
+    })
+}
+
+/// The state a session acts in: with `require_2fa` on, an active session that
+/// did not pass a second factor is confined to enrolling one.
+pub fn effective_state(session: &AdminSession, require_2fa: bool) -> SessionState {
+    if require_2fa && session.state == SessionState::Active && !session.second_factor_verified {
+        SessionState::EnrolRequired
+    } else {
+        session.state
+    }
 }
 
 impl FromRequestParts<AppState> for AdminSessionAuth {
@@ -300,11 +430,123 @@ impl FromRequestParts<AppState> for AdminSessionAuth {
         // Already authenticated by auth_middleware / admin_middleware: do not
         // look the session up (and count the request) twice.
         if let Some(auth) = parts.extensions.get::<AdminSessionAuth>() {
+            SessionAccess::Full.check(auth.state)?;
             return Ok(auth.clone());
         }
         let auth = authenticate(state, &parts.method, &parts.headers).await?;
         parts.extensions.insert(auth.clone());
         Ok(auth)
+    }
+}
+
+/// Extractors for the few routes that accept sessions which are not fully
+/// signed in. Each looks the session up itself (these routes have no auth
+/// middleware) and also exposes it to later extractors (`AuditContext`).
+macro_rules! session_extractor {
+    ($(#[$doc:meta])* $name:ident, $access:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone)]
+        pub struct $name(pub AdminSessionAuth);
+
+        impl FromRequestParts<AppState> for $name {
+            type Rejection = Response;
+
+            async fn from_request_parts(
+                parts: &mut Parts,
+                state: &AppState,
+            ) -> Result<Self, Self::Rejection> {
+                let auth =
+                    authenticate_with(state, &parts.method, &parts.headers, $access).await?;
+                parts.extensions.insert(auth.clone());
+                Ok($name(auth))
+            }
+        }
+    };
+}
+
+session_extractor!(
+    /// A fully signed-in session, or one confined to enrolling
+    SessionOrEnrolment,
+    SessionAccess::FullOrEnrol
+);
+session_extractor!(
+    /// A session waiting for its second-factor code
+    PendingCodeSession,
+    SessionAccess::PendingCode
+);
+session_extractor!(
+    /// Any live session (sign-out)
+    AnySession,
+    SessionAccess::Any
+);
+
+/// Error of a money-moving handler: its usual error, or the refusal of
+/// [`require_reconfirm`] (403 `reconfirm_required`)
+#[derive(Debug)]
+pub enum GuardedError {
+    Core(rcommerce_core::Error),
+    ReconfirmRequired,
+}
+
+impl GuardedError {
+    /// HTTP status of the answer
+    pub fn status_code(&self) -> u16 {
+        match self {
+            GuardedError::Core(error) => error.status_code(),
+            GuardedError::ReconfirmRequired => 403,
+        }
+    }
+}
+
+impl std::fmt::Display for GuardedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GuardedError::Core(error) => error.fmt(f),
+            GuardedError::ReconfirmRequired => f.write_str("re-confirmation required"),
+        }
+    }
+}
+
+impl std::error::Error for GuardedError {}
+
+impl From<rcommerce_core::Error> for GuardedError {
+    fn from(error: rcommerce_core::Error) -> Self {
+        GuardedError::Core(error)
+    }
+}
+
+impl From<sqlx::Error> for GuardedError {
+    fn from(error: sqlx::Error) -> Self {
+        GuardedError::Core(error.into())
+    }
+}
+
+impl IntoResponse for GuardedError {
+    fn into_response(self) -> Response {
+        match self {
+            GuardedError::Core(error) => error.into_response(),
+            GuardedError::ReconfirmRequired => reconfirm_required(),
+        }
+    }
+}
+
+/// Gate for a money-moving action. Through a browser admin session (`session`
+/// is the request's `AdminSessionAuth` extension) it needs a fresh
+/// re-confirmation and uses it up: one atomic UPDATE, so it lets exactly one
+/// action through, and only within its 2 minutes; else 403
+/// `reconfirm_required`. Bearer-token and API-key callers (no session) pass
+/// unchanged.
+pub async fn require_reconfirm(
+    state: &AppState,
+    session: Option<&AdminSessionAuth>,
+) -> Result<(), GuardedError> {
+    let Some(auth) = session else {
+        return Ok(());
+    };
+    if admin_session::consume_reconfirm(state.db.pool(), auth.session.id).await? {
+        Ok(())
+    } else {
+        Err(GuardedError::ReconfirmRequired)
     }
 }
 
@@ -324,6 +566,8 @@ mod tests {
             idle_expires_at: now + Duration::minutes(15),
             absolute_expires_at: now + lifetime,
             second_factor_verified: false,
+            state: SessionState::Active,
+            failed_attempts: 0,
         }
     }
 
@@ -487,6 +731,42 @@ mod tests {
         for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
             assert!(!allowed(method, &[]));
         }
+    }
+
+    #[test]
+    fn session_states_are_confined_to_their_routes() {
+        use SessionAccess::*;
+        use SessionState::*;
+        let status = |access: SessionAccess, state: SessionState| {
+            access.check(state).err().map(|r| r.status().as_u16())
+        };
+        // Fully signed in: everything but the code step
+        assert_eq!(status(Full, Active), None);
+        assert_eq!(status(FullOrEnrol, Active), None);
+        assert_eq!(status(Any, Active), None);
+        assert_eq!(status(PendingCode, Active), Some(409));
+        // Waiting for a code: only the code step and sign-out
+        assert_eq!(status(PendingCode, CodeRequired), None);
+        assert_eq!(status(Any, CodeRequired), None);
+        assert_eq!(status(Full, CodeRequired), Some(401));
+        assert_eq!(status(FullOrEnrol, CodeRequired), Some(401));
+        // Confined to enrolling: reading, enrolling, sign-out
+        assert_eq!(status(FullOrEnrol, EnrolRequired), None);
+        assert_eq!(status(Any, EnrolRequired), None);
+        assert_eq!(status(Full, EnrolRequired), Some(403));
+        assert_eq!(status(PendingCode, EnrolRequired), Some(403));
+    }
+
+    #[test]
+    fn require_2fa_confines_sessions_without_a_second_factor() {
+        let mut s = session(Duration::hours(4));
+        assert_eq!(effective_state(&s, false), SessionState::Active);
+        assert_eq!(effective_state(&s, true), SessionState::EnrolRequired);
+        s.second_factor_verified = true;
+        assert_eq!(effective_state(&s, true), SessionState::Active);
+        s.second_factor_verified = false;
+        s.state = SessionState::CodeRequired;
+        assert_eq!(effective_state(&s, true), SessionState::CodeRequired);
     }
 
     #[test]

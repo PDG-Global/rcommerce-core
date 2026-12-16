@@ -20,6 +20,7 @@ R Commerce provides a complete API-first ecommerce platform with:
 | [03-cart-api.md](03-cart-api.md) | Shopping cart API endpoints |
 | [04-coupon-api.md](04-coupon-api.md) | Coupon and discount API |
 | [statistics.md](statistics.md) | Statistics and analytics API |
+| [admin-sessions.md](admin-sessions.md) | Browser admin sign-in, two-factor sign-in, re-confirmation |
 
 ## API Endpoints
 

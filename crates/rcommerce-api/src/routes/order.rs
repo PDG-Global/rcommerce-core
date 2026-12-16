@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::admin_audit::{record_best_effort, AuditContext};
+use crate::admin_session::{require_reconfirm, AdminSessionAuth, GuardedError};
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use axum::Extension;
@@ -516,13 +517,19 @@ pub struct CancelOrderRequest {
 ///
 /// Releases inventory reservations and voids/refunds any payment via the
 /// order service. Admin can cancel any order; customers can cancel their own.
+///
+/// Cancelling a PAID order refunds it, so through a browser admin session it
+/// needs a fresh re-confirmation, used up by this call (403
+/// `reconfirm_required` otherwise; see `admin_session::require_reconfirm`).
+/// Bearer-token callers are unchanged.
 pub async fn cancel_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
     audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<CancelOrderRequest>,
-) -> Result<Json<OrderResponse>, Error> {
+) -> Result<Json<OrderResponse>, GuardedError> {
     // Access check: admin or the order's owner
     let customer_id: Option<Uuid> =
         sqlx::query_scalar("SELECT customer_id FROM orders WHERE id = $1")
@@ -532,7 +539,7 @@ pub async fn cancel_order(
             .ok_or_else(|| Error::not_found("Order not found"))?;
 
     if customer_id != Some(auth.customer_id) && !auth.is_admin() {
-        return Err(Error::forbidden("Access denied"));
+        return Err(Error::forbidden("Access denied").into());
     }
 
     // Only the admin's own words go to the audit log, not the default text.
@@ -546,6 +553,10 @@ pub async fn cancel_order(
         order_before.payment_status,
         rcommerce_core::models::PaymentStatus::Paid
     );
+    // The cancellation refunds a paid order: money moves.
+    if payment_captured {
+        require_reconfirm(&state, admin_session.as_deref()).await?;
+    }
 
     let outcome = state
         .order_service
@@ -593,15 +604,20 @@ pub struct RefundOrderRequest {
 ///
 /// Refunds via the gateway using the recorded payment transaction id, restocks
 /// the ordered items, and sets the order status to 'refunded'.
+///
+/// Through a browser admin session it needs a fresh re-confirmation, used up
+/// by this call (403 `reconfirm_required` otherwise). Bearer-token callers
+/// are unchanged.
 pub async fn refund_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
     audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<RefundOrderRequest>,
-) -> Result<Json<OrderResponse>, Error> {
+) -> Result<Json<OrderResponse>, GuardedError> {
     if !auth.is_admin() {
-        return Err(Error::forbidden("Admin access required"));
+        return Err(Error::forbidden("Admin access required").into());
     }
 
     let amount = match request.amount {
@@ -620,6 +636,7 @@ pub async fn refund_order(
 
     let order_before = fetch_order(&state, id).await?;
     let refund_amount = amount.unwrap_or(order_before.total);
+    require_reconfirm(&state, admin_session.as_deref()).await?;
 
     let outcome = state
         .order_service
@@ -883,15 +900,21 @@ pub struct UpdateOrderStatusRequest {
 /// `order::lifecycle::OrderStatus::can_transition_to`. Cancelled and refunded
 /// are refused here (400): they need the cancel and refund actions, which
 /// release stock and move money.
+///
+/// Pending → confirmed accepts an order without (or before) its payment
+/// ("confirm without payment"): through a browser admin session it needs a
+/// fresh re-confirmation, used up by this call (403 `reconfirm_required`
+/// otherwise). Bearer-token callers are unchanged.
 pub async fn update_order_status(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
     audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateOrderStatusRequest>,
-) -> Result<Json<OrderResponse>, Error> {
+) -> Result<Json<OrderResponse>, GuardedError> {
     if !auth.is_admin() {
-        return Err(Error::forbidden("Admin access required"));
+        return Err(Error::forbidden("Admin access required").into());
     }
 
     let new_status = parse_order_status(&request.status)
@@ -905,7 +928,8 @@ pub async fn update_order_status(
     ) {
         return Err(Error::validation(
             "Status not supported for orders; use the fulfillments API instead",
-        ));
+        )
+        .into());
     }
 
     // Cancelling and refunding are more than a label: the cancel action
@@ -913,7 +937,7 @@ pub async fn update_order_status(
     // status change would do neither, leaving stock held and the customer
     // unpaid while the order claims otherwise.
     if let Some(message) = status_change_refusal(new_status) {
-        return Err(Error::validation(message));
+        return Err(Error::validation(message).into());
     }
 
     let order = fetch_order(&state, id).await?;
@@ -923,7 +947,13 @@ pub async fn update_order_status(
         return Err(Error::validation(format!(
             "Invalid status transition from {:?} to {:?}",
             current_status, new_status
-        )));
+        ))
+        .into());
+    }
+    if current_status == LifecycleOrderStatus::Pending
+        && new_status == LifecycleOrderStatus::Confirmed
+    {
+        require_reconfirm(&state, admin_session.as_deref()).await?;
     }
 
     state
