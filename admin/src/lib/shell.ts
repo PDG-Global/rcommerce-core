@@ -31,7 +31,8 @@ function setupIdle(s: Session) {
   if (!wrap || !msg || !stay) return;
   const limit = s.idleMs ?? (s.twoFactor ? 30 : 15) * 60_000;
   const limitMin = Math.round(limit / 60_000);
-  const warnAt = limit - 2 * 60_000;
+  // Two minutes' warning, but never more than half the limit (short server limits).
+  const warnAt = Math.max(limit - 2 * 60_000, limit / 2);
   let last = Date.now();
   let warning = false;
   const demo = STUB && new URLSearchParams(location.search).has('idlewarn');
@@ -76,6 +77,12 @@ function setupIdle(s: Session) {
 
 export async function initShell(): Promise<void> {
   const s = await requireSession();
+  // The store requires an authenticator and this account has none: set-up is the only page.
+  const setupOnly = s.enrolRequired === true;
+  if (setupOnly && !location.pathname.startsWith('/account/security')) {
+    location.replace('/account/security/?required=1');
+    return;
+  }
   document.querySelectorAll('[data-who]').forEach((el) => (el.textContent = s.email));
   document.querySelectorAll('[data-store]').forEach((el) => (el.textContent = s.store));
 
@@ -91,6 +98,7 @@ export async function initShell(): Promise<void> {
       goToLogin();
     }),
   );
-  setupIdle(s);
+  // A set-up-only session can't use keepalive; the server ends it on its own limits.
+  if (!setupOnly) setupIdle(s);
   document.documentElement.dataset.ready = '1';
 }

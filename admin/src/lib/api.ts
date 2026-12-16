@@ -9,13 +9,18 @@ import { customerName } from './format';
 
 export const STUB = import.meta.env.PUBLIC_ADMIN_STUB === '1';
 const BASE = (import.meta.env.PUBLIC_API_BASE ?? '').replace(/\/$/, '');
-const NOT_READY = 'two-step sign-in is not available yet';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  /** The API's error code, e.g. `reconfirm_failed`, when it sent one. */
+  constructor(public status: number, message: string, public code = '') {
     super(message);
   }
 }
+
+// Answers whose 401 means "wrong details" or "not signed in", not "your session ended".
+const OWN_401 = [
+  'POST /api/v1/admin/session', 'GET /api/v1/admin/session', 'DELETE /api/v1/admin/session', 'POST /api/v1/admin/session/code',
+];
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
@@ -29,19 +34,24 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  // A session that ended on the server: go to sign-in. The session routes
-  // handle their own 401s (signed out, wrong password).
-  if (res.status === 401 && !STUB && !path.startsWith('/api/v1/admin/session')) {
-    location.replace('/login/?reason=expired');
-  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let code = '';
     try {
-      const j = (await res.json()) as { error?: string | { message?: string }; message?: string };
+      const j = (await res.json()) as { error?: string | { code?: string; message?: string }; message?: string };
       const e = typeof j.error === 'string' ? j.error : j.error?.message;
+      code = typeof j.error === 'string' ? '' : j.error?.code ?? '';
       msg = e ?? j.message ?? msg;
     } catch { /* keep default */ }
-    throw new ApiError(res.status, msg);
+    if (!STUB) {
+      // A sign-in still waiting for its code, or an account that must add an
+      // authenticator first: send the browser to that step.
+      if (res.status === 401 && code === 'code_required') location.replace('/login/code/');
+      else if (res.status === 403 && code === 'two_factor_required') location.replace('/account/security/?required=1');
+      // A session that ended on the server: go to sign-in.
+      else if (res.status === 401 && !OWN_401.includes(`${method} ${path}`)) location.replace('/login/?reason=expired');
+    }
+    throw new ApiError(res.status, msg, code);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -51,6 +61,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 interface SessionInfo {
   admin: { id: string; email: string; name: string };
+  state: 'signed_in' | 'enrol_required';
   has_second_factor: boolean;
   second_factor_verified: boolean;
   idle_expires_at: string;
@@ -62,7 +73,11 @@ function toSession(i: SessionInfo): Session {
   // Fall back to the defaults if the clocks disagree too much to trust it.
   const idleMs = Date.parse(i.idle_expires_at) - Date.now();
   const sane = Number.isFinite(idleMs) && idleMs >= 60_000 && idleMs <= 24 * 3_600_000;
-  return { email: i.admin.email, store: STORE, twoFactor: i.has_second_factor, idleMs: sane ? Math.round(idleMs / 60_000) * 60_000 : undefined };
+  return {
+    email: i.admin.email, store: STORE, twoFactor: i.has_second_factor,
+    enrolRequired: i.state === 'enrol_required',
+    idleMs: sane ? Math.round(idleMs / 60_000) * 60_000 : undefined,
+  };
 }
 
 export async function getSession(): Promise<Session | null> {
@@ -76,32 +91,32 @@ export async function getSession(): Promise<Session | null> {
 }
 export async function signIn(email: string, password: string): Promise<SignInResult> {
   if (STUB) return stub.stubSignIn(email, password);
-  const r = await request<{ state: string; session?: SessionInfo }>('POST', '/api/v1/admin/session', { email, password });
-  // "code_required" arrives with the 2FA change. Offering set-up waits on it too.
-  return { needsCode: r.state === 'code_required', offerEnrol: false };
+  const r = await request<{ state: string; offer_enrol?: boolean }>('POST', '/api/v1/admin/session', { email, password });
+  return { needsCode: r.state === 'code_required', enrolRequired: r.state === 'enrol_required', offerEnrol: r.offer_enrol === true };
 }
 
-// ---- 2FA and re-confirm: these wait on the API's 2FA change ----
+// ---- 2FA and re-confirm ----
 
-/** TODO: waits on the API's 2FA change. */
+/** Second sign-in step: a 6-digit code or a recovery code. */
 export async function verifyCode(code: string): Promise<void> {
   if (STUB) return stub.stubVerifyCode(code);
-  throw new Error(NOT_READY);
+  await request('POST', '/api/v1/admin/session/code', { code });
 }
-/** TODO: waits on the API's 2FA change. */
 export async function enrolStart(): Promise<EnrolStart> {
   if (STUB) return stub.stubEnrolStart();
-  throw new Error(NOT_READY);
+  const r = await request<{ secret: string; otpauth_uri: string }>('POST', '/api/v1/admin/2fa/enrol/start');
+  return { secret: r.secret, otpauthUri: r.otpauth_uri };
 }
-/** TODO: waits on the API's 2FA change. Resolves with the recovery codes. */
+/** Resolves with the recovery codes, which the server shows only this once. */
 export async function enrolConfirm(code: string): Promise<string[]> {
   if (STUB) return stub.stubEnrolConfirm(code);
-  throw new Error(NOT_READY);
+  const r = await request<{ recovery_codes: string[] }>('POST', '/api/v1/admin/2fa/enrol/confirm', { code });
+  return r.recovery_codes;
 }
-/** TODO: waits on the API's 2FA change. Fresh code or password before money moves. */
+/** Fresh code or password before money moves. Allows one money-moving action. */
 export async function reconfirm(r: Reconfirm): Promise<void> {
   if (STUB) return stub.stubReconfirm(r);
-  throw new Error(NOT_READY);
+  await request('POST', '/api/v1/admin/session/reconfirm', r);
 }
 /** Ends the session on the server, which also clears the cookie. */
 export async function signOut(): Promise<void> {

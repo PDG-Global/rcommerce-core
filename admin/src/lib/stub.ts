@@ -104,14 +104,16 @@ function applyEdit<T extends OrderSummary>(o: T): T {
 
 // ---- session ----
 export function stubSession(): Session | null {
-  // Demo switch: ?stub=2fa or ?stub=no2fa flips the fake account, ?stub=out signs it out.
+  // Demo switch: ?stub=2fa or ?stub=no2fa flips the fake account, ?stub=required makes
+  // the store require an authenticator, ?stub=out signs it out.
   const sw = new URLSearchParams(location.search).get('stub');
   if (sw === '2fa') setCookie('rc_stub_session', 'in2fa');
   if (sw === 'no2fa') setCookie('rc_stub_session', 'in');
   if (sw === 'out') setCookie('rc_stub_session', 'out');
+  if (sw === 'required') setCookie('rc_stub_session', 'required');
   const c = cookie('rc_stub_session');
   if (c === 'out') return null;
-  return { email: 'owner@example.com', store: STORE, twoFactor: c === 'in2fa' };
+  return { email: 'owner@example.com', store: STORE, twoFactor: c === 'in2fa', enrolRequired: c === 'required' };
 }
 export async function stubSignIn(_email: string, _password: string): Promise<SignInResult> {
   await delay();
@@ -132,7 +134,6 @@ export async function stubEnrolStart(): Promise<EnrolStart> {
   return {
     secret: 'JBSW Y3DP EHPK 3PXP',
     otpauthUri: 'otpauth://totp/rCommerce%20Admin:owner@example.com?secret=JBSWY3DPEHPK3PXP&issuer=rCommerce%20Admin',
-    qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21" role="img" aria-label="QR code placeholder"><rect width="21" height="21" fill="#FCFAF6"/><g fill="#241A14"><rect x="1" y="1" width="6" height="6"/><rect x="14" y="1" width="6" height="6"/><rect x="1" y="14" width="6" height="6"/><rect x="9" y="3" width="2" height="2"/><rect x="10" y="9" width="3" height="2"/><rect x="15" y="10" width="2" height="4"/><rect x="9" y="15" width="4" height="2"/><rect x="17" y="16" width="2" height="3"/></g><g fill="#FCFAF6"><rect x="2" y="2" width="4" height="4"/><rect x="15" y="2" width="4" height="4"/><rect x="2" y="15" width="4" height="4"/></g><g fill="#241A14"><rect x="3" y="3" width="2" height="2"/><rect x="16" y="3" width="2" height="2"/><rect x="3" y="16" width="2" height="2"/></g></svg>',
   };
 }
 export async function stubEnrolConfirm(code: string): Promise<string[]> {
@@ -140,7 +141,7 @@ export async function stubEnrolConfirm(code: string): Promise<string[]> {
   if (!/^\d{6}$/.test(code) || code === '000000') throw new Error('That code is not right. Check the app and try again.');
   setCookie('rc_stub_2fa', '1');
   setCookie('rc_stub_session', 'in2fa');
-  return ['7KQ2-M9XD', 'P4TR-8VNA', 'H2WC-6LZE', 'Y9FB-3QJS', 'C5NU-1RGK', 'X8DM-4TPW'];
+  return ['7KQ2M-9XD4T', 'P4TR8-VNA6L', 'H2WCL-6ZE3Q', 'Y9FB3-QJSK7', 'C5NU1-RGK8M', 'X8DM4-TPW2H', 'B3HV7-ZKQ5N', 'M6RJ2-WXT9C', 'Q8LE5-NDF3V', 'T4KS9-GHB7J'];
 }
 export async function stubReconfirm(r: Reconfirm): Promise<void> {
   await delay();
