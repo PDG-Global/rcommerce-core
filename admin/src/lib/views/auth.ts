@@ -22,7 +22,9 @@ const clearErr = (form: HTMLElement) => form.querySelector('[data-err]')?.remove
 const submitBtn = (form: HTMLElement) => $<HTMLButtonElement>('button[type=submit]', form);
 
 function reasonText(): string {
-  const m = /^idle-(\d+)$/.exec(param('reason'));
+  const r = param('reason');
+  if (r === 'expired') return 'Your session has ended. Sign in again to continue.';
+  const m = /^idle-(\d+)$/.exec(r);
   return m ? `You were signed out after ${m[1]} minutes without activity.` : '';
 }
 
