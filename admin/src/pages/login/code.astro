@@ -1,0 +1,10 @@
+---
+import Layout from '../../layouts/Layout.astro';
+---
+<Layout title="Enter your code" mode="public">
+  <div id="view"></div>
+  <script>
+    import { codeView } from '../../lib/views/auth';
+    codeView(document.getElementById('view')!);
+  </script>
+</Layout>

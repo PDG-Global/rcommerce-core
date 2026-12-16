@@ -1,0 +1,69 @@
+---
+import '@fontsource/space-grotesk/500.css';
+import '@fontsource/space-grotesk/600.css';
+import '@fontsource/space-grotesk/700.css';
+import '@fontsource/ibm-plex-sans/400.css';
+import '@fontsource/ibm-plex-sans/500.css';
+import '@fontsource/ibm-plex-sans/600.css';
+import '@fontsource/ibm-plex-mono/400.css';
+import '@fontsource/ibm-plex-mono/500.css';
+import '@fontsource/ibm-plex-mono/600.css';
+import '../styles/admin.css';
+import SignOutWarning from '../components/SignOutWarning.astro';
+
+interface Props {
+  title: string;
+  /** Which sidebar item is current. */
+  active?: 'orders' | 'customers';
+  /** 'app' = sidebar and top bar; 'card' = centred card page, signed in; 'public' = sign-in pages. */
+  mode?: 'app' | 'card' | 'public';
+  /** Hide the no-2FA banner (the page that offers 2FA). */
+  noNag?: boolean;
+}
+const { title, active, mode = 'app', noNag = false } = Astro.props;
+const storeName = import.meta.env.PUBLIC_STORE_NAME || 'Your store';
+---
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="referrer" content="no-referrer" />
+    <title>{title} · rCommerce Admin</title>
+  </head>
+  <body>
+    {mode === 'app' && (
+      <div class="app">
+        <nav class="side" aria-label="Admin">
+          <div class="brand">r<b>Commerce</b></div>
+          <div class="store" data-store>{storeName}</div>
+          <a class:list={{ on: active === 'orders' }} href="/orders/" aria-current={active === 'orders' ? 'page' : undefined}>Orders</a>
+          <a class:list={{ on: active === 'customers' }} href="/customers/" aria-current={active === 'customers' ? 'page' : undefined}>Customers</a>
+          <a class="later" aria-disabled="true">Activity <span>phase 2</span></a>
+          <div class="foot"><span>v0.1 · CLI remains the default</span></div>
+        </nav>
+        <div class="main">
+          <div class="top">
+            <div class="mnav"><a href="/orders/">Orders</a><a href="/customers/">Customers</a></div>
+            <div class="who">Signed in as <b data-who></b><a class="btn" href="/account/security/">Account</a><button class="btn" type="button" data-signout>Sign out</button></div>
+          </div>
+          <SignOutWarning />
+          <div class="content">
+            {!noNag && <div class="nag-slot" data-nag></div>}
+            <slot />
+          </div>
+        </div>
+      </div>
+    )}
+    {mode === 'card' && (
+      <>
+        <SignOutWarning />
+        {!noNag && <div class="bare-nag" data-nag></div>}
+        <div class="auth top"><slot /></div>
+      </>
+    )}
+    {mode === 'public' && <div class="auth"><slot /></div>}
+    {mode !== 'public' && <script>import { initShell } from '../lib/shell'; initShell();</script>}
+  </body>
+</html>
