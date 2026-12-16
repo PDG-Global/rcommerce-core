@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.5 — 2026-12-17
+
+- Fix the x86_64 FreeBSD build, broken in 0.2.4: the `text_layout` feature
+  pulls rust-fontconfig → mmapio 0.9.1 into the tree, and mmapio uses
+  `libc::MAP_LOCKED`, which libc does not define on FreeBSD. mmapio is now
+  vendored under `[patch.crates-io]` with `target_os = "freebsd"` dropped
+  from the two MAP_LOCKED cfg blocks, so it falls through to 0 (no flag) —
+  no runtime change anywhere: nothing ever requests locked mappings. The
+  vendored tree is the published crate minus exactly those two lines.
+
 ## 0.2.4 — 2026-12-16
 
 - Two-factor sign-in for browser admin sessions (TOTP, RFC 6238: 6 digits,

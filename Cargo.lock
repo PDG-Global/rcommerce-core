@@ -4024,7 +4024,7 @@ dependencies = [
 
 [[package]]
 name = "rcommerce-api"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4073,7 +4073,7 @@ dependencies = [
 
 [[package]]
 name = "rcommerce-cli"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -4109,7 +4109,7 @@ dependencies = [
 
 [[package]]
 name = "rcommerce-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "rcommerce-demo"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "axum",
