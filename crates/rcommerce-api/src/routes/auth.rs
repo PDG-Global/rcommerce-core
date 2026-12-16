@@ -11,12 +11,14 @@ use std::net::IpAddr;
 use uuid::Uuid;
 
 use crate::admin_audit::{record_best_effort, AuditContext};
+use crate::admin_session::AdminSessionAuth;
 use crate::middleware::{ClientIp, JwtAuth};
 use crate::state::AppState;
 use rcommerce_core::{
     models::{CreateCustomerRequest, Customer},
     notification::{Notification, NotificationChannel, NotificationPriority},
-    services::admin_audit::{AuditAction, AuditActor},
+    services::admin_audit::{self, AuditAction, AuditActor},
+    services::admin_session::{self, RevokeReason as AdminRevokeReason},
     services::auth_session::{self, LegacyExchange, RevokeReason, Rotation},
     services::{JwtClaims, TokenType},
     Error,
@@ -204,7 +206,7 @@ fn unauthorized() -> Response {
 
 /// Generic throttling response; carries Retry-After but reveals
 /// nothing about which budget tripped or whether the account exists.
-fn login_throttled(retry_after: u64) -> Response {
+pub(crate) fn login_throttled(retry_after: u64) -> Response {
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(json!({
@@ -247,8 +249,8 @@ fn credentials_within_bounds(email: &str, password: &str) -> bool {
 
 /// Whether sign-ins to this account belong in the admin audit log: the role
 /// grants the same `admin` permission that `JwtAuth::is_admin` checks.
-fn is_admin_account(customer: &Customer) -> bool {
-    customer.role.permissions().iter().any(|p| p == "admin")
+pub(crate) fn is_admin_account(customer: &Customer) -> bool {
+    crate::admin_session::grants_admin(&customer.role)
 }
 
 /// Audit a refused sign-in for an admin account. Only admin accounts get a
@@ -272,45 +274,56 @@ fn audit_admin_sign_in_failed(state: &AppState, audit: &AuditContext, customer: 
     tokio::spawn(async move { record_best_effort(&pool, &event).await });
 }
 
-/// Login endpoint
-pub async fn login(
-    State(state): State<AppState>,
-    client_ip: Option<axum::Extension<ClientIp>>,
-    audit: AuditContext,
-    Json(payload): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, Response> {
-    // The client IP was resolved (trusted-proxy aware) by client_ip
-    // middleware. Hand-constructed routers without it share the unspecified
-    // address; throttling then still applies (fail closed), it just cannot
-    // distinguish clients.
-    let ip = client_ip
-        .map(|ext| ext.0.ip())
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+/// Why [`check_credentials`] refused a sign-in
+pub(crate) enum CredentialFailure {
+    /// A login budget is spent; retry after this many seconds
+    Throttled(u64),
+    /// Unknown e-mail, wrong password, no local password, bad input: one
+    /// indistinguishable answer
+    Invalid,
+    /// Right password, e-mail not verified yet
+    EmailUnverified,
+    /// Server-side failure (already a response)
+    Internal(Response),
+}
 
+/// The password sign-in checks shared by `POST /auth/login` and the browser
+/// admin sign-in (`POST /admin/session`): per-IP and per-(IP, e-mail) login
+/// budgets, input bounds, password verification (with the dummy verification
+/// for unknown e-mails and accounts without a password, so timing reveals
+/// nothing), and a verified e-mail. Failed sign-ins of admin accounts are
+/// audited in the background. A legacy password hash is upgraded on success.
+pub(crate) async fn check_credentials(
+    state: &AppState,
+    ip: IpAddr,
+    audit: &AuditContext,
+    email: &str,
+    password: &str,
+) -> Result<Customer, CredentialFailure> {
     // Reserve both budgets before password verification so concurrent attempts
     // cannot race past either limit. Successful authentication clears the pair.
-    if let Err(retry_after) = state.login_throttle.check_attempt(ip, &payload.email) {
+    if let Err(retry_after) = state.login_throttle.check_attempt(ip, email) {
         tracing::warn!("Login throttled for IP {}", ip);
-        return Err(login_throttled(retry_after));
+        return Err(CredentialFailure::Throttled(retry_after));
     }
 
-    if !credentials_within_bounds(&payload.email, &payload.password) {
-        verify_against_dummy(&state, &payload.password);
-        return Err(unauthorized());
+    if !credentials_within_bounds(email, password) {
+        verify_against_dummy(state, password);
+        return Err(CredentialFailure::Invalid);
     }
 
     // Find customer by email
     let customer = state
         .customer_service
-        .find_by_email(&payload.email)
+        .find_by_email(email)
         .await
-        .map_err(|e| e.into_response())?;
+        .map_err(|e| CredentialFailure::Internal(e.into_response()))?;
 
     let Some(customer) = customer else {
         // Same cost, same answer as a wrong password: nothing here confirms
         // whether the e-mail is registered.
-        verify_against_dummy(&state, &payload.password);
-        return Err(unauthorized());
+        verify_against_dummy(state, password);
+        return Err(CredentialFailure::Invalid);
     };
 
     // Imported accounts without a local password get the same generic 401 as
@@ -320,9 +333,9 @@ pub async fn login(
     let password_hash = match &customer.password_hash {
         Some(hash) => hash.clone(),
         None => {
-            verify_against_dummy(&state, &payload.password);
-            audit_admin_sign_in_failed(&state, &audit, &customer);
-            return Err(unauthorized());
+            verify_against_dummy(state, password);
+            audit_admin_sign_in_failed(state, audit, &customer);
+            return Err(CredentialFailure::Invalid);
         }
     };
 
@@ -330,27 +343,23 @@ pub async fn login(
     // (verification status, imported status, existence).
     let (valid, needs_rehash) = state
         .auth_service
-        .verify_password(&payload.password, &password_hash)
-        .map_err(|e| e.into_response())?;
+        .verify_password(password, &password_hash)
+        .map_err(|e| CredentialFailure::Internal(e.into_response()))?;
 
     if !valid {
-        audit_admin_sign_in_failed(&state, &audit, &customer);
-        return Err(unauthorized());
+        audit_admin_sign_in_failed(state, audit, &customer);
+        return Err(CredentialFailure::Invalid);
     }
 
     // Success: clear only this (IP, e-mail) pair's failures. The IP attempt
     // budget (volume, not correctness) stays, and other pairs are untouched.
-    state.login_throttle.clear_pair(ip, &payload.email);
+    state.login_throttle.clear_pair(ip, email);
 
     // Email must be verified before logging in; this is only revealed to
     // someone who proved they hold the password.
     if !customer.email_verified {
-        audit_admin_sign_in_failed(&state, &audit, &customer);
-        return Err(EmailVerificationRequiredResponse {
-            message: "Please verify your email before logging in.".to_string(),
-            requires_email_verification: true,
-        }
-        .into_response());
+        audit_admin_sign_in_failed(state, audit, &customer);
+        return Err(CredentialFailure::EmailUnverified);
     }
 
     // Rehash password if it was using legacy format (PHPass or bcrypt).
@@ -359,8 +368,8 @@ pub async fn login(
     if needs_rehash {
         let new_hash = state
             .auth_service
-            .hash_password(&payload.password)
-            .map_err(|e| e.into_response())?;
+            .hash_password(password)
+            .map_err(|e| CredentialFailure::Internal(e.into_response()))?;
         if let Err(e) = state
             .customer_service
             .rehash_password(customer.id, &new_hash)
@@ -378,6 +387,43 @@ pub async fn login(
             );
         }
     }
+
+    Ok(customer)
+}
+
+/// The client IP resolved (trusted-proxy aware) by client_ip middleware.
+/// Hand-constructed routers without it share the unspecified address;
+/// throttling then still applies (fail closed), it just cannot distinguish
+/// clients.
+pub(crate) fn request_ip(client_ip: Option<Extension<ClientIp>>) -> IpAddr {
+    client_ip
+        .map(|ext| ext.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+/// Login endpoint
+pub async fn login(
+    State(state): State<AppState>,
+    client_ip: Option<axum::Extension<ClientIp>>,
+    audit: AuditContext,
+    Json(payload): Json<LoginRequest>,
+) -> Result<Json<LoginResponse>, Response> {
+    let ip = request_ip(client_ip);
+    let customer = match check_credentials(&state, ip, &audit, &payload.email, &payload.password)
+        .await
+    {
+        Ok(customer) => customer,
+        Err(CredentialFailure::Throttled(retry_after)) => return Err(login_throttled(retry_after)),
+        Err(CredentialFailure::Invalid) => return Err(unauthorized()),
+        Err(CredentialFailure::EmailUnverified) => {
+            return Err(EmailVerificationRequiredResponse {
+                message: "Please verify your email before logging in.".to_string(),
+                requires_email_verification: true,
+            }
+            .into_response())
+        }
+        Err(CredentialFailure::Internal(response)) => return Err(response),
+    };
 
     // Generate tokens with role-based permissions
     let access_token = state
@@ -679,15 +725,22 @@ async fn check_current_password(
 
 /// Change the signed-in customer's password. Every session ends; the response carries
 /// fresh tokens for the caller.
+///
+/// Not available to browser admin sessions: the answer carries bearer tokens,
+/// which the admin app must never hold (its credential is the HttpOnly cookie).
 pub async fn change_password(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
     client_ip: Option<Extension<ClientIp>>,
+    audit: AuditContext,
     Json(payload): Json<ChangePasswordRequest>,
 ) -> Result<Json<RefreshTokenResponse>, Response> {
-    let ip = client_ip
-        .map(|ext| ext.0.ip())
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    if admin_session.is_some() {
+        let error = Error::forbidden("Password changes are not available to admin sessions");
+        return Err(error.into_response());
+    }
+    let ip = request_ip(client_ip);
     // Bytes, like login and registration: a char count would accept CJK
     // passwords that login then refuses (over its byte cap), locking the
     // customer out until a reset.
@@ -703,15 +756,39 @@ pub async fn change_password(
         .map_err(|e| e.into_response())?
         .ok_or_else(|| Error::unauthorized("Customer not found").into_response())?;
     check_current_password(&state, ip, &customer, &payload.current_password).await?;
-    replace_password(&state, &customer, &payload.new_password)
+    replace_password(&state, &audit, &customer, &payload.new_password)
         .await
         .map(Json)
         .map_err(|e| e.into_response())
 }
 
+/// End every browser admin session of `customer_id` as part of a password
+/// change or reset (inside its transaction). When any was live, an
+/// 'admin.sessions_revoked' row commits with it.
+async fn revoke_admin_sessions_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    audit: &AuditContext,
+    customer_id: Uuid,
+) -> Result<(), Error> {
+    let ended =
+        admin_session::revoke_all_tx(tx, customer_id, AdminRevokeReason::PasswordChange).await?;
+    if ended > 0 {
+        let event = audit
+            .event(AuditActor::System, AuditAction::AdminSessionsRevoked)
+            .entity("customer", customer_id)
+            .changes(
+                &json!({"live_admin_sessions": ended, "revoked_reason": null}),
+                &json!({"live_admin_sessions": 0, "revoked_reason": "password_change"}),
+            );
+        admin_audit::record(&mut **tx, &event).await?;
+    }
+    Ok(())
+}
+
 /// Store the new password, end every session and sign the caller in again
 async fn replace_password(
     state: &AppState,
+    audit: &AuditContext,
     customer: &rcommerce_core::models::Customer,
     password: &str,
 ) -> Result<RefreshTokenResponse, Error> {
@@ -725,6 +802,7 @@ async fn replace_password(
         .update_password_hash_tx(&mut tx, customer.id, &hash)
         .await?;
     auth_session::revoke_all_tx(&mut tx, customer.id, RevokeReason::PasswordChange).await?;
+    revoke_admin_sessions_tx(&mut tx, audit, customer.id).await?;
     tx.commit().await?;
     let refresh_token = start_session(state, customer.id, false).await?;
     let access_token =
@@ -824,6 +902,7 @@ pub async fn request_password_reset(
 /// Validates token and updates password
 pub async fn confirm_password_reset(
     State(state): State<AppState>,
+    audit: AuditContext,
     Json(payload): Json<PasswordResetConfirmRequest>,
 ) -> Result<Json<PasswordResetResponse>, Error> {
     // Validate password strength: bytes, the same cap login enforces.
@@ -869,6 +948,7 @@ pub async fn confirm_password_reset(
         .update_password_hash_tx(&mut tx, claims.sub, &password_hash)
         .await?;
     auth_session::revoke_all_tx(&mut tx, claims.sub, RevokeReason::PasswordChange).await?;
+    revoke_admin_sessions_tx(&mut tx, &audit, claims.sub).await?;
     tx.commit().await?;
 
     // Imported customers proving email access via password reset are marked verified.

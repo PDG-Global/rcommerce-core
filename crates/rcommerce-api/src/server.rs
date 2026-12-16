@@ -1000,7 +1000,8 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     .with_rate_limiting(config.rate_limiting.clone())
     .with_payment_test_mode(config.payment.test_mode)
     .with_disposable_email(config.disposable_email.clone())
-    .with_turnstile(config.turnstile.clone());
+    .with_turnstile(config.turnstile.clone())
+    .with_admin(config.admin.clone());
     Ok(AppState::new(params).await)
 }
 
@@ -1455,6 +1456,10 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
             crate::routes::accounting::accounting_auth_middleware,
         ));
 
+    // Browser admin sign-in and session (cookie; the routes authenticate
+    // the cookie themselves, sign-in is public).
+    let admin_session_routes = crate::routes::admin_session_router();
+
     // Admin routes (admin auth required).
     // Note: admin_router() and the other admin routers already carry the
     // "/admin" prefix in their route paths, so they are merged (not nested).
@@ -1482,6 +1487,7 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(protected_routes)
         .merge(accounting_routes)
         .merge(admin_routes)
+        .merge(admin_session_routes)
         .route_layer(middleware::from_fn_with_state(
             app_state,
             crate::middleware::client_ip_middleware,

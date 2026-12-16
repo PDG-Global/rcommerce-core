@@ -137,14 +137,51 @@ pub async fn auth_rate_limit_middleware(
     Ok(next.run(request).await)
 }
 
+/// Browser admin session fallback for requests WITHOUT an Authorization
+/// header: when the admin session cookie is present, validate it (CSRF header,
+/// live session, role still admin — see `crate::admin_session`) and expose the
+/// admin as the same `JwtAuth` a bearer token would give. `None`: no cookie,
+/// so the caller answers as it always did.
+async fn admin_session_fallback(
+    state: &AppState,
+    request: &mut Request<Body>,
+) -> Option<Result<(), Response>> {
+    if request
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION)
+        || !crate::admin_session::has_session_cookie(request.headers())
+    {
+        return None;
+    }
+    let auth = match crate::admin_session::authenticate(state, request.method(), request.headers())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(response) => return Some(Err(response)),
+    };
+    request.extensions_mut().insert(auth.jwt_auth());
+    request.extensions_mut().insert(auth);
+    Some(Ok(()))
+}
+
 /// Authentication middleware - validates JWT tokens
-/// Adds JwtAuth to request extensions for downstream handlers
+/// Adds JwtAuth to request extensions for downstream handlers.
+///
+/// Without an Authorization header, a browser admin session cookie is
+/// accepted instead (see `admin_session_fallback`).
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
     tracing::debug!("Auth middleware checking request");
+
+    if let Some(result) = admin_session_fallback(&state, &mut request).await {
+        return Ok(match result {
+            Ok(()) => next.run(request).await,
+            Err(response) => response,
+        });
+    }
 
     // Get Authorization header
     let auth_header = request
@@ -392,11 +429,22 @@ pub async fn rate_limit_middleware(
 }
 
 /// Admin-only middleware
+///
+/// Without an Authorization header, a browser admin session cookie is
+/// accepted instead (see `admin_session_fallback`); it only validates for
+/// accounts whose current role grants admin.
 pub async fn admin_middleware(
     State(state): State<AppState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if let Some(result) = admin_session_fallback(&state, &mut request).await {
+        return Ok(match result {
+            Ok(()) => next.run(request).await,
+            Err(response) => response,
+        });
+    }
+
     // Get Authorization header
     let auth_header = request
         .headers()

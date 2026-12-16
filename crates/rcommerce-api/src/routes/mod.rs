@@ -1,5 +1,6 @@
 pub mod accounting;
 pub mod admin;
+pub mod admin_session;
 pub mod auth;
 pub mod cart;
 pub mod checkout;
@@ -34,6 +35,7 @@ pub(crate) fn require_address_phone(phone: &Option<String>) -> Result<(), rcomme
 
 pub use accounting::accounting_router;
 pub use admin::router as admin_router;
+pub use admin_session::router as admin_session_router;
 pub use auth::protected_router as auth_protected_router;
 pub use auth::public_router as auth_public_router;
 pub use cart::protected_router as cart_protected_router;

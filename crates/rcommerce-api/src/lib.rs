@@ -1,4 +1,5 @@
 pub mod admin_audit;
+pub mod admin_session;
 pub mod middleware;
 pub mod routes;
 pub mod server;
