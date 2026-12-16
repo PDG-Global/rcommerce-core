@@ -423,7 +423,8 @@ pub async fn refund_payment(
     let settled_at = (response.status == RefundStatus::Succeeded).then_some(response.created_at);
     let audit_event = audit
         .admin_event(&auth, AuditAction::PaymentRefunded)
-        .entity("payment", payment.id);
+        .entity("payment", payment.id)
+        .reason(Some(&request.reason));
     reconcile_refund(
         &state,
         &payment,

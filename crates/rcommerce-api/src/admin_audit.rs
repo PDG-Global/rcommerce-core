@@ -6,13 +6,17 @@
 //! proxy aware; raw forwarding headers are never read here) and the user agent.
 //!
 //! Two ways to record:
-//! - [`record_best_effort`] for views and sign-ins: a failed insert is logged
-//!   and the request is still served. Refusing to show an order because the
-//!   log is briefly unavailable would turn an audit outage into a store outage,
-//!   and nothing was changed that the row would have to account for.
-//! - [`record_or_fail`] (or `admin_audit::record` on an open transaction) for
-//!   writes: if the change happened, its audit row must exist, so a failed
-//!   insert fails the request.
+//! - [`record_best_effort`] for views, sign-ins, and writes that were already
+//!   committed before the audit insert (order cancel, refund, status change:
+//!   the order service commits them through the pool, often after a gateway
+//!   call). A failed insert is logged at error level with every field of the
+//!   event, so the row can be reconstructed from the logs, and the request
+//!   still succeeds: failing it would tell the client a cancel or refund did
+//!   not happen when it did, inviting a retry of something that moved money.
+//! - `admin_audit::record` inside the change's own transaction (fulfillment,
+//!   payment refund), or [`record_or_fail`] right after a single-statement
+//!   write (test-order flag): a failed insert fails the request, and for the
+//!   transactional ones rolls the change back with it.
 
 use std::convert::Infallible;
 use std::net::IpAddr;
@@ -70,28 +74,40 @@ impl AuditContext {
     }
 }
 
-/// Record a view or sign-in; failures are logged, never returned.
+/// Record an event whose request must not fail on an audit outage; a failed
+/// insert is logged with the full event, never returned.
 pub async fn record_best_effort(pool: &PgPool, event: &AuditEvent) {
     if let Err(e) = admin_audit::record(pool, event).await {
-        tracing::error!(
-            action = event.action.as_str(),
-            entity_id = ?event.entity_id,
-            "Failed to write admin audit log entry: {}",
-            e
-        );
+        log_unrecorded(event, &e);
     }
 }
 
-/// Record a write that already happened outside a transaction; a failed
-/// insert becomes a 500 so an unaudited change is never reported as success.
+/// Every column of the row that could not be written, at error level.
+fn log_unrecorded(event: &AuditEvent, error: &rcommerce_core::Error) {
+    tracing::error!(
+        audit_id = %event.id,
+        actor_kind = event.actor.kind(),
+        actor = ?event.actor,
+        action = event.action.as_str(),
+        entity_type = ?event.entity_type,
+        entity_id = ?event.entity_id,
+        ip_address = ?event.ip_address,
+        user_agent = ?event.user_agent,
+        used_second_factor = ?event.used_second_factor,
+        changes = %event
+            .changes_json()
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
+        "Failed to write admin audit log entry; event follows in fields: {}",
+        error
+    );
+}
+
+/// Record a single-statement write right after it; a failed insert is
+/// logged with the full event and becomes a 500.
 pub async fn record_or_fail(pool: &PgPool, event: &AuditEvent) -> Result<(), Error> {
     admin_audit::record(pool, event).await.map_err(|e| {
-        tracing::error!(
-            action = event.action.as_str(),
-            entity_id = ?event.entity_id,
-            "Failed to write admin audit log entry for a completed change: {}",
-            e
-        );
+        log_unrecorded(event, &e);
         Error::internal("Failed to record audit log entry")
     })
 }

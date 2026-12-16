@@ -19,6 +19,9 @@ use crate::Result;
 /// Longest user agent stored; longer ones are cut (in characters, not bytes).
 pub const MAX_USER_AGENT_CHARS: usize = 512;
 
+/// Longest admin-typed reason stored; longer ones are cut (in characters).
+pub const MAX_REASON_CHARS: usize = 1000;
+
 /// What was done. Stored as the dotted name from [`AuditAction::as_str`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditAction {
@@ -116,6 +119,9 @@ pub struct AuditEvent {
     pub used_second_factor: Option<bool>,
     /// `{"before": {...}, "after": {...}}` with only the changed fields
     pub changes: Option<Value>,
+    /// Free text the admin typed (cancel/refund reason, status note); stored
+    /// as `changes.reason`
+    pub reason: Option<String>,
 }
 
 impl AuditEvent {
@@ -130,6 +136,7 @@ impl AuditEvent {
             user_agent: None,
             used_second_factor: None,
             changes: None,
+            reason: None,
         }
     }
 
@@ -148,8 +155,32 @@ impl AuditEvent {
 
     /// User agent, cut to [`MAX_USER_AGENT_CHARS`] characters
     pub fn user_agent(mut self, user_agent: Option<&str>) -> Self {
-        self.user_agent = user_agent.map(truncate_user_agent);
+        self.user_agent = user_agent.map(|ua| truncate_chars(ua, MAX_USER_AGENT_CHARS));
         self
+    }
+
+    /// The admin's own note for the action, cut to [`MAX_REASON_CHARS`]
+    /// characters. Blank notes are not stored.
+    pub fn reason(mut self, reason: Option<&str>) -> Self {
+        self.reason = reason
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| truncate_chars(r, MAX_REASON_CHARS));
+        self
+    }
+
+    /// The value stored in `admin_audit_log.changes`: the before/after diff
+    /// plus `reason` when the admin gave one. Stored as plain JSON strings.
+    pub fn changes_json(&self) -> Option<Value> {
+        let Some(reason) = &self.reason else {
+            return self.changes.clone();
+        };
+        let mut changes = match &self.changes {
+            Some(Value::Object(map)) => map.clone(),
+            _ => Map::new(),
+        };
+        changes.insert("reason".to_string(), Value::String(reason.clone()));
+        Some(Value::Object(changes))
     }
 
     /// Record what changed between two snapshots. Only top-level fields whose
@@ -161,10 +192,10 @@ impl AuditEvent {
     }
 }
 
-fn truncate_user_agent(user_agent: &str) -> String {
-    match user_agent.char_indices().nth(MAX_USER_AGENT_CHARS) {
-        Some((cut, _)) => user_agent[..cut].to_string(),
-        None => user_agent.to_string(),
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => text[..cut].to_string(),
+        None => text.to_string(),
     }
 }
 
@@ -235,7 +266,7 @@ where
     .bind(event.ip_address.as_deref())
     .bind(event.user_agent.as_deref())
     .bind(event.used_second_factor)
-    .bind(event.changes.as_ref())
+    .bind(event.changes_json())
     .execute(executor)
     .await?;
     Ok(())
@@ -321,6 +352,40 @@ mod tests {
         );
         let only_secrets = json!({"Card_Number": "4242", "cvv": "123"});
         assert_eq!(diff_changes(&json!({}), &only_secrets), None);
+    }
+
+    #[test]
+    fn reason_is_capped_and_stored_beside_the_diff() {
+        let before = json!({"status": "confirmed"});
+        let after = json!({"status": "cancelled"});
+        let event = AuditEvent::new(admin(), AuditAction::OrderCancelled)
+            .changes(&before, &after)
+            .reason(Some("  customer asked <b>twice</b>  "));
+        assert_eq!(
+            event.changes_json(),
+            Some(json!({
+                "before": {"status": "confirmed"},
+                "after": {"status": "cancelled"},
+                "reason": "customer asked <b>twice</b>",
+            }))
+        );
+
+        // Reason alone (nothing changed) is still recorded.
+        let event = AuditEvent::new(admin(), AuditAction::OrderRefunded).reason(Some("dup"));
+        assert_eq!(event.changes_json(), Some(json!({"reason": "dup"})));
+
+        let long = "é".repeat(MAX_REASON_CHARS + 50);
+        let event = AuditEvent::new(admin(), AuditAction::OrderRefunded).reason(Some(&long));
+        assert_eq!(
+            event.reason.as_ref().unwrap().chars().count(),
+            MAX_REASON_CHARS
+        );
+
+        for blank in [None, Some(""), Some("   ")] {
+            let event = AuditEvent::new(admin(), AuditAction::OrderRefunded).reason(blank);
+            assert_eq!(event.reason, None);
+            assert_eq!(event.changes_json(), None);
+        }
     }
 
     #[test]

@@ -9,6 +9,12 @@
 //!   customer viewing their own order are not
 //! - flagging an order as a test order writes 'order.test_flag_changed'
 //!   with the flag before/after
+//! - a real order refund writes 'order.refunded' with the refunded amount;
+//!   refunding an already-refunded order neither refunds nor logs again
+//! - a status change writes before/after plus the admin's note
+//! - cancelling a part-refunded paid order refunds only the remainder and
+//!   the cancel row records that refund
+//! - cancel still succeeds when its (post-commit) audit insert fails
 //! - the table is append-only: UPDATE, DELETE and TRUNCATE are refused
 //! - a failed login for a NON-admin e-mail (or an unknown one) writes no row,
 //!   while a failed login for an admin e-mail writes exactly one
@@ -16,7 +22,7 @@
 //! Requires PostgreSQL via TEST_DATABASE_URL; in CI a missing database is a
 //! failure, not a skip (rcommerce_core::skip_db_test).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -32,6 +38,10 @@ use rcommerce_core::config::RateLimitConfig;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService};
 use rcommerce_core::order::lifecycle::OrderEventDispatcher;
 use rcommerce_core::payment::agnostic::PaymentService;
+use rcommerce_core::payment::{
+    CreatePaymentRequest, Payment, PaymentGateway, PaymentSession, Refund, RefundStatus,
+    WebhookEvent,
+};
 use rcommerce_core::repository::cart_repository::PgCartRepository;
 use rcommerce_core::repository::coupon_repository::PgCouponRepository;
 use rcommerce_core::repository::{
@@ -45,6 +55,7 @@ use rcommerce_core::services::{
 };
 use rcommerce_core::shipping::ShippingProviderFactory;
 use rcommerce_core::{Config, FileUploadService, StripeGateway};
+use rust_decimal::Decimal;
 
 const PASSWORD: &str = "AuditTestPass123!";
 const USER_AGENT: &str = "audit-log-test/1.0";
@@ -74,7 +85,103 @@ async fn test_pool() -> Option<PgPool> {
     Some(pool)
 }
 
+/// Legacy-gateway double for the order service's refunds: records the
+/// amount of every refund call and refunds exactly what was asked (the
+/// payment's 100 when no amount is given).
+#[derive(Clone, Default)]
+struct RecordingGateway {
+    refunds: Arc<Mutex<Vec<Option<Decimal>>>>,
+}
+
+impl RecordingGateway {
+    fn refund_calls(&self) -> Vec<Option<Decimal>> {
+        self.refunds.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl PaymentGateway for RecordingGateway {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn name(&self) -> &'static str {
+        "Recording Gateway"
+    }
+
+    async fn create_payment(
+        &self,
+        _request: CreatePaymentRequest,
+    ) -> rcommerce_core::Result<PaymentSession> {
+        Err(rcommerce_core::Error::payment_error(
+            "unexpected create call",
+        ))
+    }
+
+    async fn confirm_payment(&self, _payment_id: &str) -> rcommerce_core::Result<Payment> {
+        Err(rcommerce_core::Error::payment_error(
+            "unexpected confirm call",
+        ))
+    }
+
+    async fn capture_payment(
+        &self,
+        _payment_id: &str,
+        _amount: Option<Decimal>,
+    ) -> rcommerce_core::Result<Payment> {
+        Err(rcommerce_core::Error::payment_error(
+            "unexpected capture call",
+        ))
+    }
+
+    async fn refund_payment(
+        &self,
+        payment_id: &str,
+        amount: Option<Decimal>,
+        reason: &str,
+    ) -> rcommerce_core::Result<Refund> {
+        self.refunds.lock().unwrap().push(amount);
+        Ok(Refund {
+            id: format!("re_{}", Uuid::new_v4()),
+            payment_id: payment_id.to_string(),
+            amount: amount.unwrap_or(Decimal::new(100, 0)),
+            currency: "USD".to_string(),
+            status: RefundStatus::Succeeded,
+            reason: reason.to_string(),
+            created_at: chrono::Utc::now(),
+        })
+    }
+
+    async fn get_payment(&self, _payment_id: &str) -> rcommerce_core::Result<Payment> {
+        Err(rcommerce_core::Error::payment_error("unexpected get call"))
+    }
+
+    async fn handle_webhook(
+        &self,
+        _payload: &[u8],
+        _signature: &str,
+    ) -> rcommerce_core::Result<WebhookEvent> {
+        Err(rcommerce_core::Error::payment_error(
+            "unexpected webhook call",
+        ))
+    }
+}
+
 async fn build_app_state(pool: PgPool) -> anyhow::Result<AppState> {
+    build_app_state_with_gateway(
+        pool,
+        Box::new(StripeGateway::new(
+            "sk_test_dummy".to_string(),
+            "whsec_dummy".to_string(),
+        )),
+    )
+    .await
+}
+
+async fn build_app_state_with_gateway(
+    pool: PgPool,
+    order_gateway: Box<dyn PaymentGateway>,
+) -> anyhow::Result<AppState> {
     let db = Database::new(pool.clone());
     let mut core_config = Config::default();
     core_config.security.jwt.secret = "test-secret-do-not-use-in-production-32-bytes".to_string();
@@ -105,10 +212,7 @@ async fn build_app_state(pool: PgPool) -> anyhow::Result<AppState> {
     ));
     let order_service = Arc::new(OrderService::new(
         db.clone(),
-        Box::new(StripeGateway::new(
-            "sk_test_dummy".to_string(),
-            "whsec_dummy".to_string(),
-        )),
+        order_gateway,
         inventory_service.as_ref().clone(),
         OrderEventDispatcher::new(),
     ));
@@ -302,6 +406,49 @@ async fn seed_order(pool: &PgPool, customer: Uuid, status: &str) -> Uuid {
     id
 }
 
+/// A confirmed order for `customer`, paid 100 USD through the 'mock'
+/// gateway (one payment row), with one line.
+async fn seed_paid_order(pool: &PgPool, customer: Uuid) -> Uuid {
+    let order = seed_order(pool, customer, "confirmed").await;
+    sqlx::query(
+        "UPDATE orders SET subtotal = 100, total = 100, payment_status = 'paid' WHERE id = $1",
+    )
+    .bind(order)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO payments (id, order_id, amount, currency, status, gateway, gateway_payment_id) \
+         VALUES ($1, $2, 100, 'USD', 'paid', 'mock', $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(order)
+    .bind(format!("pi_{}", Uuid::new_v4().simple()))
+    .execute(pool)
+    .await
+    .unwrap();
+    order
+}
+
+async fn post(base: &str, token: &str, path: &str, body: Value) -> reqwest::Response {
+    client()
+        .post(format!("{base}/{path}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A JSON money string as a number ("60" and "60.00" are the same amount).
+fn amount(value: &Value) -> Decimal {
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("amount is not a string: {value}"))
+        .parse()
+        .unwrap()
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct Row {
     actor_customer_id: Option<Uuid>,
@@ -380,16 +527,223 @@ async fn admin_cancel_writes_one_row_with_changed_fields() {
     assert_eq!(row.ip_address.as_deref(), Some("127.0.0.1"));
     assert_eq!(row.user_agent.as_deref(), Some(USER_AGENT));
     assert_eq!(row.used_second_factor, None);
-    // payment_status did not change (unpaid order), so it is not recorded.
+    // payment_status did not change and nothing was refunded (unpaid order),
+    // so neither is recorded; the admin's reason is.
     assert_eq!(
         row.changes,
         Some(json!({
             "before": {"status": "confirmed"},
             "after": {"status": "cancelled"},
+            "reason": "customer asked",
         }))
     );
-    // The free-text reason is not copied into the log.
-    assert!(!row.changes.as_ref().unwrap().to_string().contains("asked"));
+}
+
+#[tokio::test]
+async fn real_refund_is_logged_once_and_a_repeat_refunds_nothing() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let gateway = RecordingGateway::default();
+    let state = build_app_state_with_gateway(pool.clone(), Box::new(gateway.clone()))
+        .await
+        .unwrap();
+    let base = base_url(state).await;
+    let (admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let order = seed_paid_order(&pool, customer_id).await;
+
+    let path = format!("orders/{order}/refund");
+    let resp = post(
+        &base,
+        &admin_token,
+        &path,
+        json!({"reason": "item damaged"}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "refund: {}", resp.text().await.unwrap());
+    assert_eq!(gateway.refund_calls(), vec![None]);
+
+    let rows = rows_for(&pool, order).await;
+    let refunds = with_action(&rows, "order.refunded");
+    assert_eq!(refunds.len(), 1, "{rows:?}");
+    assert_eq!(refunds[0].actor_customer_id, Some(admin_id));
+    let changes = refunds[0].changes.as_ref().unwrap();
+    assert_eq!(changes["before"]["refund"], Value::Null);
+    assert_eq!(
+        amount(&changes["after"]["refund"]["amount"]),
+        Decimal::new(100, 0)
+    );
+    assert_eq!(changes["after"]["refund"]["currency"], "USD");
+    assert_eq!(changes["before"]["status"], "confirmed");
+    assert_eq!(changes["after"]["status"], "refunded");
+    assert_eq!(changes["after"]["payment_status"], "refunded");
+    assert_eq!(changes["reason"], "item damaged");
+
+    // Already refunded: same 200 answer, but no gateway call and no row.
+    let resp = post(&base, &admin_token, &path, json!({"reason": "again"})).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "refunded");
+    assert_eq!(gateway.refund_calls(), vec![None], "no second refund");
+    let rows = rows_for(&pool, order).await;
+    assert_eq!(with_action(&rows, "order.refunded").len(), 1, "{rows:?}");
+}
+
+#[tokio::test]
+async fn status_change_is_logged_with_before_after_and_note() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+
+    let resp = client()
+        .put(format!("{base}/orders/{order}/status"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"status": "processing", "reason": "picked and packed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "status: {}", resp.text().await.unwrap());
+
+    let rows = rows_for(&pool, order).await;
+    let changed = with_action(&rows, "order.status_changed");
+    assert_eq!(changed.len(), 1, "{rows:?}");
+    assert_eq!(changed[0].actor_customer_id, Some(admin_id));
+    assert_eq!(
+        changed[0].changes,
+        Some(json!({
+            "before": {"status": "confirmed"},
+            "after": {"status": "processing"},
+            "reason": "picked and packed",
+        }))
+    );
+}
+
+/// Pay 100, refund 40, cancel: the cancel refunds the remaining 60 (not a
+/// "full" refund of a part-refunded payment) and its audit row says so.
+#[tokio::test]
+async fn cancel_after_partial_refund_refunds_the_remainder_and_logs_it() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let gateway = RecordingGateway::default();
+    let state = build_app_state_with_gateway(pool.clone(), Box::new(gateway.clone()))
+        .await
+        .unwrap();
+    let base = base_url(state).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let order = seed_paid_order(&pool, customer_id).await;
+
+    let resp = post(
+        &base,
+        &admin_token,
+        &format!("orders/{order}/refund"),
+        json!({"amount": "40"}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "partial: {}",
+        resp.text().await.unwrap()
+    );
+    let rows = rows_for(&pool, order).await;
+    let partial = with_action(&rows, "order.refunded");
+    assert_eq!(partial.len(), 1);
+    assert_eq!(
+        amount(&partial[0].changes.as_ref().unwrap()["after"]["refund"]["amount"]),
+        Decimal::new(40, 0)
+    );
+
+    let resp = post(
+        &base,
+        &admin_token,
+        &format!("orders/{order}/cancel"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "cancel: {}", resp.text().await.unwrap());
+    assert_eq!(
+        gateway.refund_calls(),
+        vec![Some(Decimal::new(40, 0)), Some(Decimal::new(60, 0))],
+        "cancel must refund exactly the remainder"
+    );
+
+    let rows = rows_for(&pool, order).await;
+    let cancels = with_action(&rows, "order.cancelled");
+    assert_eq!(cancels.len(), 1, "{rows:?}");
+    let changes = cancels[0].changes.as_ref().unwrap();
+    assert_eq!(changes["before"]["status"], "confirmed");
+    assert_eq!(changes["after"]["status"], "cancelled");
+    assert_eq!(changes["before"]["refund"], Value::Null);
+    assert_eq!(
+        amount(&changes["after"]["refund"]["amount"]),
+        Decimal::new(60, 0)
+    );
+    assert_eq!(changes["after"]["refund"]["currency"], "USD");
+    // No reason typed: the default text is not stored as the admin's words.
+    assert!(changes.get("reason").is_none(), "{changes}");
+}
+
+/// Cancel is committed before its audit insert; if the insert fails the
+/// cancel still succeeds (the event goes to the error log instead).
+#[tokio::test]
+async fn cancel_succeeds_when_the_audit_insert_fails() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+
+    // Make inserts about THIS order fail (reusing the append-only function,
+    // which raises for any operation); every other row is unaffected, so
+    // concurrent tests are not disturbed. Dropped before asserting.
+    let trigger = format!("audit_fail_{}", order.simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON admin_audit_log FOR EACH ROW \
+         WHEN (NEW.entity_id = '{order}'::uuid) \
+         EXECUTE FUNCTION admin_audit_log_append_only()"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let resp = post(
+        &base,
+        &admin_token,
+        &format!("orders/{order}/cancel"),
+        json!({"reason": "audit outage"}),
+    )
+    .await;
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {trigger} ON admin_audit_log"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(status, 200, "cancel must still succeed: {body}");
+    let db_status: String = sqlx::query_scalar("SELECT status::text FROM orders WHERE id = $1")
+        .bind(order)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(db_status, "cancelled");
+    assert!(rows_for(&pool, order).await.is_empty());
 }
 
 #[tokio::test]
@@ -414,16 +768,17 @@ async fn admin_fulfillment_and_views_are_logged_but_lists_and_own_views_are_not(
     assert_eq!(resp.status(), 200);
     assert!(rows_for(&pool, order).await.is_empty());
 
-    // Admin list: not logged. Admin detail views: logged.
-    for path in ["orders", "customers"] {
-        let resp = client()
-            .get(format!("{base}/{path}"))
-            .bearer_auth(&admin_token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200, "{path}");
-    }
+    // Admin list: not logged. Admin detail views: logged. (Only the order
+    // list is exercised: the admin customer list decodes every customer row in
+    // the shared database, and other suites insert customers without names,
+    // which that endpoint cannot decode. It has no audit hook either way.)
+    let resp = client()
+        .get(format!("{base}/orders"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "orders");
     let before_views = rows_for(&pool, admin_id).await.len();
     assert_eq!(before_views, 1, "only the sign-in so far");
 

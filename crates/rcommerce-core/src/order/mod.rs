@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub use calculation::{OrderCalculator, OrderTotals};
 pub use fulfillment::{Fulfillment, FulfillmentStatus, TrackingInfo};
 pub use lifecycle::{OrderEvent, OrderStatus, OrderTransition};
-pub use service::OrderService;
+pub use service::{CancelOutcome, OrderService, RefundOutcome};
 
 /// Core order struct
 #[derive(Debug, Clone, sqlx::FromRow)]

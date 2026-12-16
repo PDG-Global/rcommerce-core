@@ -13,7 +13,7 @@ use rcommerce_core::Error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::admin_audit::{record_best_effort, record_or_fail, AuditContext};
+use crate::admin_audit::{record_best_effort, AuditContext};
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use axum::Extension;
@@ -535,6 +535,8 @@ pub async fn cancel_order(
         return Err(Error::forbidden("Access denied"));
     }
 
+    // Only the admin's own words go to the audit log, not the default text.
+    let typed_reason = request.reason.clone();
     let reason = request
         .reason
         .unwrap_or_else(|| "Canceled via API".to_string());
@@ -545,7 +547,10 @@ pub async fn cancel_order(
         rcommerce_core::models::PaymentStatus::Paid
     );
 
-    state.order_service.cancel_order(id, reason).await?;
+    let outcome = state
+        .order_service
+        .cancel_order_with_outcome(id, reason)
+        .await?;
 
     let order = fetch_order(&state, id).await?;
     if !order.customer_email.is_empty() {
@@ -553,19 +558,25 @@ pub async fn cancel_order(
             super::email_helpers::build_order_cancelled_notification(&order, payment_captured);
         super::email_helpers::spawn_send(&state, notification, "order-cancelled email");
     }
-    // The cancellation spans several writes and a gateway call (no single
-    // transaction to join), so the row is written right after it; a failed
-    // insert fails the request. Customers cancelling their own orders are not
-    // admin activity and are not logged.
+    // Only reached when the cancellation succeeded. It is already committed
+    // (several pool writes and possibly a gateway refund; no transaction to
+    // join), so a failed audit insert is logged with the full event and the
+    // request still succeeds (see admin_audit::record_best_effort). Customers
+    // cancelling their own orders are not admin activity and are not logged.
     if auth.is_admin() {
+        let mut before = order_status_snapshot(&order_before);
+        let mut after = order_status_snapshot(&order);
+        // Paid orders are refunded by the cancellation itself: say money moved.
+        if let Some(refund) = &outcome.refund {
+            before["refund"] = serde_json::Value::Null;
+            after["refund"] = refund_snapshot(refund);
+        }
         let event = audit
             .admin_event(&auth, AuditAction::OrderCancelled)
             .entity("order", id)
-            .changes(
-                &order_status_snapshot(&order_before),
-                &order_status_snapshot(&order),
-            );
-        record_or_fail(state.db.pool(), &event).await?;
+            .changes(&before, &after)
+            .reason(typed_reason.as_deref());
+        record_best_effort(state.db.pool(), &event).await;
     }
     Ok(Json(build_order_response(&state, order).await?))
 }
@@ -602,6 +613,7 @@ pub async fn refund_order(
         None => None,
     };
 
+    let typed_reason = request.reason.clone();
     let reason = request
         .reason
         .unwrap_or_else(|| "Refunded via API".to_string());
@@ -609,26 +621,32 @@ pub async fn refund_order(
     let order_before = fetch_order(&state, id).await?;
     let refund_amount = amount.unwrap_or(order_before.total);
 
-    state.order_service.refund_order(id, amount, reason).await?;
+    let outcome = state
+        .order_service
+        .refund_order_with_outcome(id, amount, reason)
+        .await?;
 
     let order = fetch_order(&state, id).await?;
-    if !order.customer_email.is_empty() {
-        super::email_helpers::send_order_refunded_email(&state, id, refund_amount).await;
+    // An already-refunded order is answered as before (200 with the order),
+    // but nothing was refunded: no e-mail and no audit row.
+    if let rcommerce_core::order::RefundOutcome::Refunded { refund, .. } = &outcome {
+        if !order.customer_email.is_empty() {
+            super::email_helpers::send_order_refunded_email(&state, id, refund_amount).await;
+        }
+        // Already committed (gateway call plus several pool writes, no
+        // transaction to join): a failed audit insert is logged with the full
+        // event and the request still succeeds.
+        let mut before = order_status_snapshot(&order_before);
+        before["refund"] = serde_json::Value::Null;
+        let mut after = order_status_snapshot(&order);
+        after["refund"] = refund_snapshot(refund);
+        let event = audit
+            .admin_event(&auth, AuditAction::OrderRefunded)
+            .entity("order", id)
+            .changes(&before, &after)
+            .reason(typed_reason.as_deref());
+        record_best_effort(state.db.pool(), &event).await;
     }
-    // Gateway call plus several writes, no single transaction: recorded right
-    // after, and a failed insert fails the request.
-    let mut before = order_status_snapshot(&order_before);
-    before["refund"] = serde_json::Value::Null;
-    let mut after = order_status_snapshot(&order);
-    after["refund"] = serde_json::json!({
-        "amount": refund_amount.to_string(),
-        "currency": order_before.currency.to_string(),
-    });
-    let event = audit
-        .admin_event(&auth, AuditAction::OrderRefunded)
-        .entity("order", id)
-        .changes(&before, &after);
-    record_or_fail(state.db.pool(), &event).await?;
     Ok(Json(build_order_response(&state, order).await?))
 }
 
@@ -904,17 +922,35 @@ pub async fn update_order_status(
         .await?;
 
     let order_after = fetch_order(&state, id).await?;
-    // The service updates through the pool (no transaction to join), so the
-    // row is written right after; a failed insert fails the request.
+    // Only reached when the update succeeded. The service commits it through
+    // the pool (no transaction to join), so a failed audit insert is logged
+    // with the full event and the request still succeeds.
     let event = audit
         .admin_event(&auth, AuditAction::OrderStatusChanged)
         .entity("order", id)
         .changes(
             &serde_json::json!({ "status": order.status.as_label() }),
             &serde_json::json!({ "status": order_after.status.as_label() }),
-        );
-    record_or_fail(state.db.pool(), &event).await?;
+        )
+        .reason(request.reason.as_deref());
+    record_best_effort(state.db.pool(), &event).await;
     Ok(Json(build_order_response(&state, order_after).await?))
+}
+
+/// A gateway refund as recorded in the audit log: what moved, not how
+fn refund_snapshot(refund: &rcommerce_core::payment::Refund) -> serde_json::Value {
+    use rcommerce_core::payment::RefundStatus;
+    serde_json::json!({
+        "amount": refund.amount.to_string(),
+        "currency": refund.currency.to_ascii_uppercase(),
+        "status": match refund.status {
+            RefundStatus::Pending => "pending",
+            RefundStatus::Succeeded => "succeeded",
+            RefundStatus::Failed => "failed",
+            RefundStatus::Canceled => "canceled",
+        },
+        "gateway_refund_id": refund.id,
+    })
 }
 
 /// The order fields cancel and refund change, for the audit log's before/after

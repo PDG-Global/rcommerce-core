@@ -837,6 +837,18 @@ impl OrderService {
     /// may need), and not a row lock, since the cancellation itself updates the
     /// order through the pool.
     pub async fn cancel_order(&self, order_id: Uuid, reason: String) -> Result<Order> {
+        self.cancel_order_with_outcome(order_id, reason)
+            .await
+            .map(|outcome| outcome.order)
+    }
+
+    /// [`cancel_order`](Self::cancel_order), also reporting the refund (or
+    /// void) the cancellation issued, if any, so callers can say money moved
+    pub async fn cancel_order_with_outcome(
+        &self,
+        order_id: Uuid,
+        reason: String,
+    ) -> Result<CancelOutcome> {
         let mut guard = self.db.pool().begin().await?;
         let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
             .bind(format!("rcommerce:cancel_order:{}", order_id))
@@ -854,7 +866,7 @@ impl OrderService {
     }
 
     /// The cancellation itself; callers hold the order's cancel lock
-    async fn cancel_order_locked(&self, order_id: Uuid, reason: String) -> Result<Order> {
+    async fn cancel_order_locked(&self, order_id: Uuid, reason: String) -> Result<CancelOutcome> {
         // Get order
         let order = self
             .get_order(order_id)
@@ -879,14 +891,36 @@ impl OrderService {
             .await?;
 
         // Process refund if payment was captured
+        let mut refund = None;
         if order.order.payment_status == PaymentStatus::Paid {
-            self.process_refund(order_id, None, reason.clone()).await?;
+            // Refund what is left, explicitly: after a partial refund the order
+            // still reads 'paid', and asking the gateway for a "full" refund of
+            // a part-refunded payment either fails the cancel or over-asks.
+            match self.refundable_remainder(order_id).await? {
+                Some(remaining) if remaining > Decimal::ZERO => {
+                    refund = Some(
+                        self.process_refund(order_id, Some(remaining), reason.clone())
+                            .await?,
+                    );
+                }
+                Some(_) => info!(
+                    "Order {} already fully refunded; cancel issues no refund",
+                    order_id
+                ),
+                // No refundable payment row: process_refund reports it as before
+                None => {
+                    refund = Some(self.process_refund(order_id, None, reason.clone()).await?);
+                }
+            }
         } else if order.order.payment_status == PaymentStatus::Authorized {
             // Attempt to void/cancel the authorized (uncaptured) payment via the
             // gateway. The legacy gateway trait has no dedicated void operation, so
             // a refund request is used; a failure here must not block cancellation.
             match self.process_refund(order_id, None, reason.clone()).await {
-                Ok(_) => info!("Voided authorized payment for canceled order {}", order_id),
+                Ok(voided) => {
+                    info!("Voided authorized payment for canceled order {}", order_id);
+                    refund = Some(voided);
+                }
                 Err(e) => warn!(
                     "Failed to void authorized payment for order {}: {}",
                     order_id, e
@@ -899,7 +933,10 @@ impl OrderService {
             .update_order_status(order_id, OrderStatus::Canceled)
             .await?;
 
-        Ok(canceled_order)
+        Ok(CancelOutcome {
+            order: canceled_order,
+            refund,
+        })
     }
 
     /// Refund a paid (or authorized) order through the payment gateway.
@@ -910,13 +947,26 @@ impl OrderService {
         amount: Option<Decimal>,
         reason: String,
     ) -> Result<Order> {
+        self.refund_order_with_outcome(order_id, amount, reason)
+            .await
+            .map(RefundOutcome::into_order)
+    }
+
+    /// [`refund_order`](Self::refund_order), also reporting whether this call
+    /// issued a refund or found the order already refunded (no gateway call)
+    pub async fn refund_order_with_outcome(
+        &self,
+        order_id: Uuid,
+        amount: Option<Decimal>,
+        reason: String,
+    ) -> Result<RefundOutcome> {
         let detail = self
             .get_order(order_id)
             .await?
             .ok_or_else(|| Error::not_found("Order not found"))?;
 
         if detail.order.payment_status == PaymentStatus::Refunded {
-            return Ok(detail.order);
+            return Ok(RefundOutcome::AlreadyRefunded(detail.order));
         }
         let payment_already_refunded = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM payments WHERE order_id = $1 AND status = 'refunded')",
@@ -929,7 +979,7 @@ impl OrderService {
             return self
                 .get_order(order_id)
                 .await?
-                .map(|detail| detail.order)
+                .map(|detail| RefundOutcome::AlreadyRefunded(detail.order))
                 .ok_or_else(|| Error::not_found("Order not found"));
         }
 
@@ -959,11 +1009,14 @@ impl OrderService {
         );
         if fully_refunded {
             self.event_dispatcher
-                .order_refunded(&refunded_order, refund.id, refund.amount, reason)
+                .order_refunded(&refunded_order, refund.id.clone(), refund.amount, reason)
                 .await?;
         }
 
-        Ok(refunded_order)
+        Ok(RefundOutcome::Refunded {
+            order: refunded_order,
+            refund,
+        })
     }
 
     pub async fn reconcile_order_refund(&self, order_id: Uuid) -> Result<bool> {
@@ -1568,6 +1621,30 @@ impl OrderService {
 
     /// Refund (or void) the most recent paid/authorized payment recorded for an
     /// order, using the gateway transaction id stored on the payment record.
+    /// What is still refundable on the payment [`process_refund`](Self::process_refund)
+    /// would refund: its amount minus refunds already settled or in flight.
+    /// None when the order has no refundable payment.
+    async fn refundable_remainder(&self, order_id: Uuid) -> Result<Option<Decimal>> {
+        let remaining = sqlx::query_scalar::<_, Decimal>(
+            r#"
+            SELECT p.amount - COALESCE((
+                SELECT SUM(r.amount) FROM refunds r
+                WHERE r.payment_id = p.id AND r.status IN ('refunded', 'pending')
+            ), 0)
+            FROM payments p
+            WHERE p.order_id = $1
+              AND p.gateway_payment_id IS NOT NULL
+              AND p.status IN ('paid', 'authorized')
+            ORDER BY p.created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(order_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(remaining)
+    }
+
     async fn process_refund(
         &self,
         order_id: Uuid,
@@ -1667,6 +1744,38 @@ impl OrderService {
         }
 
         Ok(refund)
+    }
+}
+
+/// What [`OrderService::cancel_order_with_outcome`] did
+#[derive(Debug, Clone)]
+pub struct CancelOutcome {
+    /// The order after cancellation
+    pub order: Order,
+    /// Refund (paid orders) or void (authorized orders) issued through the
+    /// gateway by this cancellation; None when no money moved
+    pub refund: Option<crate::payment::Refund>,
+}
+
+/// What [`OrderService::refund_order_with_outcome`] did
+#[derive(Debug, Clone)]
+pub enum RefundOutcome {
+    /// This call issued a refund through the gateway
+    Refunded {
+        order: Order,
+        refund: crate::payment::Refund,
+    },
+    /// The order or its payment was already refunded; no gateway call was
+    /// made (the order status may have been reconciled)
+    AlreadyRefunded(Order),
+}
+
+impl RefundOutcome {
+    /// The order after the call
+    pub fn into_order(self) -> Order {
+        match self {
+            RefundOutcome::Refunded { order, .. } | RefundOutcome::AlreadyRefunded(order) => order,
+        }
     }
 }
 

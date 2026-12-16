@@ -654,6 +654,21 @@ async fn synchronous_partial_refund_stays_paid_without_a_webhook() -> anyhow::Re
                 true
             )
     );
+    // The admin refund wrote one payment.refunded audit row, in the refund's
+    // own transaction, with what moved and the admin's reason.
+    let audit: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT changes FROM admin_audit_log WHERE action = 'payment.refunded' \
+         AND entity_type = 'payment' \
+         AND entity_id = (SELECT id FROM payments WHERE order_id = $1)",
+    )
+    .bind(order_id)
+    .fetch_all(&pool)
+    .await?;
+    ensure!(audit.len() == 1, "payment.refunded rows: {audit:?}");
+    ensure!(audit[0]["before"]["refund"].is_null());
+    ensure!(audit[0]["after"]["refund"]["amount"] == "10.00");
+    ensure!(audit[0]["after"]["refund"]["currency"] == "USD");
+    ensure!(audit[0]["reason"] == "customer_request");
 
     send_webhook(
         &state,
