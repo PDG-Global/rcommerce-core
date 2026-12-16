@@ -169,6 +169,7 @@ jobs:
           --test disposable_email
           --test turnstile
           --test admin_audit_log
+          --test admin_sessions
           --no-fail-fast
           -- --test-threads=1
 

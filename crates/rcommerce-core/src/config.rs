@@ -72,6 +72,11 @@ pub struct Config {
     #[serde(default)]
     pub turnstile: TurnstileConfig,
 
+    /// Browser admin app: lifetimes of the cookie sessions opened by
+    /// `POST /api/v1/admin/session`.
+    #[serde(default)]
+    pub admin: AdminConfig,
+
     /// Store base currency (ISO code, e.g. "USD", "AUD") used when creating
     /// carts and anywhere a money amount needs a default currency.
     #[serde(default = "default_currency_string")]
@@ -186,6 +191,90 @@ impl std::fmt::Debug for TurnstileConfig {
             )
             .field("allowed_hostnames", &self.allowed_hostnames)
             .finish()
+    }
+}
+
+/// `[admin]`: the browser admin app's cookie sessions.
+///
+/// A session ends after `idle` minutes without an authenticated request, and
+/// at `absolute` hours after sign-in whatever the activity. Sessions signed in
+/// with a second factor get the longer pair. Second factors do not exist yet,
+/// so today every session uses the shorter pair (15 min / 4 h by default).
+///
+/// There is deliberately no switch to drop the cookie's `Secure` attribute
+/// for plain-http development: the `__Host-` cookie needs it, and current
+/// browsers accept Secure cookies from `http://localhost` already.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminConfig {
+    /// Idle limit of a session signed in without a second factor (minutes)
+    #[serde(default = "default_admin_idle_minutes")]
+    pub session_idle_minutes: u32,
+    /// Absolute limit of a session signed in without a second factor (hours)
+    #[serde(default = "default_admin_absolute_hours")]
+    pub session_absolute_hours: u32,
+    /// Idle limit of a session signed in with a second factor (minutes)
+    #[serde(default = "default_admin_idle_minutes_second_factor")]
+    pub session_idle_minutes_second_factor: u32,
+    /// Absolute limit of a session signed in with a second factor (hours)
+    #[serde(default = "default_admin_absolute_hours_second_factor")]
+    pub session_absolute_hours_second_factor: u32,
+}
+
+fn default_admin_idle_minutes() -> u32 {
+    15
+}
+fn default_admin_absolute_hours() -> u32 {
+    4
+}
+fn default_admin_idle_minutes_second_factor() -> u32 {
+    30
+}
+fn default_admin_absolute_hours_second_factor() -> u32 {
+    8
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            session_idle_minutes: default_admin_idle_minutes(),
+            session_absolute_hours: default_admin_absolute_hours(),
+            session_idle_minutes_second_factor: default_admin_idle_minutes_second_factor(),
+            session_absolute_hours_second_factor: default_admin_absolute_hours_second_factor(),
+        }
+    }
+}
+
+impl AdminConfig {
+    /// Every limit is positive and no idle limit outlasts its absolute one.
+    pub fn validate(&self) -> Result<(), String> {
+        let pairs = [
+            (
+                "session_idle_minutes",
+                self.session_idle_minutes,
+                "session_absolute_hours",
+                self.session_absolute_hours,
+            ),
+            (
+                "session_idle_minutes_second_factor",
+                self.session_idle_minutes_second_factor,
+                "session_absolute_hours_second_factor",
+                self.session_absolute_hours_second_factor,
+            ),
+        ];
+        for (idle_name, idle, absolute_name, absolute) in pairs {
+            if idle == 0 || absolute == 0 {
+                return Err(format!(
+                    "admin.{idle_name} and admin.{absolute_name} must be greater than 0"
+                ));
+            }
+            if u64::from(idle) > u64::from(absolute) * 60 {
+                return Err(format!(
+                    "admin.{idle_name} ({idle} min) must not exceed admin.{absolute_name} \
+                     ({absolute} h)"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -341,6 +430,8 @@ impl Config {
                     .to_string(),
             ));
         }
+        self.admin.validate().map_err(Error::Config)?;
+
         // Cloudflare's hostname carries no port, so an allowed_hostnames entry
         // with a ':' can never match; warn so the operator notices.
         for host in &self.turnstile.allowed_hostnames {
@@ -2054,6 +2145,33 @@ allowed_origins = ["https://shop.example.com"]
         assert_eq!(cors.allowed_methods, default_allowed_methods());
         assert_eq!(cors.allowed_headers, default_allowed_headers());
         assert!(cors.enabled);
+    }
+
+    #[test]
+    fn admin_session_limits_default_and_validate() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert_eq!(config.admin, AdminConfig::default());
+        assert_eq!(config.admin.session_idle_minutes, 15);
+        assert_eq!(config.admin.session_absolute_hours, 4);
+        assert_eq!(config.admin.session_idle_minutes_second_factor, 30);
+        assert_eq!(config.admin.session_absolute_hours_second_factor, 8);
+        assert!(config.admin.validate().is_ok());
+
+        let config: Config =
+            toml::from_str("[admin]\nsession_idle_minutes = 5\n").expect("config parses");
+        assert_eq!(config.admin.session_idle_minutes, 5);
+        assert_eq!(config.admin.session_absolute_hours, 4);
+
+        let zero = AdminConfig {
+            session_idle_minutes: 0,
+            ..AdminConfig::default()
+        };
+        assert!(zero.validate().is_err());
+        let idle_past_absolute = AdminConfig {
+            session_idle_minutes_second_factor: 9 * 60,
+            ..AdminConfig::default()
+        };
+        assert!(idle_past_absolute.validate().is_err());
     }
 
     #[test]

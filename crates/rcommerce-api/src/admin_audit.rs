@@ -28,6 +28,7 @@ use sqlx::PgPool;
 use rcommerce_core::services::admin_audit::{self, AuditAction, AuditActor, AuditEvent};
 use rcommerce_core::Error;
 
+use crate::admin_session::AdminSessionAuth;
 use crate::middleware::{ClientIp, JwtAuth};
 
 /// Client IP and user agent of the current request
@@ -35,6 +36,9 @@ use crate::middleware::{ClientIp, JwtAuth};
 pub struct AuditContext {
     pub ip: Option<IpAddr>,
     pub user_agent: Option<String>,
+    /// Set when the request came from a browser admin session: whether that
+    /// session passed a second factor. None for bearer tokens and API keys.
+    pub used_second_factor: Option<bool>,
 }
 
 impl<S> FromRequestParts<S> for AuditContext
@@ -51,6 +55,10 @@ where
                 .get(header::USER_AGENT)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string),
+            used_second_factor: parts
+                .extensions
+                .get::<AdminSessionAuth>()
+                .map(|auth| auth.session.second_factor_verified),
         })
     }
 }
@@ -61,6 +69,7 @@ impl AuditContext {
         AuditEvent::new(actor, action)
             .ip_address(self.ip)
             .user_agent(self.user_agent.as_deref())
+            .used_second_factor(self.used_second_factor)
     }
 
     /// An event by the signed-in admin behind `auth`

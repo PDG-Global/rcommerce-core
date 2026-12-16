@@ -387,6 +387,27 @@ enabled = false
 # allowed_hostnames = ["store.example.com", "www.example.com"]
 
 # =============================================================================
+# ADMIN SESSIONS
+# =============================================================================
+# Browser admin app sessions (POST /api/v1/admin/session). The session lives
+# server-side; the browser holds only a random token in the HttpOnly cookie
+# __Host-rc_admin (Secure, SameSite=Strict, Path=/). A session ends after the
+# idle limit without an authenticated request, and at the absolute limit after
+# sign-in whatever the activity. Sign-out, a password change or reset, and any
+# role change end sessions at once.
+#
+# The cookie is always Secure. Browsers accept Secure cookies from
+# http://localhost, so local development works without TLS; any other host
+# needs HTTPS.
+[admin]
+# Sessions signed in without a second factor (today: every session)
+session_idle_minutes = 15
+session_absolute_hours = 4
+# Sessions signed in with a second factor (once two-factor sign-in exists)
+session_idle_minutes_second_factor = 30
+session_absolute_hours_second_factor = 8
+
+# =============================================================================
 # FEATURE FLAGS
 # =============================================================================
 [features]

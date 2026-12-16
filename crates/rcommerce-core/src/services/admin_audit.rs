@@ -29,6 +29,11 @@ pub enum AuditAction {
     AdminSignIn,
     /// A sign-in for an admin account was refused
     AdminSignInFailed,
+    /// An admin signed out of a browser session
+    AdminSignOut,
+    /// An account's admin sessions were ended by a password change or reset
+    /// (role changes write the same action from a database trigger)
+    AdminSessionsRevoked,
     /// An admin opened an order's detail view
     OrderViewed,
     /// An admin opened a customer's detail view
@@ -53,6 +58,8 @@ impl AuditAction {
         match self {
             AuditAction::AdminSignIn => "admin.sign_in",
             AuditAction::AdminSignInFailed => "admin.sign_in_failed",
+            AuditAction::AdminSignOut => "admin.sign_out",
+            AuditAction::AdminSessionsRevoked => "admin.sessions_revoked",
             AuditAction::OrderViewed => "order.viewed",
             AuditAction::CustomerViewed => "customer.viewed",
             AuditAction::OrderCancelled => "order.cancelled",
@@ -115,7 +122,7 @@ pub struct AuditEvent {
     pub entity_id: Option<Uuid>,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
-    /// Always None until second factors exist
+    /// Some(..) for browser admin sessions; None for bearer tokens and API keys
     pub used_second_factor: Option<bool>,
     /// `{"before": {...}, "after": {...}}` with only the changed fields
     pub changes: Option<Value>,
@@ -181,6 +188,13 @@ impl AuditEvent {
         };
         changes.insert("reason".to_string(), Value::String(reason.clone()));
         Some(Value::Object(changes))
+    }
+
+    /// Whether the acting session passed a second factor (None: not a
+    /// session sign-in, e.g. a bearer token or API key)
+    pub fn used_second_factor(mut self, used: Option<bool>) -> Self {
+        self.used_second_factor = used;
+        self
     }
 
     /// Record what changed between two snapshots. Only top-level fields whose
@@ -416,6 +430,11 @@ mod tests {
         assert_eq!(
             AuditAction::OrderTestFlagChanged.as_str(),
             "order.test_flag_changed"
+        );
+        assert_eq!(AuditAction::AdminSignOut.as_str(), "admin.sign_out");
+        assert_eq!(
+            AuditAction::AdminSessionsRevoked.as_str(),
+            "admin.sessions_revoked"
         );
     }
 

@@ -880,7 +880,9 @@ pub struct UpdateOrderStatusRequest {
 /// PUT /orders/:id/status - Admin order status transition (admin only)
 ///
 /// The requested transition is validated against the allowed transitions in
-/// `order::lifecycle::OrderStatus::can_transition_to`.
+/// `order::lifecycle::OrderStatus::can_transition_to`. Cancelled and refunded
+/// are refused here (400): they need the cancel and refund actions, which
+/// release stock and move money.
 pub async fn update_order_status(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
@@ -904,6 +906,14 @@ pub async fn update_order_status(
         return Err(Error::validation(
             "Status not supported for orders; use the fulfillments API instead",
         ));
+    }
+
+    // Cancelling and refunding are more than a label: the cancel action
+    // releases reserved stock and the refund action moves the money. A bare
+    // status change would do neither, leaving stock held and the customer
+    // unpaid while the order claims otherwise.
+    if let Some(message) = status_change_refusal(new_status) {
+        return Err(Error::validation(message));
     }
 
     let order = fetch_order(&state, id).await?;
@@ -951,6 +961,22 @@ fn refund_snapshot(refund: &rcommerce_core::payment::Refund) -> serde_json::Valu
         },
         "gateway_refund_id": refund.id,
     })
+}
+
+/// Target statuses the status-change endpoint refuses, with the action to
+/// use instead.
+fn status_change_refusal(status: LifecycleOrderStatus) -> Option<&'static str> {
+    match status {
+        LifecycleOrderStatus::Canceled => Some(
+            "Use POST /orders/{id}/cancel to cancel an order; a status change \
+             would not release its stock",
+        ),
+        LifecycleOrderStatus::Refunded => Some(
+            "Use POST /orders/{id}/refund to refund an order; a status change \
+             would not return the money",
+        ),
+        _ => None,
+    }
 }
 
 /// The order fields cancel and refund change, for the audit log's before/after
@@ -1140,6 +1166,18 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_change_refuses_cancelled_and_refunded_only() {
+        for label in ["cancelled", "canceled", "refunded", "Refunded"] {
+            let status = parse_order_status(label).unwrap();
+            assert!(status_change_refusal(status).is_some(), "{label}");
+        }
+        for label in ["pending", "confirmed", "processing", "on_hold", "completed"] {
+            let status = parse_order_status(label).unwrap();
+            assert!(status_change_refusal(status).is_none(), "{label}");
+        }
+    }
 
     #[test]
     fn manual_carriers_generate_official_tracking_links() {

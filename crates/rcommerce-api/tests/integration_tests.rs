@@ -2461,8 +2461,8 @@ async fn test_status_only_refund_blocks_downloads() {
     .await;
     assert_eq!(status, 200);
 
-    // Completed -> Refunded through the real admin route (the lifecycle
-    // only allows the refund from Completed)
+    // The admin status route no longer sets 'refunded' (it would only flip
+    // the label; refunds go through POST /orders/{id}/refund) ...
     sqlx::query("UPDATE orders SET status = 'completed' WHERE id = $1")
         .bind(order_id)
         .execute(&app.db_pool)
@@ -2479,9 +2479,20 @@ async fn test_status_only_refund_blocks_downloads() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status().as_u16(), 200, "admin status change");
+    assert_eq!(
+        response.status().as_u16(),
+        400,
+        "status change to refunded is refused"
+    );
 
-    // The route wrote status alone: payment_status is still 'paid'
+    // ... but status-only refunds still exist (orders refunded that way
+    // before, imports, other writers): the download gates must refuse them.
+    sqlx::query("UPDATE orders SET status = 'refunded' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    // Status alone: payment_status is still 'paid'
     let row = sqlx::query("SELECT status::text AS status, payment_status::text AS payment_status FROM orders WHERE id = $1")
         .bind(order_id)
         .fetch_one(&app.db_pool)

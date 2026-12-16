@@ -64,9 +64,18 @@ pub struct AppStateParams {
     /// (also in tests built with `new`); override with `with_turnstile` or
     /// `with_turnstile_service`.
     pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
+    /// `[admin]`: browser admin session lifetimes (defaults in `new`).
+    pub admin: rcommerce_core::config::AdminConfig,
 }
 
 impl AppStateParams {
+    /// Set the browser admin session lifetimes from `[admin]` (used by the
+    /// real servers; tests get the defaults from `new`).
+    pub fn with_admin(mut self, config: rcommerce_core::config::AdminConfig) -> Self {
+        self.admin = config;
+        self
+    }
+
     /// Override the rate limiting configuration (used by the real servers;
     /// tests get the defaults from `new`).
     pub fn with_rate_limiting(mut self, config: rcommerce_core::config::RateLimitConfig) -> Self {
@@ -170,6 +179,7 @@ impl AppStateParams {
             turnstile: Arc::new(rcommerce_core::turnstile::TurnstileService::from_config(
                 &rcommerce_core::config::TurnstileConfig::default(),
             )),
+            admin: Default::default(),
         }
     }
 }
@@ -236,6 +246,8 @@ pub struct AppState {
     pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
     /// Airwallex settlement reconciliation client (None when unconfigured)
     pub settlement_sync: Option<Arc<rcommerce_core::accounting::SettlementSync>>,
+    /// Idle/absolute limits of browser admin sessions (`[admin]`)
+    pub admin_session_policy: rcommerce_core::services::admin_session::SessionPolicy,
 }
 
 impl AppState {
@@ -406,6 +418,8 @@ impl AppState {
             ),
             turnstile: params.turnstile.clone(),
             settlement_sync,
+            admin_session_policy:
+                rcommerce_core::services::admin_session::SessionPolicy::from_config(&params.admin),
         }
     }
 }

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Browser admin sessions: `POST/GET/DELETE /api/v1/admin/session` and
+  `POST /api/v1/admin/session/keepalive` sign an admin in with a
+  server-side session in the HttpOnly `__Host-rc_admin` cookie (15 min idle
+  / 4 h absolute by default, `[admin]`). Admin routes and the admin checks
+  on order, customer and payment routes accept the cookie when no
+  `Authorization` header is sent; non-GET cookie requests need
+  `X-Requested-With: rcommerce-admin`. Password change/reset and any role
+  change end the account's admin sessions (role changes also end its
+  refresh sessions). Bearer-token and API-key callers are unchanged.
+- `PUT /api/v1/orders/{id}/status` now refuses `cancelled` and `refunded`
+  (400): those only flipped the label without releasing stock or moving
+  money. Use `POST /orders/{id}/cancel` and `POST /orders/{id}/refund`.
+
 - WooCommerce-compatible API: an on-hold order now reports `on-hold`
   instead of `pending` (#137, the Woo site of the status-spelling fix).
   `map_order` fed the status mapper `Debug`-lowercase (`onhold`), which
