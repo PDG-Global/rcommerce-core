@@ -244,6 +244,11 @@ impl Migrator {
                 "enum_labels",
                 include_str!("../../migrations/029_enum_labels.sql"),
             ),
+            (
+                30,
+                "admin_audit_log",
+                include_str!("../../migrations/030_admin_audit_log.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

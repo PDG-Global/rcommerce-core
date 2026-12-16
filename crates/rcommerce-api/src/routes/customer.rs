@@ -8,10 +8,12 @@ use serde::Deserialize;
 use uuid::Uuid;
 use validator::Validate;
 
+use crate::admin_audit::{record_best_effort, AuditContext};
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use rcommerce_core::{
     models::{CreateAddressRequest, Customer, UpdateCustomerRequest},
+    services::admin_audit::AuditAction,
     services::{customer_service::CustomerDetail, PaginationParams},
     Error,
 };
@@ -161,6 +163,7 @@ pub async fn get_customer(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
 ) -> Result<Json<serde_json::Value>, Error> {
     // Users can only access their own profile unless admin
     if auth.customer_id != id && !auth.is_admin() {
@@ -170,7 +173,17 @@ pub async fn get_customer(
     let customer_data = state.customer_service.get_customer(id).await?;
 
     match customer_data {
-        Some(detail) => Ok(Json(detail_json(detail))),
+        Some(detail) => {
+            // Admin detail views are audited; a failed insert is logged and
+            // the customer is still served (see admin_audit::record_best_effort).
+            if auth.is_admin() {
+                let event = audit
+                    .admin_event(&auth, AuditAction::CustomerViewed)
+                    .entity("customer", id);
+                record_best_effort(state.db.pool(), &event).await;
+            }
+            Ok(Json(detail_json(detail)))
+        }
         None => Err(Error::not_found("Customer not found")),
     }
 }

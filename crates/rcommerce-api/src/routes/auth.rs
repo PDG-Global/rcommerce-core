@@ -10,11 +10,13 @@ use serde_json::json;
 use std::net::IpAddr;
 use uuid::Uuid;
 
+use crate::admin_audit::{record_best_effort, AuditContext};
 use crate::middleware::{ClientIp, JwtAuth};
 use crate::state::AppState;
 use rcommerce_core::{
-    models::CreateCustomerRequest,
+    models::{CreateCustomerRequest, Customer},
     notification::{Notification, NotificationChannel, NotificationPriority},
+    services::admin_audit::{AuditAction, AuditActor},
     services::auth_session::{self, LegacyExchange, RevokeReason, Rotation},
     services::{JwtClaims, TokenType},
     Error,
@@ -243,10 +245,38 @@ fn credentials_within_bounds(email: &str, password: &str) -> bool {
         && password.len() <= MAX_LOGIN_PASSWORD_BYTES
 }
 
+/// Whether sign-ins to this account belong in the admin audit log: the role
+/// grants the same `admin` permission that `JwtAuth::is_admin` checks.
+fn is_admin_account(customer: &Customer) -> bool {
+    customer.role.permissions().iter().any(|p| p == "admin")
+}
+
+/// Audit a refused sign-in for an admin account. Only admin accounts get a
+/// row (the log is not a customer-login log), and the attempted password is
+/// never part of it. The insert runs in the background: awaiting it would make
+/// a failed login for an admin e-mail measurably slower than for any other
+/// e-mail, which would let anyone probe which addresses are admins.
+fn audit_admin_sign_in_failed(state: &AppState, audit: &AuditContext, customer: &Customer) {
+    if !is_admin_account(customer) {
+        return;
+    }
+    let event = audit
+        .event(
+            AuditActor::Admin {
+                customer_id: customer.id,
+            },
+            AuditAction::AdminSignInFailed,
+        )
+        .entity("customer", customer.id);
+    let pool = state.db.pool().clone();
+    tokio::spawn(async move { record_best_effort(&pool, &event).await });
+}
+
 /// Login endpoint
 pub async fn login(
     State(state): State<AppState>,
     client_ip: Option<axum::Extension<ClientIp>>,
+    audit: AuditContext,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, Response> {
     // The client IP was resolved (trusted-proxy aware) by client_ip
@@ -291,6 +321,7 @@ pub async fn login(
         Some(hash) => hash.clone(),
         None => {
             verify_against_dummy(&state, &payload.password);
+            audit_admin_sign_in_failed(&state, &audit, &customer);
             return Err(unauthorized());
         }
     };
@@ -303,6 +334,7 @@ pub async fn login(
         .map_err(|e| e.into_response())?;
 
     if !valid {
+        audit_admin_sign_in_failed(&state, &audit, &customer);
         return Err(unauthorized());
     }
 
@@ -313,6 +345,7 @@ pub async fn login(
     // Email must be verified before logging in; this is only revealed to
     // someone who proved they hold the password.
     if !customer.email_verified {
+        audit_admin_sign_in_failed(&state, &audit, &customer);
         return Err(EmailVerificationRequiredResponse {
             message: "Please verify your email before logging in.".to_string(),
             requires_email_verification: true,
@@ -354,6 +387,20 @@ pub async fn login(
     let refresh_token = start_session(&state, customer.id, payload.remember_me)
         .await
         .map_err(|e| e.into_response())?;
+
+    // Best effort: an audit outage must not lock admins out (see
+    // admin_audit::record_best_effort).
+    if is_admin_account(&customer) {
+        let event = audit
+            .event(
+                AuditActor::Admin {
+                    customer_id: customer.id,
+                },
+                AuditAction::AdminSignIn,
+            )
+            .entity("customer", customer.id);
+        record_best_effort(state.db.pool(), &event).await;
+    }
 
     Ok(Json(LoginResponse {
         access_token,

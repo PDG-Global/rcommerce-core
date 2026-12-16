@@ -149,55 +149,7 @@ pub struct SeoMetadata {
     pub tags: Vec<String>,
 }
 
-/// Audit trail entry
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct AuditLog {
-    pub id: Uuid,
-    pub entity_type: String,
-    pub entity_id: Uuid,
-    pub action: String,
-    pub user_id: Option<Uuid>,
-    pub ip_address: Option<String>,
-    pub user_agent: Option<String>,
-    pub changes: Option<serde_json::Value>,
-    pub created_at: DateTime<Utc>,
-}
-
-impl AuditLog {
-    pub fn new(
-        entity_type: impl Into<String>,
-        entity_id: Uuid,
-        action: impl Into<String>,
-        user_id: Option<Uuid>,
-    ) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            entity_type: entity_type.into(),
-            entity_id,
-            action: action.into(),
-            user_id,
-            ip_address: None,
-            user_agent: None,
-            changes: None,
-            created_at: Utc::now(),
-        }
-    }
-
-    pub fn with_ip(mut self, ip: impl Into<String>) -> Self {
-        self.ip_address = Some(ip.into());
-        self
-    }
-
-    pub fn with_user_agent(mut self, agent: impl Into<String>) -> Self {
-        self.user_agent = Some(agent.into());
-        self
-    }
-
-    pub fn with_changes(mut self, changes: serde_json::Value) -> Self {
-        self.changes = Some(changes);
-        self
-    }
-}
+// The admin audit trail lives in services::admin_audit (AuditEvent).
 
 /// ApiKey for authentication
 #[derive(Debug, Clone, Serialize, Deserialize)]
