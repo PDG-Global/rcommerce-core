@@ -23,6 +23,16 @@ fn duplicate_email(e: sqlx::Error) -> crate::Error {
     }
 }
 
+/// Column list for Customer row reads. `first_name`/`last_name` are
+/// nullable in the schema (imports and nameless signups), so they are
+/// COALESCEd to '' — without this a single NULL-name row fails the whole
+/// decode and every read 500s (admin customers list included).
+pub const CUSTOMER_COLUMNS: &str = "id, email, COALESCE(first_name, '') AS first_name, COALESCE(last_name, '') AS last_name, phone, accepts_marketing, tax_exempt, currency, created_at, updated_at, confirmed_at, timezone, marketing_opt_in, email_notifications, sms_notifications, push_notifications, password_hash, password_changed_at, is_verified, is_imported, email_verified, last_login_at, role";
+
+/// Same treatment for address names (addresses.first_name/last_name are
+/// nullable too).
+pub const ADDRESS_COLUMNS: &str = "id, customer_id, COALESCE(first_name, '') AS first_name, COALESCE(last_name, '') AS last_name, company, phone, address1, address2, city, province, country, zip, is_default_shipping, is_default_billing, created_at, updated_at";
+
 #[derive(Clone)]
 pub struct PostgresCustomerRepository {
     db: PostgresDb,
@@ -35,22 +45,24 @@ impl PostgresCustomerRepository {
 
     // Inherent methods for direct access
     pub async fn find_by_email(&self, email: &str) -> Result<Option<Customer>> {
-        let customer = sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE email = $1")
-            .bind(email)
-            .fetch_optional(self.db.pool())
-            .await?;
+        let customer = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM customers WHERE email = $1",
+            CUSTOMER_COLUMNS
+        )))
+        .bind(email)
+        .fetch_optional(self.db.pool())
+        .await?;
 
         Ok(customer)
     }
 
     pub async fn create_with_request(&self, request: CreateCustomerRequest) -> Result<Customer> {
-        let customer = sqlx::query_as::<_, Customer>(
+        let customer = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO customers (email, first_name, last_name, phone, accepts_marketing, currency)
             VALUES ($1, $2, $3, $4, $5, $6)
-            RETURNING *
-            "#,
-        )
+            RETURNING {CUSTOMER_COLUMNS}"#
+        )))
         .bind(request.email)
         .bind(request.first_name)
         .bind(request.last_name)
@@ -69,13 +81,12 @@ impl PostgresCustomerRepository {
         request: CreateCustomerRequest,
         password_hash: String,
     ) -> Result<Customer> {
-        let customer = sqlx::query_as::<_, Customer>(
+        let customer = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO customers (email, first_name, last_name, phone, accepts_marketing, currency, password_hash)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
-            RETURNING *
-            "#
-        )
+            RETURNING {CUSTOMER_COLUMNS}"#
+        )))
         .bind(request.email)
         .bind(request.first_name)
         .bind(request.last_name)
@@ -136,7 +147,8 @@ impl PostgresCustomerRepository {
         query
             .push(" WHERE id = ")
             .push_bind(id)
-            .push(" RETURNING *");
+            .push(" RETURNING ")
+            .push(CUSTOMER_COLUMNS);
         let customer = query
             .build_query_as::<Customer>()
             .fetch_one(self.db.pool())
@@ -145,9 +157,10 @@ impl PostgresCustomerRepository {
     }
 
     pub async fn find_addresses(&self, customer_id: Uuid) -> Result<Vec<crate::models::Address>> {
-        let addresses = sqlx::query_as::<_, crate::models::Address>(
-            "SELECT * FROM addresses WHERE customer_id = $1 ORDER BY created_at",
-        )
+        let addresses = sqlx::query_as::<_, crate::models::Address>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM addresses WHERE customer_id = $1 ORDER BY created_at",
+            ADDRESS_COLUMNS
+        )))
         .bind(customer_id)
         .fetch_all(self.db.pool())
         .await?;
@@ -160,9 +173,10 @@ impl PostgresCustomerRepository {
         customer_id: Uuid,
         address_id: Uuid,
     ) -> Result<Option<crate::models::Address>> {
-        let address = sqlx::query_as::<_, crate::models::Address>(
-            "SELECT * FROM addresses WHERE id = $1 AND customer_id = $2",
-        )
+        let address = sqlx::query_as::<_, crate::models::Address>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM addresses WHERE id = $1 AND customer_id = $2",
+            ADDRESS_COLUMNS
+        )))
         .bind(address_id)
         .bind(customer_id)
         .fetch_optional(self.db.pool())
@@ -213,7 +227,7 @@ impl PostgresCustomerRepository {
             .execute(&mut *tx)
             .await?;
         }
-        let created = sqlx::query_as::<_, crate::models::Address>(
+        let created = sqlx::query_as::<_, crate::models::Address>(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO addresses (
                 customer_id, first_name, last_name, company, phone,
@@ -221,9 +235,8 @@ impl PostgresCustomerRepository {
                 is_default_shipping, is_default_billing
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-            RETURNING *
-            "#,
-        )
+            RETURNING {ADDRESS_COLUMNS}"#
+        )))
         .bind(customer_id)
         .bind(address.first_name)
         .bind(address.last_name)
@@ -274,7 +287,7 @@ impl PostgresCustomerRepository {
             .execute(&mut *tx)
             .await?;
         }
-        let updated = sqlx::query_as::<_, crate::models::Address>(
+        let updated = sqlx::query_as::<_, crate::models::Address>(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE addresses SET
                 first_name = $1,
@@ -291,9 +304,8 @@ impl PostgresCustomerRepository {
                 is_default_billing = $12,
                 updated_at = NOW()
             WHERE id = $13 AND customer_id = $14
-            RETURNING *
-            "#,
-        )
+            RETURNING {ADDRESS_COLUMNS}"#
+        )))
         .bind(address.first_name)
         .bind(address.last_name)
         .bind(address.company)
@@ -329,40 +341,47 @@ impl PostgresCustomerRepository {
 #[async_trait]
 impl CustomerRepositoryTrait for PostgresCustomerRepository {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<Customer>> {
-        let customer = sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE id = $1")
-            .bind(id)
-            .fetch_optional(self.db.pool())
-            .await?;
+        let customer = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM customers WHERE id = $1",
+            CUSTOMER_COLUMNS
+        )))
+        .bind(id)
+        .fetch_optional(self.db.pool())
+        .await?;
 
         Ok(customer)
     }
 
     async fn find_by_email(&self, email: &str) -> Result<Option<Customer>> {
-        let customer = sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE email = $1")
-            .bind(email)
-            .fetch_optional(self.db.pool())
-            .await?;
+        let customer = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM customers WHERE email = $1",
+            CUSTOMER_COLUMNS
+        )))
+        .bind(email)
+        .fetch_optional(self.db.pool())
+        .await?;
 
         Ok(customer)
     }
 
     async fn list(&self) -> Result<Vec<Customer>> {
-        let customers =
-            sqlx::query_as::<_, Customer>("SELECT * FROM customers ORDER BY created_at DESC")
-                .fetch_all(self.db.pool())
-                .await?;
+        let customers = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM customers ORDER BY created_at DESC",
+            CUSTOMER_COLUMNS
+        )))
+        .fetch_all(self.db.pool())
+        .await?;
 
         Ok(customers)
     }
 
     async fn create(&self, request: CreateCustomerRequest) -> Result<Customer> {
-        let customer = sqlx::query_as::<_, Customer>(
+        let customer = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO customers (email, first_name, last_name, phone, accepts_marketing, currency)
             VALUES ($1, $2, $3, $4, $5, $6)
-            RETURNING *
-            "#,
-        )
+            RETURNING {CUSTOMER_COLUMNS}"#
+        )))
         .bind(request.email)
         .bind(request.first_name)
         .bind(request.last_name)
@@ -404,9 +423,10 @@ impl CustomerRepositoryTrait for PostgresCustomerRepository {
 
         let id_idx = param_count + 1;
         let query = format!(
-            "UPDATE customers SET {}, updated_at = NOW() WHERE id = ${} RETURNING *",
+            "UPDATE customers SET {}, updated_at = NOW() WHERE id = ${} RETURNING {}",
             sets.join(", "),
-            id_idx
+            id_idx,
+            CUSTOMER_COLUMNS
         );
 
         // Build query with explicit binds

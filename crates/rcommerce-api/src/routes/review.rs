@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use rcommerce_core::models::{CreateProductReviewRequest, ProductReview};
+use rcommerce_core::repository::postgres::customer_repository::CUSTOMER_COLUMNS;
 use rcommerce_core::repository::{Database, PostgresProductReviewRepository};
 use rcommerce_core::services::ReviewService;
 use rcommerce_core::Error;
@@ -95,9 +96,9 @@ pub async fn create_product_review(
     }
 
     // Resolve the display name from the customer's record
-    let customer = sqlx::query_as::<_, rcommerce_core::models::Customer>(
-        "SELECT * FROM customers WHERE id = $1",
-    )
+    let customer = sqlx::query_as::<_, rcommerce_core::models::Customer>(sqlx::AssertSqlSafe(
+        format!("SELECT {CUSTOMER_COLUMNS} FROM customers WHERE id = $1"),
+    ))
     .bind(auth.customer_id)
     .fetch_optional(state.db.pool())
     .await?

@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
+use rcommerce_core::repository::postgres::customer_repository::ADDRESS_COLUMNS;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -1173,9 +1174,9 @@ async fn send_order_confirmation_email(
                 order_detail.order.shipping_address_id,
                 order_detail.order.customer_id,
             ) {
-                sqlx::query_as::<_, rcommerce_core::common::Address>(
-                    "SELECT * FROM addresses WHERE id = $1 AND customer_id = $2",
-                )
+                sqlx::query_as::<_, rcommerce_core::common::Address>(sqlx::AssertSqlSafe(format!(
+                    "SELECT {ADDRESS_COLUMNS} FROM addresses WHERE id = $1 AND customer_id = $2"
+                )))
                 .bind(addr_id)
                 .bind(cust_id)
                 .fetch_optional(db.pool())

@@ -16,6 +16,7 @@ use crate::order::{
     CreateOrderItem, CreateOrderRequest, Order, OrderItem, OrderStatus, PaymentStatus,
 };
 use crate::payment::PaymentGateway;
+use crate::repository::postgres::customer_repository::ADDRESS_COLUMNS;
 use crate::repository::Database;
 use crate::tax::{
     CustomerTaxInfo, TaxAddress, TaxCalculation, TaxContext, TaxService, TaxableItem,
@@ -443,10 +444,12 @@ impl OrderService {
         request: &CreateOrderRequest,
     ) -> Result<Address> {
         if let Some(address_id) = request.shipping_address_id {
-            let address = sqlx::query_as::<_, Address>("SELECT * FROM addresses WHERE id = $1")
-                .bind(address_id)
-                .fetch_optional(self.db.pool())
-                .await?;
+            let address = sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+                "SELECT {ADDRESS_COLUMNS} FROM addresses WHERE id = $1"
+            )))
+            .bind(address_id)
+            .fetch_optional(self.db.pool())
+            .await?;
 
             if let Some(addr) = address {
                 return Ok(addr);
@@ -463,10 +466,12 @@ impl OrderService {
         request: &CreateOrderRequest,
     ) -> Result<Option<Address>> {
         if let Some(address_id) = request.billing_address_id {
-            let address = sqlx::query_as::<_, Address>("SELECT * FROM addresses WHERE id = $1")
-                .bind(address_id)
-                .fetch_optional(self.db.pool())
-                .await?;
+            let address = sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+                "SELECT {ADDRESS_COLUMNS} FROM addresses WHERE id = $1"
+            )))
+            .bind(address_id)
+            .fetch_optional(self.db.pool())
+            .await?;
 
             return Ok(address);
         }
