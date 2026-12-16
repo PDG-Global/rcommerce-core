@@ -4,7 +4,7 @@ An optional browser admin for rCommerce: view orders and customers, and take the
 
 It is off unless a store deploys it. When deployed, it lives on its own address (`admin.<store>`), separate from the shop, and talks to the same API over the same origin with a session cookie. Nothing is stored in `localStorage` or `sessionStorage`, and no tokens are read in JavaScript.
 
-Deploying it: serve the built `dist/` on the admin host and route `/api/` on that same host to the API, so every call is same-origin. Never serve the admin on the storefront's origin. On the API, list only the admin host in `allowed_origins`, and set the admin origin (scheme, host and port) in the API's admin settings: the API refuses admin cookie sessions from any other origin.
+Deploying it: serve the built `dist/` on the admin host and route `/api/` on that same host to the API, so every call is same-origin. Never serve the admin on the storefront's origin. On the API, set `admin.origin` to the admin host's exact origin (scheme, host and port). The API refuses admin cookie sessions from any other origin, and with it unset admin sign-in is off. A storefront may stay in `allowed_origins` for its own cross-origin calls.
 
 Two-step sign-in is optional. Accounts without it see a banner on every page and get shorter sessions. Refunds, cancel-with-refund and "Confirm without payment" ask again for a 6-digit code, or the password if there is no authenticator.
 
