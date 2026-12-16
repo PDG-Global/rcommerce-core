@@ -29,6 +29,11 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  // A session that ended on the server: go to sign-in. The session routes
+  // handle their own 401s (signed out, wrong password).
+  if (res.status === 401 && !STUB && !path.startsWith('/api/v1/admin/session')) {
+    location.replace('/login/?reason=expired');
+  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -52,7 +57,13 @@ interface SessionInfo {
   absolute_expires_at: string;
 }
 const STORE = import.meta.env.PUBLIC_STORE_NAME || '';
-const toSession = (i: SessionInfo): Session => ({ email: i.admin.email, store: STORE, twoFactor: i.has_second_factor });
+function toSession(i: SessionInfo): Session {
+  // GET and keepalive slide the idle expiry, so it is now plus the idle limit.
+  // Fall back to the defaults if the clocks disagree too much to trust it.
+  const idleMs = Date.parse(i.idle_expires_at) - Date.now();
+  const sane = Number.isFinite(idleMs) && idleMs >= 60_000 && idleMs <= 24 * 3_600_000;
+  return { email: i.admin.email, store: STORE, twoFactor: i.has_second_factor, idleMs: sane ? Math.round(idleMs / 60_000) * 60_000 : undefined };
+}
 
 export async function getSession(): Promise<Session | null> {
   if (STUB) return stub.stubSession();

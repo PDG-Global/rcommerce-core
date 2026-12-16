@@ -29,22 +29,30 @@ function setupIdle(s: Session) {
   const msg = document.getElementById('idle-msg');
   const stay = document.getElementById('idle-stay');
   if (!wrap || !msg || !stay) return;
-  const limitMin = s.twoFactor ? 30 : 15;
-  const limit = limitMin * 60_000;
+  const limit = s.idleMs ?? (s.twoFactor ? 30 : 15) * 60_000;
+  const limitMin = Math.round(limit / 60_000);
   const warnAt = limit - 2 * 60_000;
   let last = Date.now();
   let warning = false;
   const demo = STUB && new URLSearchParams(location.search).has('idlewarn');
 
+  // Activity on the page also tells the server, at most once a minute, so a
+  // long form never outlives the session it will be submitted with.
+  let pinged = Date.now();
   const bump = () => {
-    if (!warning) last = Date.now();
+    if (warning) return;
+    last = Date.now();
+    if (!STUB && last - pinged > 60_000) {
+      pinged = last;
+      keepAlive().catch(() => { /* the next request or tick finds out */ });
+    }
   };
   ['pointerdown', 'keydown', 'scroll'].forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
 
   stay.addEventListener('click', async () => {
     try { await keepAlive(); } catch { /* the next tick will sign out if the session is gone */ }
     warning = false;
-    last = Date.now();
+    last = pinged = Date.now();
     wrap.hidden = true;
   });
 

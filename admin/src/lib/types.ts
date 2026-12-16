@@ -136,6 +136,8 @@ export interface Session {
   email: string;
   store: string;
   twoFactor: boolean;
+  /** Idle limit in ms, from the server's idle expiry when it looks sane. */
+  idleMs?: number;
 }
 
 export interface SignInResult {
