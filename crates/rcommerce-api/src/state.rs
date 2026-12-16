@@ -64,13 +64,14 @@ pub struct AppStateParams {
     /// (also in tests built with `new`); override with `with_turnstile` or
     /// `with_turnstile_service`.
     pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
-    /// `[admin]`: browser admin session lifetimes (defaults in `new`).
+    /// `[admin]`: browser admin session lifetimes and the admin app's origin
+    /// (defaults in `new`: no origin, so cookie sessions are off).
     pub admin: rcommerce_core::config::AdminConfig,
 }
 
 impl AppStateParams {
-    /// Set the browser admin session lifetimes from `[admin]` (used by the
-    /// real servers; tests get the defaults from `new`).
+    /// Set the browser admin session lifetimes and origin from `[admin]`
+    /// (used by the real servers; tests get the defaults from `new`).
     pub fn with_admin(mut self, config: rcommerce_core::config::AdminConfig) -> Self {
         self.admin = config;
         self
@@ -248,6 +249,9 @@ pub struct AppState {
     pub settlement_sync: Option<Arc<rcommerce_core::accounting::SettlementSync>>,
     /// Idle/absolute limits of browser admin sessions (`[admin]`)
     pub admin_session_policy: rcommerce_core::services::admin_session::SessionPolicy,
+    /// `admin.origin`, normalised. None: cookie admin sessions are disabled
+    /// (sign-in refused, cookie not honoured).
+    pub admin_origin: Option<String>,
 }
 
 impl AppState {
@@ -420,6 +424,7 @@ impl AppState {
             settlement_sync,
             admin_session_policy:
                 rcommerce_core::services::admin_session::SessionPolicy::from_config(&params.admin),
+            admin_origin: params.admin.normalized_origin(),
         }
     }
 }

@@ -18,7 +18,7 @@
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
     Extension, Json, Router,
@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::admin_audit::{record_best_effort, AuditContext};
 use crate::admin_session::{
-    csrf_refused, grants_admin, has_csrf_header, session_cookie, AdminSessionAuth,
+    check_origin, csrf_refused, grants_admin, has_csrf_header, session_cookie, AdminSessionAuth,
 };
 use crate::middleware::ClientIp;
 use crate::routes::auth::{check_credentials, login_throttled, request_ip, CredentialFailure};
@@ -108,16 +108,23 @@ fn sign_in_refused() -> Response {
 
 /// POST /admin/session
 ///
-/// Like every other non-GET admin request, sign-in requires
-/// `X-Requested-With: rcommerce-admin` (403 otherwise), so another site
-/// cannot sign a browser into an account of its choosing.
+/// Refused with 403 `admin_sessions_disabled` while `admin.origin` is unset.
+/// Like every other cookie request, sign-in must come from the admin origin
+/// (403 `origin_not_allowed`; see `crate::admin_session`), and like every
+/// other non-GET admin request it requires `X-Requested-With:
+/// rcommerce-admin` (403 otherwise), so another site cannot sign a browser
+/// into an account of its choosing.
 pub async fn sign_in(
     State(state): State<AppState>,
     client_ip: Option<Extension<ClientIp>>,
     audit: AuditContext,
+    method: Method,
     headers: HeaderMap,
     Json(payload): Json<AdminSignInRequest>,
 ) -> Response {
+    if let Err(refused) = check_origin(&state, &method, &headers) {
+        return refused;
+    }
     if !has_csrf_header(&headers) {
         return csrf_refused();
     }

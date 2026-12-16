@@ -5,18 +5,32 @@
 //! `Authorization` header. [`authenticate`] turns that cookie into the signed-in
 //! admin, failing closed at every step:
 //!
-//! 1. Requests that can change something (anything but GET/HEAD) must carry
+//! 1. Cookie sessions must be enabled: `admin.origin` must be set. Unset, the
+//!    cookie is not honoured and sign-in is refused, both with 403
+//!    `admin_sessions_disabled`.
+//! 2. The request must come from the admin app's origin (`admin.origin`,
+//!    never derived from the `Host` header), checked on every request, GET
+//!    included, and on sign-in, else 403 `origin_not_allowed`:
+//!    - with an `Origin` header, it must equal `admin.origin` (both
+//!      normalised; `Origin: null` never matches);
+//!    - else with `Sec-Fetch-Site`, it must be `same-origin` or `none`
+//!      (`same-site` and `cross-site` are refused);
+//!    - else (neither header, i.e. not a current browser) only GET/HEAD pass.
+//! 3. Requests that can change something (anything but GET/HEAD) must carry
 //!    `X-Requested-With: rcommerce-admin`, else 403. A cross-site form or
 //!    `fetch` cannot add that header without a CORS preflight, and together
-//!    with `SameSite=Strict` this is the CSRF defence.
-//! 2. The cookie's token must name a live session (hash lookup; not revoked,
+//!    with `SameSite=Strict` and step 2 this is the CSRF defence.
+//! 4. The cookie's token must name a live session (hash lookup; not revoked,
 //!    idle and absolute expiry not reached). The same statement records the
 //!    request as activity: idle expiry moves forward, never past absolute.
-//! 3. The account must still exist and its role must still grant `admin`,
+//! 5. The account must still exist and its role must still grant `admin`,
 //!    re-read from the database on every request. A session whose account no
 //!    longer qualifies is revoked.
 //!
-//! Any failure in 2 or 3 answers 401 and clears the cookie.
+//! Any failure in 4 or 5 answers 401 and clears the cookie.
+//!
+//! These header checks cannot help if hostile script runs on the admin origin
+//! itself: never serve the admin API on the storefront's origin.
 //!
 //! `auth_middleware` and `admin_middleware` call this only when the request
 //! has NO `Authorization` header, so bearer-token and API-key callers behave
@@ -31,6 +45,7 @@ use axum::Json;
 use chrono::Utc;
 use serde_json::json;
 
+use rcommerce_core::config::normalize_origin;
 use rcommerce_core::models::{Customer, CustomerRole};
 use rcommerce_core::services::admin_session::{self, AdminSession, RevokeReason, COOKIE_NAME};
 
@@ -41,6 +56,8 @@ use crate::state::AppState;
 pub const CSRF_HEADER: &str = "x-requested-with";
 /// Its required value
 pub const CSRF_HEADER_VALUE: &str = "rcommerce-admin";
+/// Fetch metadata header: how the request's initiator relates to its target
+pub const SEC_FETCH_SITE: &str = "sec-fetch-site";
 
 /// Whether a role grants the `admin` permission (the same test as
 /// `JwtAuth::is_admin` on a token minted for that role).
@@ -119,6 +136,80 @@ pub fn has_csrf_header(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value == CSRF_HEADER_VALUE)
 }
 
+/// Whether a request may use the admin session cookie given where it came
+/// from (step 2 of the module docs). `admin_origin` is the normalised
+/// `admin.origin`.
+pub fn request_origin_allowed(admin_origin: &str, method: &Method, headers: &HeaderMap) -> bool {
+    let origins: Vec<&HeaderValue> = headers.get_all(header::ORIGIN).iter().collect();
+    if !origins.is_empty() {
+        // Present: every value must be the admin origin. "null" and anything
+        // that is not an origin fail to normalise and so never match.
+        return origins.iter().all(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| normalize_origin(value).ok())
+                .is_some_and(|origin| origin == admin_origin)
+        });
+    }
+    let sites: Vec<&HeaderValue> = headers.get_all(SEC_FETCH_SITE).iter().collect();
+    if !sites.is_empty() {
+        return sites.iter().all(|value| {
+            value.to_str().is_ok_and(|value| {
+                let value = value.trim();
+                value.eq_ignore_ascii_case("same-origin") || value.eq_ignore_ascii_case("none")
+            })
+        });
+    }
+    // Neither header: not a current browser. Reads only.
+    matches!(*method, Method::GET | Method::HEAD)
+}
+
+/// Steps 1 and 2 of the module docs, shared by every cookie-authenticated
+/// request and by sign-in: sessions enabled, and the request from the admin
+/// origin.
+pub fn check_origin(
+    state: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let Some(admin_origin) = state.admin_origin.as_deref() else {
+        return Err(sessions_disabled());
+    };
+    if !request_origin_allowed(admin_origin, method, headers) {
+        return Err(origin_refused());
+    }
+    Ok(())
+}
+
+/// 403 while `admin.origin` is unset
+pub fn sessions_disabled() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": {
+                "code": "admin_sessions_disabled",
+                "message": "Cookie admin sessions are disabled on this server (admin.origin is not set)",
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// 403 for a cookie request (or sign-in) from outside the admin origin
+pub fn origin_refused() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": {
+                "code": "origin_not_allowed",
+                "message": "Admin sessions are only accepted from the admin app's origin",
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// 401 that also removes the cookie: the session is gone (or never was)
 pub fn session_ended() -> Response {
     let mut response = (
@@ -158,6 +249,7 @@ pub async fn authenticate(
     method: &Method,
     headers: &HeaderMap,
 ) -> Result<AdminSessionAuth, Response> {
+    check_origin(state, method, headers)?;
     if needs_csrf_header(method) && !has_csrf_header(headers) {
         return Err(csrf_refused());
     }
@@ -330,6 +422,71 @@ mod tests {
         assert!(!has_csrf_header(&headers));
         headers.insert(CSRF_HEADER, HeaderValue::from_static("rcommerce-admin"));
         assert!(has_csrf_header(&headers));
+    }
+
+    #[test]
+    fn origin_rule() {
+        const ADMIN: &str = "https://admin.example.com";
+        fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.append(*name, HeaderValue::from_static(value));
+            }
+            headers
+        }
+        let allowed = |method: Method, pairs: &[(&'static str, &'static str)]| {
+            request_origin_allowed(ADMIN, &method, &headers(pairs))
+        };
+
+        // Origin present: must be the admin origin, whatever the method
+        for method in [Method::GET, Method::POST] {
+            assert!(allowed(method.clone(), &[("origin", ADMIN)]));
+            assert!(allowed(
+                method.clone(),
+                &[("origin", "HTTPS://Admin.Example.com:443")]
+            ));
+            for other in [
+                "https://shop.example.com",
+                "http://admin.example.com",
+                "https://admin.example.com:8443",
+                "https://admin.example.com.evil.example",
+                "null",
+                "",
+            ] {
+                assert!(!allowed(method.clone(), &[("origin", other)]), "{other}");
+                // Sec-Fetch-Site cannot rescue a wrong Origin
+                assert!(!allowed(
+                    method.clone(),
+                    &[("origin", other), ("sec-fetch-site", "same-origin")]
+                ));
+            }
+            assert!(!allowed(
+                method.clone(),
+                &[("origin", ADMIN), ("origin", "https://shop.example.com")]
+            ));
+        }
+
+        // No Origin: Sec-Fetch-Site must be same-origin or none
+        for method in [Method::GET, Method::POST] {
+            assert!(allowed(
+                method.clone(),
+                &[("sec-fetch-site", "same-origin")]
+            ));
+            assert!(allowed(method.clone(), &[("sec-fetch-site", "none")]));
+            for other in ["same-site", "cross-site", "bogus"] {
+                assert!(
+                    !allowed(method.clone(), &[("sec-fetch-site", other)]),
+                    "{other}"
+                );
+            }
+        }
+
+        // Neither: reads only
+        assert!(allowed(Method::GET, &[]));
+        assert!(allowed(Method::HEAD, &[]));
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            assert!(!allowed(method, &[]));
+        }
     }
 
     #[test]

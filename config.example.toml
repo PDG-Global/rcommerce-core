@@ -399,7 +399,31 @@ enabled = false
 # The cookie is always Secure. Browsers accept Secure cookies from
 # http://localhost, so local development works without TLS; any other host
 # needs HTTPS.
+#
+# origin: the one origin the admin app is served from, scheme://host[:port]
+# (http or https, no path, no trailing slash), e.g. "https://admin.example.com".
+# Compared case-insensitively with the default port left out, as browsers send
+# it. Never derived from the request's Host header.
+#
+# Every cookie-authenticated request (GET included) and sign-in itself must
+# come from that origin, else 403 origin_not_allowed:
+#   - with an Origin header, it must equal admin.origin ("null" never does);
+#   - else with Sec-Fetch-Site, it must be same-origin or none;
+#   - else (neither header) only GET/HEAD are accepted.
+# Non-GET requests also still need X-Requested-With: rcommerce-admin.
+#
+# Unset (the default): cookie admin sessions are OFF. Sign-in answers 403
+# admin_sessions_disabled, a session cookie is not honoured (same 403), and a
+# warning is logged at startup. Bearer tokens and API keys are unaffected.
+#
+# Deployment: serve the admin app on its own host and route /api/ on that
+# same host to the API, so its calls are same-origin and need no CORS entry.
+# A storefront may stay in server.cors.allowed_origins for its own calls: the
+# check above refuses the admin cookie from it. Never serve the admin on the
+# storefront's origin: script injected into a same-origin storefront page
+# sends the right Origin and defeats any header check.
 [admin]
+# origin = "https://admin.example.com"
 # Sessions signed in without a second factor (today: every session)
 session_idle_minutes = 15
 session_absolute_hours = 4
