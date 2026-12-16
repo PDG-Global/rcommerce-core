@@ -405,12 +405,41 @@ pub async fn refund_payment(
         return Err(Error::validation("Refund amount must be positive").into());
     }
     require_reconfirm(&state, admin_session.as_deref()).await?;
+    // The remainder check, the gateway call and the refund record run
+    // inside ONE transaction that holds a FOR UPDATE lock on the payment
+    // row: two concurrent refunds cannot both pass the check and both
+    // reach the gateway (up to twice the payment before this). Never ask
+    // the gateway for more than is left: a lenient gateway would let real
+    // money out. An unbounded ("full") refund means everything left,
+    // mirroring the order-refund path.
+    let mut tx = state.db.pool().begin().await?;
+    let locked = lock_payment_for_update(&mut tx, payment.id)
+        .await?
+        .ok_or_else(|| Error::not_found("Payment not found"))?;
+    if locked.order_id != payment.order_id || locked.gateway != payment.gateway {
+        return Err(Error::payment_error("Payment binding changed during refund").into());
+    }
+    let remaining =
+        rcommerce_core::payment::refundable_remainder_for_payment(&mut *tx, payment.id).await?;
+    let amount = match (remaining, amount) {
+        (Some(remaining), Some(a)) if a > remaining => {
+            return Err(Error::validation("Refund amount exceeds the refundable remainder").into());
+        }
+        (Some(_), Some(a)) => a,
+        (Some(remaining), None) if remaining <= Decimal::ZERO => {
+            return Err(Error::validation("Nothing left to refund").into());
+        }
+        (Some(remaining), None) => remaining,
+        (None, _) => {
+            return Err(Error::validation("Payment is not in a refundable state").into());
+        }
+    };
     let gateway = state
         .payment_service
         .get_gateway(Some(&payment.gateway))
         .ok_or_else(|| Error::payment_error("Stored payment gateway is not configured"))?;
     let response = gateway
-        .refund_payment(&gateway_payment_id, amount, &request.reason)
+        .refund_payment(&gateway_payment_id, Some(amount), &request.reason)
         .await?;
     if response.payment_id != gateway_payment_id {
         return Err(
@@ -431,9 +460,9 @@ pub async fn refund_payment(
         .admin_event(&auth, AuditAction::PaymentRefunded)
         .entity("payment", payment.id)
         .reason(Some(&request.reason));
-    reconcile_refund(
-        &state,
-        &payment,
+    let fully_refunded = reconcile_refund_locked(
+        &mut tx,
+        &locked,
         response.amount,
         &response.currency,
         Some(&response.reason),
@@ -443,6 +472,13 @@ pub async fn refund_payment(
         Some(audit_event),
     )
     .await?;
+    tx.commit().await?;
+    if fully_refunded {
+        state
+            .order_service
+            .reconcile_order_refund(locked.order_id)
+            .await?;
+    }
 
     info!(
         "Refund processed for payment {}: refund_id={}, status={:?}",
@@ -541,11 +577,7 @@ async fn reconcile_refund(
         return Err(Error::payment_error("Refund amount cannot be negative"));
     }
     let mut transaction = state.db.pool().begin().await?;
-    let payment_sql =
-        format!("SELECT {PAYMENT_ROW_RETURNING} FROM payments WHERE id = $1 FOR UPDATE");
-    let locked = sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(payment_sql.as_str()))
-        .bind(payment.id)
-        .fetch_optional(&mut *transaction)
+    let locked = lock_payment_for_update(&mut transaction, payment.id)
         .await?
         .ok_or_else(|| Error::not_found("Payment not found"))?;
     if locked.order_id != payment.order_id || locked.gateway != payment.gateway {
@@ -556,6 +588,61 @@ async fn reconcile_refund(
     if !matches!(locked.status.as_str(), "paid" | "refunded") {
         return Err(Error::validation("Payment is not in a refundable state"));
     }
+    let fully_refunded = reconcile_refund_locked(
+        &mut transaction,
+        &locked,
+        amount,
+        currency,
+        reason,
+        status,
+        gateway_refund_id,
+        settled_at,
+        audit_event,
+    )
+    .await?;
+    transaction.commit().await?;
+    if fully_refunded {
+        state
+            .order_service
+            .reconcile_order_refund(locked.order_id)
+            .await?;
+    }
+    Ok(())
+}
+
+/// SELECT the payment row FOR UPDATE inside `transaction` (blocks
+/// concurrent refunders of the same payment until the transaction ends).
+async fn lock_payment_for_update(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payment_id: Uuid,
+) -> Result<Option<PaymentRow>, Error> {
+    let payment_sql =
+        format!("SELECT {PAYMENT_ROW_RETURNING} FROM payments WHERE id = $1 FOR UPDATE");
+    Ok(
+        sqlx::query_as::<_, PaymentRow>(sqlx::AssertSqlSafe(payment_sql.as_str()))
+            .bind(payment_id)
+            .fetch_optional(&mut **transaction)
+            .await?,
+    )
+}
+
+/// The body of [`reconcile_refund`] for a caller that already holds the
+/// payment's FOR UPDATE lock inside its own transaction (the refund route
+/// runs its remainder check, the gateway call and this recording in one
+/// transaction so concurrent refunds cannot both pass the check). Returns
+/// whether the payment is now fully refunded.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_refund_locked(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    locked: &PaymentRow,
+    amount: Decimal,
+    currency: &str,
+    reason: Option<&str>,
+    status: &str,
+    gateway_refund_id: &str,
+    settled_at: Option<chrono::DateTime<chrono::Utc>>,
+    audit_event: Option<AuditEvent>,
+) -> Result<bool, Error> {
     if !currency.eq_ignore_ascii_case(&locked.currency) {
         return Err(Error::payment_error(
             "Refund currency does not match the payment currency",
@@ -563,8 +650,8 @@ async fn reconcile_refund(
     }
 
     record_refund_row(
-        &mut transaction,
-        &locked,
+        transaction,
+        locked,
         amount,
         currency,
         reason,
@@ -578,7 +665,7 @@ async fn reconcile_refund(
          WHERE payment_id = $1 AND status = 'refunded'",
     )
     .bind(locked.id)
-    .fetch_one(&mut *transaction)
+    .fetch_one(&mut **transaction)
     .await?;
     let fully_refunded = settled > Decimal::ZERO && settled >= locked.amount;
     sqlx::query(
@@ -588,7 +675,7 @@ async fn reconcile_refund(
     )
     .bind(locked.id)
     .bind(fully_refunded)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await?;
     if !fully_refunded && settled > Decimal::ZERO {
         sqlx::query(
@@ -597,7 +684,7 @@ async fn reconcile_refund(
              AND payment_status = 'refunded'",
         )
         .bind(locked.order_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
     }
     if let Some(event) = audit_event {
@@ -613,17 +700,9 @@ async fn reconcile_refund(
                 },
             }),
         );
-        admin_audit::record(&mut *transaction, &event).await?;
+        admin_audit::record(&mut **transaction, &event).await?;
     }
-    transaction.commit().await?;
-
-    if fully_refunded {
-        state
-            .order_service
-            .reconcile_order_refund(locked.order_id)
-            .await?;
-    }
-    Ok(())
+    Ok(fully_refunded)
 }
 
 /// Extract amount/currency from a refund webhook payload when the gateway

@@ -898,24 +898,19 @@ impl OrderService {
         // Process refund if payment was captured
         let mut refund = None;
         if order.order.payment_status == PaymentStatus::Paid {
-            // Refund what is left, explicitly: after a partial refund the order
-            // still reads 'paid', and asking the gateway for a "full" refund of
-            // a part-refunded payment either fails the cancel or over-asks.
-            match self.refundable_remainder(order_id).await? {
-                Some(remaining) if remaining > Decimal::ZERO => {
-                    refund = Some(
-                        self.process_refund(order_id, Some(remaining), reason.clone())
-                            .await?,
-                    );
-                }
-                Some(_) => info!(
+            // Refund what is left through the same locked path the refund
+            // routes use: the remainder is read under the payment's FOR
+            // UPDATE lock, so a cancel cannot race a refund into asking the
+            // gateway twice for the same money.
+            match self
+                .process_refund_locked(order_id, None, reason.clone())
+                .await?
+            {
+                RefundLockedOutcome::Refunded(r) => refund = Some(r),
+                RefundLockedOutcome::NothingLeft => info!(
                     "Order {} already fully refunded; cancel issues no refund",
                     order_id
                 ),
-                // No refundable payment row: process_refund reports it as before
-                None => {
-                    refund = Some(self.process_refund(order_id, None, reason.clone()).await?);
-                }
             }
         } else if order.order.payment_status == PaymentStatus::Authorized {
             // Attempt to void/cancel the authorized (uncaptured) payment via the
@@ -998,9 +993,17 @@ impl OrderService {
             }
         }
 
-        let refund = self
-            .process_refund(order_id, amount, reason.clone())
-            .await?;
+        // The remainder check, the gateway call and the refund record run
+        // under one FOR UPDATE lock; see process_refund_locked.
+        let refund = match self
+            .process_refund_locked(order_id, amount, reason.clone())
+            .await?
+        {
+            RefundLockedOutcome::Refunded(refund) => refund,
+            RefundLockedOutcome::NothingLeft => {
+                return Err(Error::validation("Nothing left to refund"));
+            }
+        };
         let fully_refunded = self.reconcile_order_refund(order_id).await?;
         let refunded_order = self
             .get_order(order_id)
@@ -1629,25 +1632,142 @@ impl OrderService {
     /// What is still refundable on the payment [`process_refund`](Self::process_refund)
     /// would refund: its amount minus refunds already settled or in flight.
     /// None when the order has no refundable payment.
-    async fn refundable_remainder(&self, order_id: Uuid) -> Result<Option<Decimal>> {
-        let remaining = sqlx::query_scalar::<_, Decimal>(
+
+    /// Issue a refund against an order's latest refundable payment under
+    /// that payment's FOR UPDATE lock: the remainder check, the gateway
+    /// call and the refund record happen in one transaction, so concurrent
+    /// refunders (either refund route, or a cancel) cannot both pass the
+    /// check and both reach the gateway. `amount` None means "everything
+    /// left". Shared by the order-refund route and order cancellation.
+    async fn process_refund_locked(
+        &self,
+        order_id: Uuid,
+        amount: Option<Decimal>,
+        reason: String,
+    ) -> Result<RefundLockedOutcome> {
+        // The remainder check, the gateway call and the refund record run
+        // inside ONE transaction that holds a FOR UPDATE lock on the
+        // payment row: two concurrent refunds cannot both pass the check
+        // and both reach the gateway (up to twice the payment before this).
+        // The row lock also serialises against the webhook's
+        // reconcile_refund, which locks the same row. Never ask the gateway
+        // for more than is left: a lenient gateway would let real money
+        // out, and the audit row and refund e-mail are written from what
+        // was asked. An unbounded ("full") refund means everything left,
+        // mirroring the cancel path.
+        let mut tx = self.db.pool().begin().await?;
+        let payment = sqlx::query_as::<_, RefundablePaymentRow>(
             r#"
-            SELECT p.amount - COALESCE((
-                SELECT SUM(r.amount) FROM refunds r
-                WHERE r.payment_id = p.id AND r.status IN ('refunded', 'pending')
-            ), 0)
-            FROM payments p
-            WHERE p.order_id = $1
-              AND p.gateway_payment_id IS NOT NULL
-              AND p.status IN ('paid', 'authorized')
-            ORDER BY p.created_at DESC
+            SELECT id, gateway, gateway_payment_id, currency::text AS currency_text
+            FROM payments
+            WHERE order_id = $1
+              AND gateway_payment_id IS NOT NULL
+              AND status IN ('paid', 'authorized')
+            ORDER BY created_at DESC
             LIMIT 1
+            FOR UPDATE
             "#,
         )
         .bind(order_id)
-        .fetch_optional(self.db.pool())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::validation("No refundable payment found for order"))?;
+
+        if let Some(a) = amount {
+            if a <= Decimal::ZERO {
+                return Err(Error::validation("Refund amount must be positive"));
+            }
+        }
+        let remaining =
+            crate::payment::refundable_remainder_for_payment(&mut *tx, payment.id).await?;
+        let amount = match (remaining, amount) {
+            (Some(remaining), Some(a)) if a > remaining => {
+                return Err(Error::validation(
+                    "Refund amount exceeds the refundable remainder",
+                ));
+            }
+            (Some(_), Some(a)) => a,
+            (Some(remaining), None) if remaining <= Decimal::ZERO => {
+                return Ok(RefundLockedOutcome::NothingLeft);
+            }
+            (Some(remaining), None) => remaining,
+            // Unreachable: the FOR UPDATE select above found the payment.
+            (None, _) => return Err(Error::validation("No refundable payment found for order")),
+        };
+
+        let gateway_payment_id = payment.gateway_payment_id.clone();
+        info!(
+            "Refunding payment {} (gateway: {}) for order {}: {}",
+            gateway_payment_id, payment.gateway, order_id, reason
+        );
+        let refund = if let Some(resolve) = &self.payment_gateway_resolver {
+            let gateway = resolve(&payment.gateway).ok_or_else(|| {
+                Error::payment_error(format!(
+                    "Stored payment gateway '{}' is not configured",
+                    payment.gateway
+                ))
+            })?;
+            gateway
+                .refund_payment(&gateway_payment_id, Some(amount), &reason)
+                .await?
+        } else {
+            self.payment_gateway
+                .refund_payment(&gateway_payment_id, Some(amount), &reason)
+                .await?
+        };
+
+        // Record the refund; skip if a row with the same gateway refund id
+        // exists (e.g. a webhook raced us to it).
+        let refund_status = match refund.status {
+            crate::payment::RefundStatus::Succeeded => "refunded",
+            crate::payment::RefundStatus::Failed => "failed",
+            _ => "pending",
+        };
+        let settled_at = match refund.status {
+            crate::payment::RefundStatus::Succeeded => Some(refund.created_at),
+            _ => None,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO refunds (id, payment_id, order_id, amount, currency, reason, status,
+                                 gateway_refund_id, settled_at, created_at, updated_at)
+            SELECT $1, $2, $3, $4, UPPER($5)::currency, $6, $7::payment_status, $8, $9, NOW(), NOW()
+            WHERE NOT EXISTS (SELECT 1 FROM refunds WHERE gateway_refund_id = $8)
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(payment.id)
+        .bind(order_id)
+        .bind(refund.amount)
+        .bind(&refund.currency)
+        .bind(&reason)
+        .bind(refund_status)
+        .bind(&refund.id)
+        .bind(settled_at)
+        .execute(&mut *tx)
         .await?;
-        Ok(remaining)
+
+        let settled: Decimal = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE payment_id = $1 AND status = 'refunded'",
+        )
+        .bind(payment.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let payment_amount: Decimal =
+            sqlx::query_scalar("SELECT amount FROM payments WHERE id = $1")
+                .bind(payment.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if settled >= payment_amount {
+            sqlx::query(
+                "UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1",
+            )
+            .bind(payment.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(RefundLockedOutcome::Refunded(refund))
     }
 
     async fn process_refund(
@@ -1750,6 +1870,15 @@ impl OrderService {
 
         Ok(refund)
     }
+}
+
+/// What [`OrderService::process_refund_locked`] did.
+#[derive(Debug)]
+enum RefundLockedOutcome {
+    /// The gateway refund went through and is recorded
+    Refunded(crate::payment::Refund),
+    /// Refunded + pending refunds already cover the payment; nothing was asked
+    NothingLeft,
 }
 
 /// What [`OrderService::cancel_order_with_outcome`] did

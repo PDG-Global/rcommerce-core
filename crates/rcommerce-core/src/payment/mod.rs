@@ -207,3 +207,65 @@ pub enum WebhookEventType {
     /// verification primarily happens synchronously at checkout).
     PaymentConsentVerified,
 }
+
+/// What is left to refund on an order's latest refundable payment: the
+/// payment amount minus every refund already `refunded` or `pending`
+/// against it. `None` means there is no refundable payment row (no
+/// captured/authorized payment with a gateway id), which callers report in
+/// their own words. The check must happen before any gateway call: the
+/// gateway may refuse an over-refund, but the audit row and the refund
+/// e-mail are written from what was asked, and a lenient gateway would let
+/// real money out.
+pub async fn refundable_remainder_for_order<'e, E>(
+    executor: E,
+    order_id: Uuid,
+) -> Result<Option<Decimal>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let remaining = sqlx::query_scalar::<_, Decimal>(
+        r#"
+        SELECT p.amount - COALESCE((
+            SELECT SUM(r.amount) FROM refunds r
+            WHERE r.payment_id = p.id AND r.status IN ('refunded', 'pending')
+        ), 0)
+        FROM payments p
+        WHERE p.order_id = $1
+          AND p.gateway_payment_id IS NOT NULL
+          AND p.status IN ('paid', 'authorized')
+        ORDER BY p.created_at DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(order_id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(remaining)
+}
+
+/// Same remainder for one payment row (the `POST /payments/{id}/refund`
+/// path). `None` means the payment is not in a refundable state.
+pub async fn refundable_remainder_for_payment<'e, E>(
+    executor: E,
+    payment_id: Uuid,
+) -> Result<Option<Decimal>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let remaining = sqlx::query_scalar::<_, Decimal>(
+        r#"
+        SELECT p.amount - COALESCE((
+            SELECT SUM(r.amount) FROM refunds r
+            WHERE r.payment_id = p.id AND r.status IN ('refunded', 'pending')
+        ), 0)
+        FROM payments p
+        WHERE p.id = $1
+          AND p.gateway_payment_id IS NOT NULL
+          AND p.status IN ('paid', 'authorized')
+        "#,
+    )
+    .bind(payment_id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(remaining)
+}

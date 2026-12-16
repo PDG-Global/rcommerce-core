@@ -173,6 +173,7 @@ jobs:
           --test admin_customers_null_name
           --test admin_customers_pagination
           --test admin_2fa
+          --test refund_over_amount
           --no-fail-fast
           -- --test-threads=1
 
