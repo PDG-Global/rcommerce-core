@@ -49,7 +49,7 @@ use rcommerce_core::services::{
     ProductService,
 };
 use rcommerce_core::shipping::ShippingProviderFactory;
-use rcommerce_core::{Config, FileUploadService, StripeGateway};
+use rcommerce_core::{Config, FileUploadService};
 
 const PASSWORD: &str = "RefundTestPass123!";
 
@@ -872,5 +872,241 @@ async fn concurrent_cancel_and_refund_refund_once() {
         refund_row_total(&pool, payment).await,
         Decimal::new(100, 0),
         "never more than the payment"
+    );
+}
+
+/// Gateway whose refunds come back pending (not yet settled).
+struct PendingGateway {
+    inner: RecordingGateway,
+}
+
+#[async_trait::async_trait]
+impl PaymentGateway for PendingGateway {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn create_payment(
+        &self,
+        request: CreatePaymentRequest,
+    ) -> rcommerce_core::Result<PaymentSession> {
+        self.inner.create_payment(request).await
+    }
+    async fn confirm_payment(&self, _payment_id: &str) -> rcommerce_core::Result<Payment> {
+        Err(rcommerce_core::Error::payment_error(
+            "unexpected confirm call",
+        ))
+    }
+    async fn capture_payment(
+        &self,
+        payment_id: &str,
+        amount: Option<Decimal>,
+    ) -> rcommerce_core::Result<Payment> {
+        self.inner.capture_payment(payment_id, amount).await
+    }
+    async fn refund_payment(
+        &self,
+        payment_id: &str,
+        amount: Option<Decimal>,
+        reason: &str,
+    ) -> rcommerce_core::Result<Refund> {
+        self.inner.refunds.lock().unwrap().push(amount);
+        Ok(Refund {
+            id: format!("re_{}", Uuid::new_v4()),
+            payment_id: payment_id.to_string(),
+            amount: amount.unwrap_or(Decimal::new(100, 0)),
+            currency: "USD".to_string(),
+            status: RefundStatus::Pending,
+            reason: reason.to_string(),
+            created_at: chrono::Utc::now(),
+        })
+    }
+    async fn get_payment(&self, _payment_id: &str) -> rcommerce_core::Result<Payment> {
+        Err(rcommerce_core::Error::payment_error("unexpected get call"))
+    }
+    async fn handle_webhook(
+        &self,
+        _payload: &[u8],
+        _signature: &str,
+    ) -> rcommerce_core::Result<WebhookEvent> {
+        Err(rcommerce_core::Error::payment_error("unexpected webhook"))
+    }
+}
+
+async fn order_statuses(pool: &PgPool, order: Uuid) -> (String, String) {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT status::text, payment_status::text FROM orders WHERE id = $1",
+    )
+    .bind(order)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A paid cancel whose refund settles fully: the order ends cancelled AND
+/// refunded (the display bug this fixes), and nothing else moves.
+#[tokio::test]
+async fn full_paid_cancel_marks_order_refunded() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let gateway = RecordingGateway::default();
+    let state = build_app_state(pool.clone(), Box::new(gateway))
+        .await
+        .unwrap();
+    let base = base_url(state).await;
+    let (_admin_id, admin_token) = admin_account(&base, &pool).await;
+    let customer = customer_account(&base, &pool).await;
+    let (order, _payment) = seed_paid_order(&pool, customer).await;
+
+    let r = client()
+        .post(format!("{base}/orders/{order}/cancel"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"reason": "changed mind"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    assert_eq!(
+        order_statuses(&pool, order).await,
+        ("cancelled".to_string(), "refunded".to_string())
+    );
+    // The cancel's label catch-up must not run the restock walk: no stock
+    // movements, level untouched.
+    let movements: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE reference = $1")
+            .bind(order.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(movements, 0, "no restock walk on a cancel");
+}
+
+/// A refund pending at cancel that settles later: the webhook's reconcile
+/// flips the payment to refunded, and the cancelled order's label catches up.
+#[tokio::test]
+async fn pending_refund_settling_after_cancel_catches_up_label() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let gateway = PendingGateway {
+        inner: RecordingGateway::default(),
+    };
+    let state = build_app_state(pool.clone(), Box::new(gateway))
+        .await
+        .unwrap();
+    let order_service = state.order_service.clone();
+    let base = base_url(state).await;
+    let (_admin_id, admin_token) = admin_account(&base, &pool).await;
+    let customer = customer_account(&base, &pool).await;
+    let (order, payment) = seed_paid_order(&pool, customer).await;
+
+    let r = client()
+        .post(format!("{base}/orders/{order}/cancel"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"reason": "pending refund"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assert_eq!(
+        order_statuses(&pool, order).await,
+        ("cancelled".to_string(), "paid".to_string()),
+        "pending at cancel keeps paid"
+    );
+
+    // The gateway settles: the refund row flips to refunded (what the
+    // webhook's reconcile does), then reconcile runs.
+    sqlx::query("UPDATE refunds SET status = 'refunded', settled_at = NOW() WHERE payment_id = $1")
+        .bind(payment)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1")
+        .bind(payment)
+        .execute(&pool)
+        .await
+        .unwrap();
+    order_service.reconcile_order_refund(order).await.unwrap();
+
+    assert_eq!(
+        order_statuses(&pool, order).await,
+        ("cancelled".to_string(), "refunded".to_string()),
+        "label catches up on late settle, status stays cancelled"
+    );
+}
+
+/// Partial refund, then a cancel refunding the rest: full by completion,
+/// so the order ends refunded too.
+#[tokio::test]
+async fn partial_refund_then_cancel_ends_refunded() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let gateway = RecordingGateway::default();
+    let state = build_app_state(pool.clone(), Box::new(gateway))
+        .await
+        .unwrap();
+    let base = base_url(state).await;
+    let (_admin_id, admin_token) = admin_account(&base, &pool).await;
+    let customer = customer_account(&base, &pool).await;
+    let (order, _payment) = seed_paid_order(&pool, customer).await;
+
+    let r = client()
+        .post(format!("{base}/orders/{order}/refund"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"amount": "40.00", "reason": "partial"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = client()
+        .post(format!("{base}/orders/{order}/cancel"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"reason": "cancel after partial"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    assert_eq!(
+        order_statuses(&pool, order).await,
+        ("cancelled".to_string(), "refunded".to_string())
+    );
+}
+
+/// A cancel whose refund the gateway only accepted as pending: settled is
+/// still below the payment, so the order keeps 'paid' until it settles.
+#[tokio::test]
+async fn cancel_with_pending_refund_keeps_paid_label() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let gateway = PendingGateway {
+        inner: RecordingGateway::default(),
+    };
+    let state = build_app_state(pool.clone(), Box::new(gateway))
+        .await
+        .unwrap();
+    let base = base_url(state).await;
+    let (_admin_id, admin_token) = admin_account(&base, &pool).await;
+    let customer = customer_account(&base, &pool).await;
+    let (order, _payment) = seed_paid_order(&pool, customer).await;
+
+    let r = client()
+        .post(format!("{base}/orders/{order}/cancel"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"reason": "pending refund"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    assert_eq!(
+        order_statuses(&pool, order).await,
+        ("cancelled".to_string(), "paid".to_string())
     );
 }

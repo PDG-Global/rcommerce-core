@@ -906,7 +906,25 @@ impl OrderService {
                 .process_refund_locked(order_id, None, reason.clone())
                 .await?
             {
-                RefundLockedOutcome::Refunded(r) => refund = Some(r),
+                RefundLockedOutcome::Refunded {
+                    refund: r,
+                    fully_refunded: true,
+                } => {
+                    refund = Some(r);
+                    // The payment row already reads refunded; the order's
+                    // label must follow. Targeted update only: status,
+                    // stock and the restock walk belong to the cancel flow.
+                    sqlx::query(
+                        "UPDATE orders SET payment_status = 'refunded', updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(order_id)
+                    .execute(self.db.pool())
+                    .await?;
+                }
+                RefundLockedOutcome::Refunded {
+                    refund: r,
+                    fully_refunded: false,
+                } => refund = Some(r),
                 RefundLockedOutcome::NothingLeft => info!(
                     "Order {} already fully refunded; cancel issues no refund",
                     order_id
@@ -999,7 +1017,7 @@ impl OrderService {
             .process_refund_locked(order_id, amount, reason.clone())
             .await?
         {
-            RefundLockedOutcome::Refunded(refund) => refund,
+            RefundLockedOutcome::Refunded { refund, .. } => refund,
             RefundLockedOutcome::NothingLeft => {
                 return Err(Error::validation("Nothing left to refund"));
             }
@@ -1060,6 +1078,15 @@ impl OrderService {
         .fetch_optional(&mut *transaction)
         .await?;
         if claimed.is_none() {
+            // Already refunded: nothing to do. Cancelled: the walk must stay
+            // out (cancel owns status and stock), but the label still catches
+            // up — a refund pending at cancel that settles now lands here.
+            sqlx::query(
+                "UPDATE orders SET payment_status = 'refunded', updated_at = NOW()                  WHERE id = $1 AND status = 'cancelled' AND payment_status <> 'refunded'",
+            )
+            .bind(order_id)
+            .execute(self.db.pool())
+            .await?;
             return Ok(false);
         }
 
@@ -1627,12 +1654,6 @@ impl OrderService {
         Ok(())
     }
 
-    /// Refund (or void) the most recent paid/authorized payment recorded for an
-    /// order, using the gateway transaction id stored on the payment record.
-    /// What is still refundable on the payment [`process_refund`](Self::process_refund)
-    /// would refund: its amount minus refunds already settled or in flight.
-    /// None when the order has no refundable payment.
-
     /// Issue a refund against an order's latest refundable payment under
     /// that payment's FOR UPDATE lock: the remainder check, the gateway
     /// call and the refund record happen in one transaction, so concurrent
@@ -1758,7 +1779,8 @@ impl OrderService {
                 .bind(payment.id)
                 .fetch_one(&mut *tx)
                 .await?;
-        if settled >= payment_amount {
+        let fully_refunded = settled >= payment_amount;
+        if fully_refunded {
             sqlx::query(
                 "UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1",
             )
@@ -1767,9 +1789,14 @@ impl OrderService {
             .await?;
         }
         tx.commit().await?;
-        Ok(RefundLockedOutcome::Refunded(refund))
+        Ok(RefundLockedOutcome::Refunded {
+            refund,
+            fully_refunded,
+        })
     }
 
+    /// Refund (or void) the most recent paid/authorized payment recorded for an
+    /// order, using the gateway transaction id stored on the payment record.
     async fn process_refund(
         &self,
         order_id: Uuid,
@@ -1875,8 +1902,12 @@ impl OrderService {
 /// What [`OrderService::process_refund_locked`] did.
 #[derive(Debug)]
 enum RefundLockedOutcome {
-    /// The gateway refund went through and is recorded
-    Refunded(crate::payment::Refund),
+    /// The gateway refund went through and is recorded; `fully_refunded` is
+    /// the helper's own settled-vs-amount test, so callers need not recompute
+    Refunded {
+        refund: crate::payment::Refund,
+        fully_refunded: bool,
+    },
     /// Refunded + pending refunds already cover the payment; nothing was asked
     NothingLeft,
 }
