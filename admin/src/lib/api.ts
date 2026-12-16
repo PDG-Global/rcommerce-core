@@ -85,6 +85,9 @@ export async function getSession(): Promise<Session | null> {
   try {
     return toSession(await request<SessionInfo>('GET', '/api/v1/admin/session'));
   } catch (e) {
+    // A sign-in still waiting for its code: request() is already sending the browser
+    // to the code step, so don't race it to the password page.
+    if (e instanceof ApiError && e.code === 'code_required') return new Promise<never>(() => {});
     if (e instanceof ApiError && e.status === 401) return null;
     throw e;
   }

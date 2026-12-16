@@ -83,6 +83,10 @@ export async function initShell(): Promise<void> {
     location.replace('/account/security/?required=1');
     return;
   }
+  if (setupOnly) {
+    // Nothing else is open until set-up is done, so don't offer links to it.
+    document.querySelectorAll<HTMLElement>('.side a, .mnav, .who a').forEach((el) => (el.hidden = true));
+  }
   document.querySelectorAll('[data-who]').forEach((el) => (el.textContent = s.email));
   document.querySelectorAll('[data-store]').forEach((el) => (el.textContent = s.store));
 

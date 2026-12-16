@@ -128,3 +128,4 @@ a.btn{text-decoration:none}
 .card a.btn{color:var(--ink)}
 .card a.btn.primary{color:#FFFFFF}
 .sum .pill{vertical-align:middle}
+.side a[hidden],.mnav[hidden],.who a[hidden]{display:none}
