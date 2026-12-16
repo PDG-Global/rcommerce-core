@@ -7,7 +7,6 @@ export const ALL: APIRoute = async ({ request, params, locals }) => {
 
   const runtime = locals.runtime;
   const apiUrl = runtime?.env?.RCOMMERCE_API_URL || 'http://localhost:8080';
-  const apiKey = runtime?.env?.RCOMMERCE_API_KEY;
 
   const targetUrl = `${apiUrl}/api/v1/${path}${search}`;
 
@@ -17,11 +16,12 @@ export const ALL: APIRoute = async ({ request, params, locals }) => {
     headers.set('content-type', contentType);
   }
 
+  // Forward only the visitor's own credentials. The store's API key is never
+  // added here: this route is reachable by anyone, so a key injected for
+  // anonymous requests would lend its scopes to every visitor.
   const authHeader = request.headers.get('authorization');
   if (authHeader) {
     headers.set('authorization', authHeader);
-  } else if (apiKey) {
-    headers.set('authorization', `Bearer ${apiKey}`);
   }
 
   const body = request.body;
