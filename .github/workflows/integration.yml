@@ -170,6 +170,7 @@ jobs:
           --test turnstile
           --test admin_audit_log
           --test admin_sessions
+          --test admin_customers_null_name
           --no-fail-fast
           -- --test-threads=1
 

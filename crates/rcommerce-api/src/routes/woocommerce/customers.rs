@@ -15,6 +15,8 @@ use crate::state::AppState;
 
 use super::pagination;
 use super::types::*;
+use rcommerce_core::repository::postgres::customer_repository::ADDRESS_COLUMNS;
+use rcommerce_core::repository::postgres::customer_repository::CUSTOMER_COLUMNS;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CustomerListParams {
@@ -91,13 +93,14 @@ pub async fn list_customers(
     }
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
 
-    let customers = sqlx::query_as::<_, rcommerce_core::models::Customer>(
-        "SELECT * FROM customers ORDER BY created_at DESC LIMIT $1 OFFSET $2",
-    )
-    .bind(per_page)
-    .bind(pagination::offset(page, per_page))
-    .fetch_all(state.db.pool())
-    .await;
+    let customers =
+        sqlx::query_as::<_, rcommerce_core::models::Customer>(sqlx::AssertSqlSafe(format!(
+            "SELECT {CUSTOMER_COLUMNS} FROM customers ORDER BY created_at DESC LIMIT $1 OFFSET $2"
+        )))
+        .bind(per_page)
+        .bind(pagination::offset(page, per_page))
+        .fetch_all(state.db.pool())
+        .await;
 
     let customers = match customers {
         Ok(c) => c,
@@ -118,9 +121,9 @@ pub async fn list_customers(
 
     let mut wc_customers = Vec::new();
     for customer in &customers {
-        let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(
-            "SELECT * FROM addresses WHERE customer_id = $1",
-        )
+        let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(sqlx::AssertSqlSafe(
+            format!("SELECT {ADDRESS_COLUMNS} FROM addresses WHERE customer_id = $1"),
+        ))
         .bind(customer.id)
         .fetch_all(state.db.pool())
         .await
@@ -162,9 +165,9 @@ pub async fn get_customer(
         }
     };
 
-    let customer = sqlx::query_as::<_, rcommerce_core::models::Customer>(
-        "SELECT * FROM customers WHERE id = $1",
-    )
+    let customer = sqlx::query_as::<_, rcommerce_core::models::Customer>(sqlx::AssertSqlSafe(
+        format!("SELECT {CUSTOMER_COLUMNS} FROM customers WHERE id = $1"),
+    ))
     .bind(customer_id)
     .fetch_optional(state.db.pool())
     .await;
@@ -188,9 +191,9 @@ pub async fn get_customer(
         }
     };
 
-    let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(
-        "SELECT * FROM addresses WHERE customer_id = $1",
-    )
+    let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(sqlx::AssertSqlSafe(
+        format!("SELECT {ADDRESS_COLUMNS} FROM addresses WHERE customer_id = $1"),
+    ))
     .bind(customer.id)
     .fetch_all(state.db.pool())
     .await
