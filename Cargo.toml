@@ -4,7 +4,7 @@ exclude = ["vendor/mmapio"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 authors = ["R Commerce Team"]
 edition = "2021"
 license = "AGPL-3.0-or-later"
