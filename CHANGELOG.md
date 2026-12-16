@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 — 2026-12-16
 
 - Two-factor sign-in for browser admin sessions (TOTP, RFC 6238: 6 digits,
   30 s, ±1 step; replayed codes refused). New `[admin]` settings:
