@@ -628,6 +628,9 @@ pub async fn refund_order(
         ),
         None => None,
     };
+    if amount.is_some_and(|amount| amount <= Decimal::ZERO) {
+        return Err(Error::validation("Refund amount must be positive").into());
+    }
 
     let typed_reason = request.reason.clone();
     let reason = request
@@ -635,7 +638,6 @@ pub async fn refund_order(
         .unwrap_or_else(|| "Refunded via API".to_string());
 
     let order_before = fetch_order(&state, id).await?;
-    let refund_amount = amount.unwrap_or(order_before.total);
     require_reconfirm(&state, admin_session.as_deref()).await?;
 
     let outcome = state
@@ -648,7 +650,7 @@ pub async fn refund_order(
     // but nothing was refunded: no e-mail and no audit row.
     if let rcommerce_core::order::RefundOutcome::Refunded { refund, .. } = &outcome {
         if !order.customer_email.is_empty() {
-            super::email_helpers::send_order_refunded_email(&state, id, refund_amount).await;
+            super::email_helpers::send_order_refunded_email(&state, id, refund.amount).await;
         }
         // Already committed (gateway call plus several pool writes, no
         // transaction to join): a failed audit insert is logged with the full

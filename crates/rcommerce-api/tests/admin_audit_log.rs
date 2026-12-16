@@ -563,7 +563,9 @@ async fn real_refund_is_logged_once_and_a_repeat_refunds_nothing() {
     )
     .await;
     assert_eq!(resp.status(), 200, "refund: {}", resp.text().await.unwrap());
-    assert_eq!(gateway.refund_calls(), vec![None]);
+    // A "full" refund now asks for the refundable remainder explicitly
+    // (100 here), never an unbounded amount.
+    assert_eq!(gateway.refund_calls(), vec![Some(Decimal::new(100, 0))]);
 
     let rows = rows_for(&pool, order).await;
     let refunds = with_action(&rows, "order.refunded");
@@ -586,7 +588,11 @@ async fn real_refund_is_logged_once_and_a_repeat_refunds_nothing() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["status"], "refunded");
-    assert_eq!(gateway.refund_calls(), vec![None], "no second refund");
+    assert_eq!(
+        gateway.refund_calls(),
+        vec![Some(Decimal::new(100, 0))],
+        "no second refund"
+    );
     let rows = rows_for(&pool, order).await;
     assert_eq!(with_action(&rows, "order.refunded").len(), 1, "{rows:?}");
 }
