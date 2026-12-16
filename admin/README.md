@@ -1,0 +1,49 @@
+# rCommerce Admin
+
+An optional browser admin for rCommerce: view orders and customers, and take the common order actions (add a shipment, change status, refund, cancel). The command line stays the default way to run a store.
+
+It is off unless a store deploys it. When deployed, it lives on its own address (`admin.<store>`), separate from the shop, and talks to the same API over the same origin with a session cookie. Nothing is stored in `localStorage` or `sessionStorage`, and no tokens are read in JavaScript.
+
+Two-step sign-in is optional. Accounts without it see a banner on every page and get shorter sessions. Refunds, cancel-with-refund and "Confirm without payment" ask again for a 6-digit code, or the password if there is no authenticator.
+
+Built with Astro (static output), TypeScript and plain CSS. No React, no Tailwind. Fonts are self-hosted through `@fontsource`.
+
+## Run it with made-up data
+
+The admin session endpoints (sign-in, 2FA, re-confirm, sign-out) do not exist in the API yet. Until they do, a stub mode serves example data from `src/lib/stub.ts`.
+
+```sh
+cd admin
+npm install
+npm run dev        # http://localhost:4322, stub mode is on via .env.development
+```
+
+In stub mode you start signed in as an account without 2FA. Add `?stub=2fa`, `?stub=no2fa` or `?stub=out` to any page address to switch the fake account. Add `?idlewarn=1` to see the sign-out warning. Order `BW-10483` (unpaid, not in the list) is at `/order/?id=BW-10483`. Edits made in the demo live in `sessionStorage` for the tab only.
+
+## Build
+
+```sh
+npm run build      # astro check && astro build, output in dist/
+npm run preview
+```
+
+A normal build has stub mode off, so the session functions in `src/lib/api.ts` throw "admin session API not available yet". To build a demo, run `PUBLIC_ADMIN_STUB=1 npm run build`.
+
+## Settings
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `PUBLIC_API_BASE` | API origin prefix; empty means same origin | empty |
+| `PUBLIC_ADMIN_STUB` | `1` to use made-up data | off |
+| `PUBLIC_STORE_NAME` | Name shown under the logo | `Your store` |
+| `PUBLIC_STORE_TIMEZONE` | IANA zone used to show dates | `UTC` |
+| `PUBLIC_STORE_TZ_LABEL` | Short label after the placed time, such as `SGT` | none |
+
+## Layout
+
+- `src/pages`: one page per screen. Detail and action pages take `?id=` because the output is static.
+- `src/layouts/Layout.astro`: header, navigation, no-2FA banner slot.
+- `src/components/SignOutWarning.astro`: the idle warning banner.
+- `src/lib/api.ts`: all API calls (cookie session, `credentials: 'include'`).
+- `src/lib/lifecycle.ts`: client copy of the order status moves in `crates/rcommerce-core/src/order/lifecycle.rs`, without Cancelled and Refunded. Keep the two in step.
+- `src/lib/stub.ts`: example data.

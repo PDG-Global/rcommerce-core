@@ -1,0 +1,10 @@
+---
+import Layout from '../../layouts/Layout.astro';
+---
+<Layout title="Add an authenticator" noNag>
+  <div id="view"></div>
+  <script>
+    import { enrolView } from '../../lib/views/auth';
+    await enrolView(document.getElementById('view')!);
+  </script>
+</Layout>

@@ -1,0 +1,10 @@
+---
+import Layout from '../../layouts/Layout.astro';
+---
+<Layout title="Sign in" mode="public">
+  <div id="view"></div>
+  <script>
+    import { signInView } from '../../lib/views/auth';
+    signInView(document.getElementById('view')!);
+  </script>
+</Layout>

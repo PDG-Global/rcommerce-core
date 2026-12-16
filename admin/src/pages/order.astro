@@ -1,0 +1,12 @@
+---
+import Layout from '../layouts/Layout.astro';
+---
+<Layout title="Order" active="orders">
+  <div id="view"></div>
+  <script>
+    import { requireSession } from '../lib/shell';
+    import { orderView } from '../lib/views/orders';
+    await requireSession();
+    await orderView(document.getElementById('view')!);
+  </script>
+</Layout>

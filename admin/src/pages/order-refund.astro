@@ -1,0 +1,12 @@
+---
+import Layout from '../layouts/Layout.astro';
+---
+<Layout title="Refund" active="orders">
+  <div id="view"></div>
+  <script>
+    import { requireSession } from '../lib/shell';
+    import { refundView } from '../lib/views/actions';
+    await requireSession();
+    await refundView(document.getElementById('view')!);
+  </script>
+</Layout>
