@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Browser admin sessions are bound to the admin app's origin: new
+  `admin.origin` setting (`scheme://host[:port]`, validated at startup).
+  Every cookie-authenticated request, GET included, and sign-in must carry
+  `Origin` equal to `admin.origin`; without `Origin`, `Sec-Fetch-Site` must
+  be `same-origin` or `none`; with neither, only GET/HEAD are accepted.
+  Anything else is 403 `origin_not_allowed`, before the session is looked
+  up. With `admin.origin` unset (the default) cookie sessions are off:
+  sign-in and cookie requests answer 403 `admin_sessions_disabled` and the
+  server logs a warning at startup. Set `admin.origin` to keep using the
+  admin app; bearer-token and API-key callers are unchanged.
 - Browser admin sessions: `POST/GET/DELETE /api/v1/admin/session` and
   `POST /api/v1/admin/session/keepalive` sign an admin in with a
   server-side session in the HttpOnly `__Host-rc_admin` cookie (15 min idle

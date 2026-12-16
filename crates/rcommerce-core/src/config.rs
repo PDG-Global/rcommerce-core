@@ -204,8 +204,18 @@ impl std::fmt::Debug for TurnstileConfig {
 /// There is deliberately no switch to drop the cookie's `Secure` attribute
 /// for plain-http development: the `__Host-` cookie needs it, and current
 /// browsers accept Secure cookies from `http://localhost` already.
+///
+/// `origin` is the one origin the admin app is served from (for example
+/// `https://admin.example.com`). Cookie-authenticated requests are checked
+/// against it (see `rcommerce_api::admin_session`). Unset, cookie sessions
+/// are off: sign-in is refused and the cookie is not honoured. It is never
+/// derived from the request's `Host` header.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminConfig {
+    /// The admin app's origin, `scheme://host[:port]` (http or https, no
+    /// path). None: cookie admin sessions are disabled.
+    #[serde(default)]
+    pub origin: Option<String>,
     /// Idle limit of a session signed in without a second factor (minutes)
     #[serde(default = "default_admin_idle_minutes")]
     pub session_idle_minutes: u32,
@@ -236,6 +246,7 @@ fn default_admin_absolute_hours_second_factor() -> u32 {
 impl Default for AdminConfig {
     fn default() -> Self {
         Self {
+            origin: None,
             session_idle_minutes: default_admin_idle_minutes(),
             session_absolute_hours: default_admin_absolute_hours(),
             session_idle_minutes_second_factor: default_admin_idle_minutes_second_factor(),
@@ -244,9 +255,48 @@ impl Default for AdminConfig {
     }
 }
 
+/// Normalise a web origin for comparison: `scheme://host[:port]` with the
+/// scheme and host lowercased (IDNA hosts in their ASCII form) and the
+/// scheme's default port left out, i.e. the form browsers send in `Origin`.
+///
+/// Refuses anything that is not exactly an origin: schemes other than http
+/// and https, a missing host, user info, a path other than a lone `/`, a
+/// query or a fragment. `null` (an opaque origin) is refused too.
+pub fn normalize_origin(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let url = url::Url::parse(trimmed).map_err(|e| format!("{trimmed:?} is not an origin: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{trimmed:?} is not an http or https origin"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{trimmed:?} has no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{trimmed:?} must not carry user info"));
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(format!(
+            "{trimmed:?} must be scheme://host[:port] with no path, query or fragment"
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
 impl AdminConfig {
-    /// Every limit is positive and no idle limit outlasts its absolute one.
+    /// `origin` normalised for comparison, if set and valid. `validate` (run
+    /// at startup) rejects an invalid one, so None means "disabled".
+    pub fn normalized_origin(&self) -> Option<String> {
+        self.origin
+            .as_deref()
+            .and_then(|origin| normalize_origin(origin).ok())
+    }
+
+    /// `origin`, if set, is a valid origin; every limit is positive and no
+    /// idle limit outlasts its absolute one.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(origin) = &self.origin {
+            normalize_origin(origin).map_err(|e| format!("admin.origin: {e}"))?;
+        }
         let pairs = [
             (
                 "session_idle_minutes",
@@ -2172,6 +2222,68 @@ allowed_origins = ["https://shop.example.com"]
             ..AdminConfig::default()
         };
         assert!(idle_past_absolute.validate().is_err());
+    }
+
+    #[test]
+    fn admin_origin_is_unset_by_default_and_must_be_an_exact_origin() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert_eq!(config.admin.origin, None);
+        assert_eq!(config.admin.normalized_origin(), None);
+
+        let config: Config =
+            toml::from_str("[admin]\norigin = \"https://admin.example.com\"\n").expect("parses");
+        assert!(config.admin.validate().is_ok());
+        assert_eq!(
+            config.admin.normalized_origin().as_deref(),
+            Some("https://admin.example.com")
+        );
+
+        // Normalised the way browsers serialise Origin
+        for (input, expected) in [
+            ("https://admin.example.com", "https://admin.example.com"),
+            ("HTTPS://Admin.Example.COM", "https://admin.example.com"),
+            ("https://admin.example.com:443", "https://admin.example.com"),
+            ("http://admin.example.com:80", "http://admin.example.com"),
+            (
+                "https://admin.example.com:8443",
+                "https://admin.example.com:8443",
+            ),
+            ("http://localhost:5173", "http://localhost:5173"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("https://admin.example.com/", "https://admin.example.com"),
+        ] {
+            assert_eq!(normalize_origin(input).as_deref(), Ok(expected), "{input}");
+            let admin = AdminConfig {
+                origin: Some(input.to_string()),
+                ..AdminConfig::default()
+            };
+            assert!(admin.validate().is_ok(), "{input}");
+        }
+
+        for bad in [
+            "",
+            "null",
+            "admin.example.com",
+            "//admin.example.com",
+            "ftp://admin.example.com",
+            "file:///etc/passwd",
+            "https://admin.example.com/admin",
+            "https://admin.example.com/admin/",
+            "https://admin.example.com?x=1",
+            "https://admin.example.com/?",
+            "https://admin.example.com#top",
+            "https://user:pw@admin.example.com",
+            "https://",
+        ] {
+            assert!(normalize_origin(bad).is_err(), "{bad:?}");
+            let admin = AdminConfig {
+                origin: Some(bad.to_string()),
+                ..AdminConfig::default()
+            };
+            let err = admin.validate().unwrap_err();
+            assert!(err.starts_with("admin.origin"), "{bad:?}: {err}");
+            assert_eq!(admin.normalized_origin(), None);
+        }
     }
 
     #[test]

@@ -15,6 +15,10 @@
 //!   next request is 401 with the cookie cleared)
 //! - bearer-token admin access is unchanged
 //! - the status endpoint refuses cancelled/refunded for both kinds of caller
+//! - cookie requests and sign-in must come from `admin.origin`: a foreign
+//!   `Origin` is 403 (GET included); without `Origin`, `Sec-Fetch-Site` must
+//!   be same-origin/none; with neither, only GET/HEAD pass
+//! - with `admin.origin` unset, sign-in is refused and the cookie ignored
 //!
 //! Requires PostgreSQL via TEST_DATABASE_URL; in CI a missing database is a
 //! failure, not a skip (rcommerce_core::skip_db_test).
@@ -32,7 +36,7 @@ use rcommerce_api::middleware::{
     admin_middleware, auth_middleware, client_ip_middleware, optional_auth_middleware,
 };
 use rcommerce_api::state::{AppState, AppStateParams};
-use rcommerce_core::config::RateLimitConfig;
+use rcommerce_core::config::{AdminConfig, RateLimitConfig};
 use rcommerce_core::inventory::{InventoryConfig, InventoryService};
 use rcommerce_core::order::lifecycle::OrderEventDispatcher;
 use rcommerce_core::payment::agnostic::PaymentService;
@@ -53,6 +57,8 @@ const PASSWORD: &str = "SessionTestPass123!";
 const USER_AGENT: &str = "admin-session-test/1.0";
 const COOKIE: &str = "__Host-rc_admin";
 const CSRF: (&str, &str) = ("X-Requested-With", "rcommerce-admin");
+/// `admin.origin` of the test server; the admin app's requests carry it
+const ADMIN_ORIGIN: &str = "https://admin.example.com";
 
 fn test_database_url() -> String {
     std::env::var("TEST_DATABASE_URL")
@@ -79,7 +85,7 @@ async fn test_pool() -> Option<PgPool> {
     Some(pool)
 }
 
-async fn build_app_state(pool: PgPool) -> anyhow::Result<AppState> {
+async fn build_app_state(pool: PgPool, admin: AdminConfig) -> anyhow::Result<AppState> {
     let db = Database::new(pool.clone());
     let mut core_config = Config::default();
     core_config.security.jwt.secret = "test-secret-do-not-use-in-production-32-bytes".to_string();
@@ -162,7 +168,8 @@ async fn build_app_state(pool: PgPool) -> anyhow::Result<AppState> {
         "USD".to_string(),
         None,
     )
-    .with_rate_limiting(RateLimitConfig::default());
+    .with_rate_limiting(RateLimitConfig::default())
+    .with_admin(admin);
 
     Ok(AppState::new(params).await)
 }
@@ -211,8 +218,20 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
+/// A test server with `admin.origin = ADMIN_ORIGIN`
 async fn base_url(pool: &PgPool) -> String {
-    let state = build_app_state(pool.clone()).await.unwrap();
+    base_url_with(
+        pool,
+        AdminConfig {
+            origin: Some(ADMIN_ORIGIN.to_string()),
+            ..AdminConfig::default()
+        },
+    )
+    .await
+}
+
+async fn base_url_with(pool: &PgPool, admin: AdminConfig) -> String {
+    let state = build_app_state(pool.clone(), admin).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -258,6 +277,7 @@ async fn create_account(base: &str, pool: &PgPool, role: &str) -> (Uuid, String)
 async fn sign_in_raw(base: &str, email: &str, password: &str) -> reqwest::Response {
     client()
         .post(format!("{base}/admin/session"))
+        .header(reqwest::header::ORIGIN, ADMIN_ORIGIN)
         .header(CSRF.0, CSRF.1)
         .json(&json!({"email": email, "password": password}))
         .send()
@@ -292,8 +312,14 @@ fn cookie_header(token: &str) -> String {
     format!("theme=dark; {COOKIE}={token}")
 }
 
-/// A request carrying the session cookie (and nothing else)
+/// A request from the admin app: the session cookie and `Origin: ADMIN_ORIGIN`
 fn with_cookie(method: reqwest::Method, url: String, token: &str) -> reqwest::RequestBuilder {
+    bare_cookie(method, url, token).header(reqwest::header::ORIGIN, ADMIN_ORIGIN)
+}
+
+/// A request carrying the session cookie and nothing else (no `Origin`, no
+/// `Sec-Fetch-Site`: not a browser)
+fn bare_cookie(method: reqwest::Method, url: String, token: &str) -> reqwest::RequestBuilder {
     client()
         .request(method, url)
         .header(reqwest::header::COOKIE, cookie_header(token))
@@ -393,6 +419,7 @@ async fn sign_in_sets_a_host_only_strict_cookie_and_stores_only_the_hash() {
     // Sign-in is a write: it needs the CSRF header too.
     let resp = client()
         .post(format!("{base}/admin/session"))
+        .header(reqwest::header::ORIGIN, ADMIN_ORIGIN)
         .json(&json!({"email": admin_email, "password": PASSWORD}))
         .send()
         .await
@@ -1112,4 +1139,358 @@ async fn sign_in_sweeps_long_ended_sessions() {
     assert!(!left.contains(&hash(&old)), "ended > 30 days ago: deleted");
     assert!(left.contains(&hash(&recent)), "ended < 30 days ago: kept");
     assert_eq!(left.len(), 2);
+}
+
+/// A 403 with `code`, and no cookie change
+async fn assert_forbidden(resp: reqwest::Response, code: &str, what: &str) {
+    assert_eq!(resp.status(), 403, "{what}");
+    assert!(set_cookie(&resp).is_none(), "{what}");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], code, "{what}: {body}");
+}
+
+/// Pull the session's idle expiry in to one minute, so a request that
+/// reached the session lookup is visible (it moves idle expiry forward).
+async fn shorten_idle(pool: &PgPool, token: &str) {
+    sqlx::query(
+        "UPDATE admin_sessions SET idle_expires_at = NOW() + INTERVAL '1 minute' \
+         WHERE token_hash = $1",
+    )
+    .bind(hash(token))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn assert_not_touched(pool: &PgPool, token: &str, what: &str) {
+    let row = session_row(pool, token).await;
+    assert!(row.idle_secs < 2.0 * 60.0, "{what}: session was looked up");
+}
+
+#[tokio::test]
+async fn cookie_write_from_a_foreign_origin_is_refused() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(&pool).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, "admin").await;
+    let (customer_id, _) = create_account(&base, &pool, "customer").await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+    let token = sign_in(&base, &admin_email).await;
+    shorten_idle(&pool, &token).await;
+
+    for origin in [
+        "https://shop.example.com",
+        "http://admin.example.com",
+        "https://admin.example.com:8443",
+        "https://evil.example",
+        "null",
+    ] {
+        // Even with the CSRF header and a same-origin Sec-Fetch-Site
+        let resp = bare_cookie(
+            reqwest::Method::PUT,
+            format!("{base}/orders/{order}/status"),
+            &token,
+        )
+        .header(reqwest::header::ORIGIN, origin)
+        .header("Sec-Fetch-Site", "same-origin")
+        .header(CSRF.0, CSRF.1)
+        .json(&json!({"status": "processing"}))
+        .send()
+        .await
+        .unwrap();
+        assert_forbidden(resp, "origin_not_allowed", origin).await;
+        let resp = bare_cookie(
+            reqwest::Method::POST,
+            format!("{base}/admin/session/keepalive"),
+            &token,
+        )
+        .header(reqwest::header::ORIGIN, origin)
+        .header(CSRF.0, CSRF.1)
+        .send()
+        .await
+        .unwrap();
+        assert_forbidden(resp, "origin_not_allowed", origin).await;
+
+        // Sign-in from that origin: refused, no session opened
+        let resp = client()
+            .post(format!("{base}/admin/session"))
+            .header(reqwest::header::ORIGIN, origin)
+            .header(CSRF.0, CSRF.1)
+            .json(&json!({"email": admin_email, "password": PASSWORD}))
+            .send()
+            .await
+            .unwrap();
+        assert_forbidden(resp, "origin_not_allowed", origin).await;
+    }
+    assert_eq!(order_status(&pool, order).await, "confirmed");
+    assert_not_touched(&pool, &token, "foreign-origin write").await;
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_sessions s JOIN customers c ON c.id = s.customer_id \
+         WHERE c.email = $1",
+    )
+    .bind(&admin_email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sessions, 1, "only the original sign-in opened a session");
+}
+
+#[tokio::test]
+async fn cookie_read_from_a_foreign_origin_is_refused() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(&pool).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, "admin").await;
+    let (customer_id, _) = create_account(&base, &pool, "customer").await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+    let token = sign_in(&base, &admin_email).await;
+    shorten_idle(&pool, &token).await;
+
+    for path in [
+        "admin/session".to_string(),
+        format!("orders/{order}"),
+        "orders".to_string(),
+        "admin/api-keys".to_string(),
+    ] {
+        for origin in ["https://shop.example.com", "null"] {
+            let resp = bare_cookie(reqwest::Method::GET, format!("{base}/{path}"), &token)
+                .header(reqwest::header::ORIGIN, origin)
+                .send()
+                .await
+                .unwrap();
+            assert_forbidden(resp, "origin_not_allowed", &format!("{path} {origin}")).await;
+        }
+    }
+    assert_not_touched(&pool, &token, "foreign-origin read").await;
+}
+
+#[tokio::test]
+async fn same_site_or_cross_site_without_origin_is_refused() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(&pool).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, "admin").await;
+    let token = sign_in(&base, &admin_email).await;
+    shorten_idle(&pool, &token).await;
+    let session_url = format!("{base}/admin/session");
+
+    for site in ["same-site", "cross-site"] {
+        let resp = bare_cookie(reqwest::Method::GET, session_url.clone(), &token)
+            .header("Sec-Fetch-Site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_forbidden(resp, "origin_not_allowed", site).await;
+        let resp = bare_cookie(
+            reqwest::Method::POST,
+            format!("{base}/admin/session/keepalive"),
+            &token,
+        )
+        .header("Sec-Fetch-Site", site)
+        .header(CSRF.0, CSRF.1)
+        .send()
+        .await
+        .unwrap();
+        assert_forbidden(resp, "origin_not_allowed", site).await;
+    }
+    assert_not_touched(&pool, &token, "same-site").await;
+}
+
+#[tokio::test]
+async fn write_without_origin_or_fetch_metadata_is_refused() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(&pool).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, "admin").await;
+    let (customer_id, _) = create_account(&base, &pool, "customer").await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+    let token = sign_in(&base, &admin_email).await;
+    shorten_idle(&pool, &token).await;
+
+    // Writes: 403 even with the CSRF header
+    let resp = bare_cookie(
+        reqwest::Method::PUT,
+        format!("{base}/orders/{order}/status"),
+        &token,
+    )
+    .header(CSRF.0, CSRF.1)
+    .json(&json!({"status": "processing"}))
+    .send()
+    .await
+    .unwrap();
+    assert_forbidden(resp, "origin_not_allowed", "PUT status").await;
+    let resp = bare_cookie(
+        reqwest::Method::POST,
+        format!("{base}/admin/session/keepalive"),
+        &token,
+    )
+    .header(CSRF.0, CSRF.1)
+    .send()
+    .await
+    .unwrap();
+    assert_forbidden(resp, "origin_not_allowed", "keepalive").await;
+    let resp = bare_cookie(
+        reqwest::Method::DELETE,
+        format!("{base}/admin/session"),
+        &token,
+    )
+    .header(CSRF.0, CSRF.1)
+    .send()
+    .await
+    .unwrap();
+    assert_forbidden(resp, "origin_not_allowed", "sign-out").await;
+    let resp = client()
+        .post(format!("{base}/admin/session"))
+        .header(CSRF.0, CSRF.1)
+        .json(&json!({"email": admin_email, "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_forbidden(resp, "origin_not_allowed", "sign-in").await;
+    assert_eq!(order_status(&pool, order).await, "confirmed");
+    assert_not_touched(&pool, &token, "header-less write").await;
+    assert!(!session_row(&pool, &token).await.revoked);
+
+    // Reads still pass (non-browser tooling, older browsers)
+    let resp = bare_cookie(
+        reqwest::Method::GET,
+        format!("{base}/admin/session"),
+        &token,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn the_admin_apps_own_requests_pass() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(&pool).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, "admin").await;
+    let (customer_id, _) = create_account(&base, &pool, "customer").await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+    let token = sign_in(&base, &admin_email).await; // Origin: ADMIN_ORIGIN
+
+    // Origin == admin.origin: GET, and a write with the CSRF header
+    let resp = with_cookie(
+        reqwest::Method::GET,
+        format!("{base}/admin/session"),
+        &token,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = with_cookie(
+        reqwest::Method::PUT,
+        format!("{base}/orders/{order}/status"),
+        &token,
+    )
+    .header(CSRF.0, CSRF.1)
+    .json(&json!({"status": "processing"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    assert_eq!(order_status(&pool, order).await, "processing");
+
+    // Same-origin fetch without Origin (browsers omit it on same-origin GET)
+    for site in ["same-origin", "none"] {
+        let resp = bare_cookie(
+            reqwest::Method::GET,
+            format!("{base}/admin/session"),
+            &token,
+        )
+        .header("Sec-Fetch-Site", site)
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 200, "{site}");
+    }
+    let resp = bare_cookie(
+        reqwest::Method::POST,
+        format!("{base}/admin/session/keepalive"),
+        &token,
+    )
+    .header("Sec-Fetch-Site", "same-origin")
+    .header(CSRF.0, CSRF.1)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Sign-in by a same-origin page that sent no Origin
+    let resp = client()
+        .post(format!("{base}/admin/session"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .header(CSRF.0, CSRF.1)
+        .json(&json!({"email": admin_email, "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(set_cookie(&resp).is_some());
+}
+
+#[tokio::test]
+async fn without_admin_origin_cookie_sessions_are_off() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let enabled = base_url(&pool).await;
+    let disabled = base_url_with(&pool, AdminConfig::default()).await;
+    let (_admin_id, admin_email) = create_account(&enabled, &pool, "admin").await;
+    // A live session from a server that had sessions on
+    let token = sign_in(&enabled, &admin_email).await;
+    shorten_idle(&pool, &token).await;
+
+    // Sign-in refused, whatever the headers
+    let resp = sign_in_raw(&disabled, &admin_email, PASSWORD).await;
+    assert_forbidden(resp, "admin_sessions_disabled", "sign-in").await;
+    let resp = client()
+        .post(format!("{disabled}/admin/session"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .header(CSRF.0, CSRF.1)
+        .json(&json!({"email": admin_email, "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_forbidden(resp, "admin_sessions_disabled", "sign-in").await;
+
+    // The cookie is not honoured, not even with the matching Origin
+    for path in ["admin/session", "orders", "admin/api-keys"] {
+        let resp = with_cookie(reqwest::Method::GET, format!("{disabled}/{path}"), &token)
+            .send()
+            .await
+            .unwrap();
+        assert_forbidden(resp, "admin_sessions_disabled", path).await;
+    }
+    let resp = with_cookie(
+        reqwest::Method::POST,
+        format!("{disabled}/admin/session/keepalive"),
+        &token,
+    )
+    .header(CSRF.0, CSRF.1)
+    .send()
+    .await
+    .unwrap();
+    assert_forbidden(resp, "admin_sessions_disabled", "keepalive").await;
+    assert_not_touched(&pool, &token, "disabled server").await;
+
+    // Bearer tokens are unaffected
+    let jwt = bearer(&disabled, &admin_email).await;
+    let resp = client()
+        .get(format!("{disabled}/admin/api-keys"))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 }

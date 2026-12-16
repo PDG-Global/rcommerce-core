@@ -1002,6 +1002,13 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     .with_disposable_email(config.disposable_email.clone())
     .with_turnstile(config.turnstile.clone())
     .with_admin(config.admin.clone());
+    match config.admin.normalized_origin() {
+        Some(origin) => info!("Cookie admin sessions enabled for origin {}", origin),
+        None => warn!(
+            "Cookie admin sessions are disabled until admin.origin is set \
+             (bearer tokens and API keys are unaffected)"
+        ),
+    }
     Ok(AppState::new(params).await)
 }
 
