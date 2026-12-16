@@ -112,19 +112,44 @@ pub async fn update_current_customer(
     ))
 }
 
-/// List customers (admin only)
+/// Paging parameters for the admin customer list. Defaults: page 1, 20 per
+/// page. `per_page` is capped at 50 so one request cannot dump the whole
+/// table (same cap as the orders list).
+#[derive(Debug, Deserialize)]
+pub struct CustomerListQuery {
+    pub page: Option<i64>,
+    pub per_page: Option<i64>,
+}
+
+/// List customers (admin only), newest first, paged. `meta.total` is the
+/// full customer count so the admin app can render page controls.
 pub async fn list_customers(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    axum::extract::Query(query): axum::extract::Query<CustomerListQuery>,
 ) -> Result<Json<serde_json::Value>, Error> {
     // Check admin permission
     if !auth.is_admin() {
         return Err(Error::unauthorized("Admin access required"));
     }
 
+    let page = query.page.unwrap_or(1);
+    let per_page = query.per_page.unwrap_or(20);
+    if page < 1 {
+        return Err(Error::validation("page must be at least 1"));
+    }
+    if !(1..=50).contains(&per_page) {
+        return Err(Error::validation("per_page must be between 1 and 50"));
+    }
+    // Reject pages whose offset would overflow i64 (same guard as the
+    // orders list) instead of wrapping to some other page.
+    (page - 1)
+        .checked_mul(per_page)
+        .ok_or_else(|| Error::validation("page is too large"))?;
+
     let customer_list = state
         .customer_service
-        .list_customers(PaginationParams::default())
+        .list_customers(PaginationParams { page, per_page })
         .await?;
 
     let customers: Vec<serde_json::Value> = customer_list

@@ -137,7 +137,8 @@ impl CustomerService {
         let all_customers = self.repository.list().await?;
         let total = all_customers.len() as i64;
 
-        let start = pagination.offset() as usize;
+        // A page past the end yields an empty page, never a slice panic.
+        let start = (pagination.offset() as usize).min(all_customers.len());
         let end = (start + pagination.limit() as usize).min(all_customers.len());
 
         let customers = all_customers[start..end].to_vec();

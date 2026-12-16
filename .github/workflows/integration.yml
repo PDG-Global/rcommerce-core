@@ -171,6 +171,7 @@ jobs:
           --test admin_audit_log
           --test admin_sessions
           --test admin_customers_null_name
+          --test admin_customers_pagination
           --no-fail-fast
           -- --test-threads=1
 
