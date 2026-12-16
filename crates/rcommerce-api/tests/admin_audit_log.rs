@@ -7,6 +7,8 @@
 //!   the fulfillment's own transaction)
 //! - admin sign-in and admin detail views are logged; list views and a
 //!   customer viewing their own order are not
+//! - flagging an order as a test order writes 'order.test_flag_changed'
+//!   with the flag before/after
 //! - the table is append-only: UPDATE, DELETE and TRUNCATE are refused
 //! - a failed login for a NON-admin e-mail (or an unknown one) writes no row,
 //!   while a failed login for an admin e-mail writes exactly one
@@ -22,7 +24,9 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use rcommerce_api::middleware::{auth_middleware, client_ip_middleware, optional_auth_middleware};
+use rcommerce_api::middleware::{
+    admin_middleware, auth_middleware, client_ip_middleware, optional_auth_middleware,
+};
 use rcommerce_api::state::{AppState, AppStateParams};
 use rcommerce_core::config::RateLimitConfig;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService};
@@ -173,8 +177,14 @@ fn app(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ));
+    let admin = Router::new()
+        .merge(rcommerce_api::routes::admin_router())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin_middleware,
+        ));
     Router::new()
-        .nest("/api/v1", routes.merge(protected))
+        .nest("/api/v1", routes.merge(protected).merge(admin))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             client_ip_middleware,
@@ -461,6 +471,91 @@ async fn admin_fulfillment_and_views_are_logged_but_lists_and_own_views_are_not(
     assert_eq!(changes["after"]["fulfillment_status"], "shipped");
     assert_eq!(changes["after"]["fulfillment"]["carrier"], "DHL");
     assert_eq!(changes["before"]["fulfillment"], Value::Null);
+}
+
+#[tokio::test]
+async fn admin_test_flag_change_is_logged_with_before_and_after() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+
+    let resp = client()
+        .patch(format!("{base}/admin/orders/{order}"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"test": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "flag: {}", resp.text().await.unwrap());
+
+    let rows = rows_for(&pool, order).await;
+    let flagged = with_action(&rows, "order.test_flag_changed");
+    assert_eq!(flagged.len(), 1, "{rows:?}");
+    assert_eq!(flagged[0].actor_customer_id, Some(admin_id));
+    assert_eq!(
+        flagged[0].changes,
+        Some(json!({"before": {"test": false}, "after": {"test": true}}))
+    );
+
+    // Unknown order: 404 and no row.
+    let missing = Uuid::new_v4();
+    let resp = client()
+        .patch(format!("{base}/admin/orders/{missing}"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"test": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert!(rows_for(&pool, missing).await.is_empty());
+}
+
+/// A refused change writes no row: the audit insert only runs after the
+/// change succeeded.
+#[tokio::test]
+async fn failed_admin_change_writes_no_row() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (_admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    // A completed order can be neither cancelled nor moved back to pending.
+    let order = seed_order(&pool, customer_id, "completed").await;
+
+    let resp = client()
+        .post(format!("{base}/orders/{order}/cancel"))
+        .bearer_auth(&admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "cancel: {}", resp.status());
+    let resp = client()
+        .put(format!("{base}/orders/{order}/status"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"status": "pending"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "status: {}", resp.status());
+    // Unpaid order: the refund is refused before any gateway call.
+    let resp = client()
+        .post(format!("{base}/orders/{order}/refund"))
+        .bearer_auth(&admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "refund: {}", resp.status());
+
+    assert!(rows_for(&pool, order).await.is_empty());
 }
 
 #[tokio::test]

@@ -40,6 +40,8 @@ pub enum AuditAction {
     PaymentRefunded,
     /// An admin marked an order as shipped
     FulfillmentCreated,
+    /// An admin flagged or unflagged an order as a test order
+    OrderTestFlagChanged,
 }
 
 impl AuditAction {
@@ -55,6 +57,7 @@ impl AuditAction {
             AuditAction::OrderRefunded => "order.refunded",
             AuditAction::PaymentRefunded => "payment.refunded",
             AuditAction::FulfillmentCreated => "fulfillment.created",
+            AuditAction::OrderTestFlagChanged => "order.test_flag_changed",
         }
     }
 }
@@ -344,6 +347,10 @@ mod tests {
         assert_eq!(
             AuditAction::FulfillmentCreated.as_str(),
             "fulfillment.created"
+        );
+        assert_eq!(
+            AuditAction::OrderTestFlagChanged.as_str(),
+            "order.test_flag_changed"
         );
     }
 

@@ -1,13 +1,16 @@
 pub mod products;
 
+use crate::admin_audit::{record_or_fail, AuditContext};
+use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use axum::{
     extract::State,
     routing::{get, patch},
-    Json, Router,
+    Extension, Json, Router,
 };
 use rcommerce_core::repository::statistics_repository::PgStatisticsRepository;
 use rcommerce_core::repository::ApiKeyRepository;
+use rcommerce_core::services::admin_audit::AuditAction;
 use rcommerce_core::services::statistics_service::StatisticsService;
 use rcommerce_core::Error;
 
@@ -85,25 +88,45 @@ pub struct SetOrderTestFlagBody {
 /// flags owner-created manual test orders through this endpoint.
 pub async fn set_order_test_flag(
     State(state): State<AppState>,
+    Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
     Json(body): Json<SetOrderTestFlagBody>,
 ) -> Result<Json<serde_json::Value>, Error> {
-    let order = sqlx::query_as::<_, (uuid::Uuid, String, bool)>(
-        "UPDATE orders SET test = $1, updated_at = NOW() WHERE id = $2 RETURNING id, order_number, test",
+    // One statement reads the previous flag (row-locked) and writes the new
+    // one, so the audit row's "before" is the value this update replaced.
+    let order = sqlx::query_as::<_, (uuid::Uuid, String, bool, bool)>(
+        "UPDATE orders o SET test = $1, updated_at = NOW() \
+         FROM (SELECT id, test FROM orders WHERE id = $2 FOR UPDATE) prev \
+         WHERE o.id = prev.id \
+         RETURNING o.id, o.order_number, o.test, prev.test",
     )
     .bind(body.test)
     .bind(id)
     .fetch_optional(state.db.pool())
     .await?;
 
-    match order {
-        Some((id, order_number, test)) => Ok(Json(serde_json::json!({
-            "id": id,
-            "order_number": order_number,
-            "test": test,
-        }))),
-        None => Err(Error::not_found("Order not found")),
-    }
+    let Some((id, order_number, test, previous)) = order else {
+        return Err(Error::not_found("Order not found"));
+    };
+
+    // Single statement, no transaction to join: recorded right after, and a
+    // failed insert fails the request. Setting the flag to its current value
+    // is still recorded (with no changes), as the admin did act.
+    let event = audit
+        .admin_event(&auth, AuditAction::OrderTestFlagChanged)
+        .entity("order", id)
+        .changes(
+            &serde_json::json!({ "test": previous }),
+            &serde_json::json!({ "test": test }),
+        );
+    record_or_fail(state.db.pool(), &event).await?;
+
+    Ok(Json(serde_json::json!({
+        "id": id,
+        "order_number": order_number,
+        "test": test,
+    })))
 }
 
 /// Router for admin routes
