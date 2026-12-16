@@ -7,7 +7,6 @@ declare namespace App {
     runtime: {
       env: {
         RCOMMERCE_API_URL?: string;
-        RCOMMERCE_API_KEY?: string;
       };
     };
   }
