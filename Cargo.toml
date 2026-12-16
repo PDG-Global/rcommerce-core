@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/rcommerce-core", "crates/rcommerce-api", "crates/rcommerce-cli", "crates/rcommerce-demo", "crates/rcommerce-demo-server"]
+exclude = ["vendor/mmapio"]
 resolver = "2"
 
 [workspace.package]
@@ -162,6 +163,13 @@ incremental = false
 [profile.test]
 debug = 1
 incremental = false
+
+# FreeBSD build fix: mmapio 0.9.1's cfg wrongly assumes libc::MAP_LOCKED
+# exists on FreeBSD. The vendored copy is the published 0.9.1 .crate
+# tarball with exactly two lines removed: target_os = "freebsd" from the
+# two MAP_LOCKED cfg blocks in vendor/mmapio/src/unix.rs.
+[patch.crates-io]
+mmapio = { path = "vendor/mmapio" }
 
 [profile.release]
 opt-level = 3
