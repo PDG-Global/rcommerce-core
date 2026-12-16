@@ -1,0 +1,572 @@
+//! Admin audit log (migration 030, services/admin_audit.rs).
+//!
+//! Pins:
+//! - an admin cancel writes exactly one 'order.cancelled' row with the
+//!   actor, client IP, user agent and only the changed fields before/after
+//! - an admin fulfillment writes its 'fulfillment.created' row (recorded in
+//!   the fulfillment's own transaction)
+//! - admin sign-in and admin detail views are logged; list views and a
+//!   customer viewing their own order are not
+//! - the table is append-only: UPDATE, DELETE and TRUNCATE are refused
+//! - a failed login for a NON-admin e-mail (or an unknown one) writes no row,
+//!   while a failed login for an admin e-mail writes exactly one
+//!
+//! Requires PostgreSQL via TEST_DATABASE_URL; in CI a missing database is a
+//! failure, not a skip (rcommerce_core::skip_db_test).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use rcommerce_api::middleware::{auth_middleware, client_ip_middleware, optional_auth_middleware};
+use rcommerce_api::state::{AppState, AppStateParams};
+use rcommerce_core::config::RateLimitConfig;
+use rcommerce_core::inventory::{InventoryConfig, InventoryService};
+use rcommerce_core::order::lifecycle::OrderEventDispatcher;
+use rcommerce_core::payment::agnostic::PaymentService;
+use rcommerce_core::repository::cart_repository::PgCartRepository;
+use rcommerce_core::repository::coupon_repository::PgCouponRepository;
+use rcommerce_core::repository::{
+    CustomerRepository, Database, PostgresApiKeyRepository, PostgresSubscriptionRepository,
+    ProductRepository,
+};
+use rcommerce_core::services::admin_audit::{self, AuditAction, AuditActor, AuditEvent};
+use rcommerce_core::services::{
+    AuthService, CartService, CheckoutConfig, CheckoutService, CouponService, CustomerService,
+    OrderService, ProductService,
+};
+use rcommerce_core::shipping::ShippingProviderFactory;
+use rcommerce_core::{Config, FileUploadService, StripeGateway};
+
+const PASSWORD: &str = "AuditTestPass123!";
+const USER_AGENT: &str = "audit-log-test/1.0";
+
+fn test_database_url() -> String {
+    std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string())
+}
+
+async fn test_pool() -> Option<PgPool> {
+    let url = test_database_url();
+    let pool = match sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+    {
+        Ok(pool) => pool,
+        Err(e) => {
+            rcommerce_core::skip_db_test(format!("cannot connect to {url}: {e}"));
+            return None;
+        }
+    };
+    if let Err(e) = rcommerce_core::ensure_test_migrations(&pool).await {
+        rcommerce_core::skip_db_test(format!("migration failed: {e}"));
+        return None;
+    }
+    Some(pool)
+}
+
+async fn build_app_state(pool: PgPool) -> anyhow::Result<AppState> {
+    let db = Database::new(pool.clone());
+    let mut core_config = Config::default();
+    core_config.security.jwt.secret = "test-secret-do-not-use-in-production-32-bytes".to_string();
+
+    let product_service = ProductService::new(ProductRepository::new(db.clone()));
+    let customer_service = CustomerService::new(CustomerRepository::new(db.clone()));
+    let auth_service = AuthService::new(core_config);
+
+    let cart_repo: Arc<dyn rcommerce_core::repository::CartRepository> =
+        Arc::new(PgCartRepository::new(pool.clone()));
+    let coupon_repo: Arc<dyn rcommerce_core::repository::CouponRepository> =
+        Arc::new(PgCouponRepository::new(pool.clone()));
+    let coupon_service = CouponService::new(coupon_repo.clone(), cart_repo.clone());
+    let bundle_service = Arc::new(rcommerce_core::BundleService::new(db.clone()));
+    let cart_service = Arc::new(
+        CartService::new(
+            cart_repo.clone(),
+            coupon_repo.clone(),
+            Arc::new(coupon_service.clone()),
+        )
+        .with_bundle_service(bundle_service)
+        .with_database(db.clone()),
+    );
+    let payment_service = PaymentService::new("mock".to_string());
+    let inventory_service = Arc::new(InventoryService::new(
+        db.clone(),
+        InventoryConfig::default(),
+    ));
+    let order_service = Arc::new(OrderService::new(
+        db.clone(),
+        Box::new(StripeGateway::new(
+            "sk_test_dummy".to_string(),
+            "whsec_dummy".to_string(),
+        )),
+        inventory_service.as_ref().clone(),
+        OrderEventDispatcher::new(),
+    ));
+    let tax_service = Arc::new(rcommerce_core::tax::DefaultTaxService::new(pool.clone()));
+    let mut shipping_factory = ShippingProviderFactory::new();
+    shipping_factory.register(Box::new(
+        rcommerce_core::shipping::carriers::ManualProvider::new(),
+    ));
+    let shipping_factory = Arc::new(shipping_factory);
+    let checkout_service = Arc::new(CheckoutService::new(
+        cart_service.clone(),
+        tax_service.clone(),
+        order_service.clone(),
+        Arc::new(rcommerce_core::payment::gateways::MockPaymentGateway::new()),
+        shipping_factory.clone(),
+        CheckoutConfig::default(),
+    ));
+    let file_upload_service = FileUploadService::new_local(
+        std::path::PathBuf::from("./test_uploads_audit"),
+        "http://localhost:8080/uploads".to_string(),
+    )?;
+
+    let params = AppStateParams::new(
+        product_service,
+        customer_service,
+        auth_service,
+        db,
+        None,
+        PostgresApiKeyRepository::new(pool.clone()),
+        PostgresSubscriptionRepository::new(pool.clone()),
+        coupon_service,
+        payment_service,
+        file_upload_service,
+        cart_service,
+        order_service,
+        tax_service,
+        shipping_factory,
+        checkout_service,
+        None,
+        inventory_service,
+        None,
+        None,
+        None,
+        Default::default(),
+        Default::default(),
+        "USD".to_string(),
+        None,
+    )
+    .with_rate_limiting(RateLimitConfig::default());
+
+    Ok(AppState::new(params).await)
+}
+
+/// Public + auth-required groups as server.rs mounts them.
+fn app(state: AppState) -> Router {
+    let routes = Router::new()
+        .merge(rcommerce_api::routes::auth_public_router())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            optional_auth_middleware,
+        ));
+    let protected = Router::new()
+        .merge(rcommerce_api::routes::order_router())
+        .merge(rcommerce_api::routes::customer_router())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+    Router::new()
+        .nest("/api/v1", routes.merge(protected))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            client_ip_middleware,
+        ))
+        .with_state(state)
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent(USER_AGENT)
+        .no_proxy()
+        .build()
+        .unwrap()
+}
+
+async fn base_url(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    format!("http://{addr}/api/v1")
+}
+
+/// Register + verify an account (optionally promoted to admin); returns
+/// (customer_id, email).
+async fn create_account(base: &str, pool: &PgPool, admin: bool) -> (Uuid, String) {
+    let email = format!("audit-{}@example.com", Uuid::new_v4());
+    let resp = client()
+        .post(format!("{base}/auth/register"))
+        .json(&json!({
+            "email": email, "password": PASSWORD,
+            "first_name": "Audit", "last_name": "Tester"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "register: {}",
+        resp.text().await.unwrap()
+    );
+    let role = if admin { "admin" } else { "customer" };
+    let id: Uuid = sqlx::query_scalar(
+        "UPDATE customers SET email_verified = true, role = $2::customer_role \
+         WHERE email = $1 RETURNING id",
+    )
+    .bind(&email)
+    .bind(role)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (id, email)
+}
+
+async fn login(base: &str, email: &str, password: &str) -> reqwest::Response {
+    client()
+        .post(format!("{base}/auth/login"))
+        .json(&json!({"email": email, "password": password}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn token(base: &str, email: &str) -> String {
+    let resp = login(base, email, PASSWORD).await;
+    assert!(
+        resp.status().is_success(),
+        "login: {}",
+        resp.text().await.unwrap()
+    );
+    let body: Value = resp.json().await.unwrap();
+    body["access_token"].as_str().unwrap().to_string()
+}
+
+/// One order owned by `customer`, with one line so it can be fulfilled.
+async fn seed_order(pool: &PgPool, customer: Uuid, status: &str) -> Uuid {
+    let product = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO products (id, title, slug, price, inventory_quantity) \
+         VALUES ($1, 'Audit Product', $2, 10, 0)",
+    )
+    .bind(product)
+    .bind(format!("audit-{product}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_id, customer_email, currency, subtotal, total, status, payment_status, fulfillment_status) \
+         VALUES ($1, $2, $3, 'audit@example.com', 'USD', 10, 10, $4::order_status, 'pending', 'pending')",
+    )
+    .bind(id)
+    .bind(format!("AU-{id}"))
+    .bind(customer)
+    .bind(status)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO order_items (order_id, product_id, title, quantity, price, total) \
+         VALUES ($1, $2, 'Audit Product', 1, 10, 10)",
+    )
+    .bind(id)
+    .bind(product)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct Row {
+    actor_customer_id: Option<Uuid>,
+    actor_kind: String,
+    action: String,
+    entity_type: Option<String>,
+    entity_id: Option<Uuid>,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+    used_second_factor: Option<bool>,
+    changes: Option<Value>,
+}
+
+/// Rows about one entity (or by one actor), oldest first.
+async fn rows_for(pool: &PgPool, id: Uuid) -> Vec<Row> {
+    sqlx::query_as::<_, Row>(
+        "SELECT actor_customer_id, actor_kind, action, entity_type, entity_id, ip_address, \
+                user_agent, used_second_factor, changes \
+         FROM admin_audit_log WHERE entity_id = $1 OR actor_customer_id = $1 \
+         ORDER BY occurred_at, id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn with_action<'a>(rows: &'a [Row], action: &str) -> Vec<&'a Row> {
+    rows.iter().filter(|r| r.action == action).collect()
+}
+
+/// Failed sign-ins are recorded in the background; wait for them.
+async fn wait_for_rows(pool: &PgPool, id: Uuid, action: &str, want: usize) -> usize {
+    for _ in 0..40 {
+        let n = with_action(&rows_for(pool, id).await, action).len();
+        if n >= want {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    with_action(&rows_for(pool, id).await, action).len()
+}
+
+#[tokio::test]
+async fn admin_cancel_writes_one_row_with_changed_fields() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, _) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+
+    // Sign-in was audited.
+    let sign_ins = with_action(&rows_for(&pool, admin_id).await, "admin.sign_in").len();
+    assert_eq!(sign_ins, 1, "admin sign-in must be logged once");
+
+    let resp = client()
+        .post(format!("{base}/orders/{order}/cancel"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"reason": "customer asked"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "cancel: {}", resp.text().await.unwrap());
+
+    let rows = rows_for(&pool, order).await;
+    let cancels = with_action(&rows, "order.cancelled");
+    assert_eq!(cancels.len(), 1, "exactly one cancel row: {rows:?}");
+    let row = cancels[0];
+    assert_eq!(row.actor_customer_id, Some(admin_id));
+    assert_eq!(row.actor_kind, "admin");
+    assert_eq!(row.entity_type.as_deref(), Some("order"));
+    assert_eq!(row.entity_id, Some(order));
+    assert_eq!(row.ip_address.as_deref(), Some("127.0.0.1"));
+    assert_eq!(row.user_agent.as_deref(), Some(USER_AGENT));
+    assert_eq!(row.used_second_factor, None);
+    // payment_status did not change (unpaid order), so it is not recorded.
+    assert_eq!(
+        row.changes,
+        Some(json!({
+            "before": {"status": "confirmed"},
+            "after": {"status": "cancelled"},
+        }))
+    );
+    // The free-text reason is not copied into the log.
+    assert!(!row.changes.as_ref().unwrap().to_string().contains("asked"));
+}
+
+#[tokio::test]
+async fn admin_fulfillment_and_views_are_logged_but_lists_and_own_views_are_not() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let (customer_id, customer_email) = create_account(&base, &pool, false).await;
+    let admin_token = token(&base, &admin_email).await;
+    let customer_token = token(&base, &customer_email).await;
+    let order = seed_order(&pool, customer_id, "confirmed").await;
+
+    // The customer viewing their own order is not admin activity.
+    let resp = client()
+        .get(format!("{base}/orders/{order}"))
+        .bearer_auth(&customer_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(rows_for(&pool, order).await.is_empty());
+
+    // Admin list: not logged. Admin detail views: logged.
+    for path in ["orders", "customers"] {
+        let resp = client()
+            .get(format!("{base}/{path}"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+    }
+    let before_views = rows_for(&pool, admin_id).await.len();
+    assert_eq!(before_views, 1, "only the sign-in so far");
+
+    let resp = client()
+        .get(format!("{base}/orders/{order}"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = client()
+        .get(format!("{base}/customers/{customer_id}"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        with_action(&rows_for(&pool, order).await, "order.viewed").len(),
+        1
+    );
+    let customer_rows = rows_for(&pool, customer_id).await;
+    let viewed = with_action(&customer_rows, "customer.viewed");
+    assert_eq!(viewed.len(), 1);
+    assert_eq!(viewed[0].actor_customer_id, Some(admin_id));
+
+    let resp = client()
+        .post(format!("{base}/orders/{order}/fulfillments"))
+        .bearer_auth(&admin_token)
+        .json(&json!({"carrier": "dhl", "tracking_number": "1234567890"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        201,
+        "fulfillment: {}",
+        resp.text().await.unwrap()
+    );
+    let rows = rows_for(&pool, order).await;
+    let created = with_action(&rows, "fulfillment.created");
+    assert_eq!(created.len(), 1, "{rows:?}");
+    let changes = created[0].changes.as_ref().unwrap();
+    assert_eq!(changes["before"]["fulfillment_status"], "pending");
+    assert_eq!(changes["after"]["fulfillment_status"], "shipped");
+    assert_eq!(changes["after"]["fulfillment"]["carrier"], "DHL");
+    assert_eq!(changes["before"]["fulfillment"], Value::Null);
+}
+
+#[tokio::test]
+async fn audit_rows_cannot_be_updated_deleted_or_truncated() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let entity = Uuid::new_v4();
+    let event = AuditEvent::new(
+        AuditActor::Admin {
+            customer_id: Uuid::new_v4(),
+        },
+        AuditAction::OrderViewed,
+    )
+    .entity("order", entity);
+    admin_audit::record(&pool, &event).await.unwrap();
+
+    let update = sqlx::query("UPDATE admin_audit_log SET action = 'tampered' WHERE id = $1")
+        .bind(event.id)
+        .execute(&pool)
+        .await;
+    assert!(update.is_err(), "UPDATE must be refused");
+    let delete = sqlx::query("DELETE FROM admin_audit_log WHERE id = $1")
+        .bind(event.id)
+        .execute(&pool)
+        .await;
+    assert!(delete.is_err(), "DELETE must be refused");
+    // TRUNCATE inside a transaction that is rolled back, so even if the
+    // trigger were missing the test could not wipe a shared database's log.
+    let mut tx = pool.begin().await.unwrap();
+    let truncate = sqlx::query("TRUNCATE admin_audit_log")
+        .execute(&mut *tx)
+        .await;
+    tx.rollback().await.unwrap();
+    assert!(truncate.is_err(), "TRUNCATE must be refused");
+
+    let rows = rows_for(&pool, entity).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "order.viewed");
+
+    // Recording inside a transaction that rolls back leaves no row.
+    let rolled_back = AuditEvent::new(AuditActor::System, AuditAction::OrderViewed)
+        .entity("order", Uuid::new_v4());
+    let mut tx = pool.begin().await.unwrap();
+    admin_audit::record(&mut *tx, &rolled_back).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(rows_for(&pool, rolled_back.entity_id.unwrap())
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn failed_logins_are_logged_for_admin_emails_only() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let base = base_url(build_app_state(pool.clone()).await.unwrap()).await;
+    let (customer_id, customer_email) = create_account(&base, &pool, false).await;
+    let (admin_id, admin_email) = create_account(&base, &pool, true).await;
+    let started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Non-admin: wrong password and a successful login both leave no trace.
+    let resp = login(&base, &customer_email, "WrongPass123!").await;
+    assert_eq!(resp.status(), 401);
+    let resp = login(&base, &customer_email, PASSWORD).await;
+    assert_eq!(resp.status(), 200);
+    // Unknown e-mail: nothing to attribute, nothing written.
+    let unknown = format!("audit-unknown-{}@example.com", Uuid::new_v4());
+    let resp = login(&base, &unknown, "WrongPass123!").await;
+    assert_eq!(resp.status(), 401);
+
+    // Admin: the same wrong password writes exactly one row. Waiting for it
+    // also gives the (background) non-admin inserts time to have appeared.
+    let resp = login(&base, &admin_email, "WrongPass123!").await;
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        wait_for_rows(&pool, admin_id, "admin.sign_in_failed", 1).await,
+        1
+    );
+    let rows = rows_for(&pool, admin_id).await;
+    let failed = with_action(&rows, "admin.sign_in_failed");
+    assert_eq!(failed[0].actor_customer_id, Some(admin_id));
+    assert_eq!(
+        failed[0].changes, None,
+        "no password or other payload is stored"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        rows_for(&pool, customer_id).await.is_empty(),
+        "customer logins must not reach the admin audit log"
+    );
+    // Nothing else was written for the customer's or the unknown e-mail's
+    // failures: the only failed sign-in since the test began is the admin's.
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_audit_log \
+         WHERE action = 'admin.sign_in_failed' AND occurred_at >= $1 \
+           AND actor_customer_id IS DISTINCT FROM $2",
+    )
+    .bind(started)
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(others, 0);
+}

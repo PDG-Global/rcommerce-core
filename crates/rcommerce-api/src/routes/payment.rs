@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{middleware::JwtAuth, state::AppState};
+use crate::{admin_audit::AuditContext, middleware::JwtAuth, state::AppState};
 use rcommerce_core::payment::agnostic::*;
+use rcommerce_core::services::admin_audit::{self, AuditAction, AuditEvent};
 use rcommerce_core::Error;
 
 /// The order a payment belongs to, as the authority for ownership, amount
@@ -370,6 +371,7 @@ pub struct RefundRequest {
 pub async fn refund_payment(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(payment_id): Path<String>,
     Json(request): Json<RefundRequest>,
 ) -> Result<Json<RefundResponse>, Error> {
@@ -419,6 +421,9 @@ pub async fn refund_payment(
     }
 
     let settled_at = (response.status == RefundStatus::Succeeded).then_some(response.created_at);
+    let audit_event = audit
+        .admin_event(&auth, AuditAction::PaymentRefunded)
+        .entity("payment", payment.id);
     reconcile_refund(
         &state,
         &payment,
@@ -428,6 +433,7 @@ pub async fn refund_payment(
         refund_status_for_db(&response.status),
         &response.refund_id,
         settled_at,
+        Some(audit_event),
     )
     .await?;
 
@@ -509,6 +515,10 @@ async fn record_refund_row(
     Ok(())
 }
 
+/// `audit_event` (admin refunds only; webhooks pass None) is recorded in the
+/// same transaction as the refund row and payment status, so a committed
+/// refund always has its audit row.
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_refund(
     state: &AppState,
     payment: &PaymentRow,
@@ -518,6 +528,7 @@ async fn reconcile_refund(
     status: &str,
     gateway_refund_id: &str,
     settled_at: Option<chrono::DateTime<chrono::Utc>>,
+    audit_event: Option<AuditEvent>,
 ) -> Result<(), Error> {
     if amount < Decimal::ZERO {
         return Err(Error::payment_error("Refund amount cannot be negative"));
@@ -581,6 +592,21 @@ async fn reconcile_refund(
         .bind(locked.order_id)
         .execute(&mut *transaction)
         .await?;
+    }
+    if let Some(event) = audit_event {
+        let event = event.changes(
+            &serde_json::json!({ "status": locked.status, "refund": null }),
+            &serde_json::json!({
+                "status": if fully_refunded { "refunded" } else { "paid" },
+                "refund": {
+                    "amount": amount.to_string(),
+                    "currency": currency.to_ascii_uppercase(),
+                    "status": status,
+                    "gateway_refund_id": gateway_refund_id,
+                },
+            }),
+        );
+        admin_audit::record(&mut *transaction, &event).await?;
     }
     transaction.commit().await?;
 
@@ -1023,6 +1049,7 @@ async fn handle_payment_refunded(
         "refunded",
         refund_id,
         Some(event.timestamp),
+        None,
     )
     .await?;
     Ok(())

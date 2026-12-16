@@ -226,6 +226,7 @@ async fn ship_through_admin_route_then_full_refund_does_not_restock() {
     let (status, _body) = create_fulfillment(
         State(state.clone()),
         Extension(admin()),
+        rcommerce_api::admin_audit::AuditContext::default(),
         axum::extract::Path(order_id),
         Json(CreateFulfillmentRequest {
             carrier: "dhl".to_string(),
@@ -356,6 +357,7 @@ async fn concurrent_fulfillments_opposite_line_order_no_deadlock() {
             create_fulfillment(
                 State(s1),
                 Extension(admin()),
+                rcommerce_api::admin_audit::AuditContext::default(),
                 axum::extract::Path(order1),
                 Json(CreateFulfillmentRequest {
                     carrier: "dhl".to_string(),
@@ -369,6 +371,7 @@ async fn concurrent_fulfillments_opposite_line_order_no_deadlock() {
             create_fulfillment(
                 State(s2),
                 Extension(admin()),
+                rcommerce_api::admin_audit::AuditContext::default(),
                 axum::extract::Path(order2),
                 Json(CreateFulfillmentRequest {
                     carrier: "dhl".to_string(),
@@ -563,6 +566,7 @@ async fn refund_races_fulfilment_shared_products_no_deadlock() {
                 create_fulfillment(
                     State(s2),
                     Extension(admin()),
+                    rcommerce_api::admin_audit::AuditContext::default(),
                     axum::extract::Path(fo),
                     Json(CreateFulfillmentRequest {
                         carrier: "dhl".to_string(),
@@ -741,6 +745,7 @@ async fn refund_races_fulfilment_same_product_null_variant_no_deadlock() {
             create_fulfillment(
                 State(s2),
                 Extension(admin()),
+                rcommerce_api::admin_audit::AuditContext::default(),
                 axum::extract::Path(fo),
                 Json(CreateFulfillmentRequest {
                     carrier: "dhl".to_string(),

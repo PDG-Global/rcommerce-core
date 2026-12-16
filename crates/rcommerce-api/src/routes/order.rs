@@ -8,10 +8,12 @@ use axum::{
 use rust_decimal::Decimal;
 
 use rcommerce_core::order::OrderStatus as LifecycleOrderStatus;
+use rcommerce_core::services::admin_audit::{self, AuditAction, AuditEvent};
 use rcommerce_core::Error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::admin_audit::{record_best_effort, record_or_fail, AuditContext};
 use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use axum::Extension;
@@ -296,6 +298,7 @@ pub async fn list_orders(
 pub async fn get_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OrderResponse>, (StatusCode, Json<serde_json::Value>)> {
     let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
@@ -406,6 +409,15 @@ pub async fn get_order(
         )
     })?;
 
+    // Admin detail views are audited; a failed insert is logged and the order
+    // is still served (see admin_audit::record_best_effort).
+    if auth.is_admin() {
+        let event = audit
+            .admin_event(&auth, AuditAction::OrderViewed)
+            .entity("order", order.id);
+        record_best_effort(state.db.pool(), &event).await;
+    }
+
     Ok(Json(OrderResponse {
         id: order.id,
         order_number: order.order_number,
@@ -507,6 +519,7 @@ pub struct CancelOrderRequest {
 pub async fn cancel_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<CancelOrderRequest>,
 ) -> Result<Json<OrderResponse>, Error> {
@@ -540,6 +553,20 @@ pub async fn cancel_order(
             super::email_helpers::build_order_cancelled_notification(&order, payment_captured);
         super::email_helpers::spawn_send(&state, notification, "order-cancelled email");
     }
+    // The cancellation spans several writes and a gateway call (no single
+    // transaction to join), so the row is written right after it; a failed
+    // insert fails the request. Customers cancelling their own orders are not
+    // admin activity and are not logged.
+    if auth.is_admin() {
+        let event = audit
+            .admin_event(&auth, AuditAction::OrderCancelled)
+            .entity("order", id)
+            .changes(
+                &order_status_snapshot(&order_before),
+                &order_status_snapshot(&order),
+            );
+        record_or_fail(state.db.pool(), &event).await?;
+    }
     Ok(Json(build_order_response(&state, order).await?))
 }
 
@@ -558,6 +585,7 @@ pub struct RefundOrderRequest {
 pub async fn refund_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<RefundOrderRequest>,
 ) -> Result<Json<OrderResponse>, Error> {
@@ -587,6 +615,20 @@ pub async fn refund_order(
     if !order.customer_email.is_empty() {
         super::email_helpers::send_order_refunded_email(&state, id, refund_amount).await;
     }
+    // Gateway call plus several writes, no single transaction: recorded right
+    // after, and a failed insert fails the request.
+    let mut before = order_status_snapshot(&order_before);
+    before["refund"] = serde_json::Value::Null;
+    let mut after = order_status_snapshot(&order);
+    after["refund"] = serde_json::json!({
+        "amount": refund_amount.to_string(),
+        "currency": order_before.currency.to_string(),
+    });
+    let event = audit
+        .admin_event(&auth, AuditAction::OrderRefunded)
+        .entity("order", id)
+        .changes(&before, &after);
+    record_or_fail(state.db.pool(), &event).await?;
     Ok(Json(build_order_response(&state, order).await?))
 }
 
@@ -600,6 +642,7 @@ pub struct CreateFulfillmentRequest {
 pub async fn create_fulfillment(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<CreateFulfillmentRequest>,
 ) -> Result<(StatusCode, Json<OrderResponse>), Error> {
@@ -612,7 +655,18 @@ pub async fn create_fulfillment(
     let tracking_number = validate_tracking_number(&request.tracking_number)?;
     let tracking_url = carrier_tracking_url(carrier, &tracking_number);
 
-    persist_manual_fulfillment(&state, id, carrier, &tracking_number, &tracking_url).await?;
+    let audit_event = audit
+        .admin_event(&auth, AuditAction::FulfillmentCreated)
+        .entity("order", id);
+    persist_manual_fulfillment(
+        &state,
+        id,
+        carrier,
+        &tracking_number,
+        &tracking_url,
+        audit_event,
+    )
+    .await?;
     super::email_helpers::send_order_shipped_email(
         &state,
         id,
@@ -629,12 +683,15 @@ pub async fn create_fulfillment(
     ))
 }
 
+/// `audit_event` is recorded in the same transaction as the fulfillment, so a
+/// committed shipment always has its audit row.
 async fn persist_manual_fulfillment(
     state: &AppState,
     order_id: Uuid,
     carrier: &str,
     tracking_number: &str,
     tracking_url: &str,
+    audit_event: AuditEvent,
 ) -> Result<(), Error> {
     let mut tx = state.db.pool().begin().await?;
     let order = sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(format!(
@@ -716,6 +773,22 @@ async fn persist_manual_fulfillment(
             .await?;
     }
 
+    let audit_event = audit_event.changes(
+        &serde_json::json!({
+            "fulfillment_status": order.fulfillment_status.as_label(),
+            "fulfillment": null,
+        }),
+        &serde_json::json!({
+            "fulfillment_status": "shipped",
+            "fulfillment": {
+                "id": fulfillment_id,
+                "carrier": carrier,
+                "tracking_number": tracking_number,
+            },
+        }),
+    );
+    admin_audit::record(&mut *tx, &audit_event).await?;
+
     tx.commit().await?;
     Ok(())
 }
@@ -793,6 +866,7 @@ pub struct UpdateOrderStatusRequest {
 pub async fn update_order_status(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateOrderStatusRequest>,
 ) -> Result<Json<OrderResponse>, Error> {
@@ -829,8 +903,26 @@ pub async fn update_order_status(
         .update_order_status(id, new_status)
         .await?;
 
-    let order = fetch_order(&state, id).await?;
-    Ok(Json(build_order_response(&state, order).await?))
+    let order_after = fetch_order(&state, id).await?;
+    // The service updates through the pool (no transaction to join), so the
+    // row is written right after; a failed insert fails the request.
+    let event = audit
+        .admin_event(&auth, AuditAction::OrderStatusChanged)
+        .entity("order", id)
+        .changes(
+            &serde_json::json!({ "status": order.status.as_label() }),
+            &serde_json::json!({ "status": order_after.status.as_label() }),
+        );
+    record_or_fail(state.db.pool(), &event).await?;
+    Ok(Json(build_order_response(&state, order_after).await?))
+}
+
+/// The order fields cancel and refund change, for the audit log's before/after
+fn order_status_snapshot(order: &rcommerce_core::models::Order) -> serde_json::Value {
+    serde_json::json!({
+        "status": order.status.as_label(),
+        "payment_status": order.payment_status.as_label(),
+    })
 }
 
 /// Fetch an order by id (models::Order shape used by the response builders)

@@ -1,3 +1,4 @@
+pub mod admin_audit;
 pub mod api_key_scopes;
 pub mod auth_service;
 pub mod auth_session;
@@ -16,6 +17,7 @@ pub mod review_service;
 pub mod statistics_service;
 pub mod subscription_service;
 
+pub use admin_audit::{AuditAction, AuditActor, AuditEvent};
 pub use api_key_scopes::{presets as scope_presets, Action, Resource, Scope, ScopeChecker};
 pub use auth_service::ApiKey;
 pub use auth_service::AuthService;
