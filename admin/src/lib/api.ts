@@ -9,7 +9,7 @@ import { customerName } from './format';
 
 export const STUB = import.meta.env.PUBLIC_ADMIN_STUB === '1';
 const BASE = (import.meta.env.PUBLIC_API_BASE ?? '').replace(/\/$/, '');
-const NOT_READY = 'admin session API not available yet';
+const NOT_READY = 'two-step sign-in is not available yet';
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -38,50 +38,69 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     } catch { /* keep default */ }
     throw new ApiError(res.status, msg);
   }
+  if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
-// ---- session and 2FA: these wait on the API's admin-session work ----
+// ---- session: /api/v1/admin/session, an HttpOnly cookie set by the API ----
 
-/** TODO: waits on the API's admin-session work. */
+interface SessionInfo {
+  admin: { id: string; email: string; name: string };
+  has_second_factor: boolean;
+  second_factor_verified: boolean;
+  idle_expires_at: string;
+  absolute_expires_at: string;
+}
+const STORE = import.meta.env.PUBLIC_STORE_NAME || '';
+const toSession = (i: SessionInfo): Session => ({ email: i.admin.email, store: STORE, twoFactor: i.has_second_factor });
+
 export async function getSession(): Promise<Session | null> {
   if (STUB) return stub.stubSession();
-  throw new Error(NOT_READY);
+  try {
+    return toSession(await request<SessionInfo>('GET', '/api/v1/admin/session'));
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 401) return null;
+    throw e;
+  }
 }
-/** TODO: waits on the API's admin-session work. */
 export async function signIn(email: string, password: string): Promise<SignInResult> {
   if (STUB) return stub.stubSignIn(email, password);
-  throw new Error(NOT_READY);
+  const r = await request<{ state: string; session?: SessionInfo }>('POST', '/api/v1/admin/session', { email, password });
+  // "code_required" arrives with the 2FA change. Offering set-up waits on it too.
+  return { needsCode: r.state === 'code_required', offerEnrol: false };
 }
-/** TODO: waits on the API's admin-session work. */
+
+// ---- 2FA and re-confirm: these wait on the API's 2FA change ----
+
+/** TODO: waits on the API's 2FA change. */
 export async function verifyCode(code: string): Promise<void> {
   if (STUB) return stub.stubVerifyCode(code);
   throw new Error(NOT_READY);
 }
-/** TODO: waits on the API's admin-session work. */
+/** TODO: waits on the API's 2FA change. */
 export async function enrolStart(): Promise<EnrolStart> {
   if (STUB) return stub.stubEnrolStart();
   throw new Error(NOT_READY);
 }
-/** TODO: waits on the API's admin-session work. Resolves with the recovery codes. */
+/** TODO: waits on the API's 2FA change. Resolves with the recovery codes. */
 export async function enrolConfirm(code: string): Promise<string[]> {
   if (STUB) return stub.stubEnrolConfirm(code);
   throw new Error(NOT_READY);
 }
-/** TODO: waits on the API's admin-session work. Fresh code or password before money moves. */
+/** TODO: waits on the API's 2FA change. Fresh code or password before money moves. */
 export async function reconfirm(r: Reconfirm): Promise<void> {
   if (STUB) return stub.stubReconfirm(r);
   throw new Error(NOT_READY);
 }
-/** TODO: waits on the API's admin-session work. Must end the session on the server. */
+/** Ends the session on the server, which also clears the cookie. */
 export async function signOut(): Promise<void> {
   if (STUB) return stub.stubSignOut();
-  throw new Error(NOT_READY);
+  await request('DELETE', '/api/v1/admin/session');
 }
-/** TODO: waits on the API's admin-session work. "Stay signed in" inside the session cap. */
+/** "Stay signed in": moves the idle expiry forward, never past the absolute one. */
 export async function keepAlive(): Promise<void> {
   if (STUB) return;
-  throw new Error(NOT_READY);
+  await request('POST', '/api/v1/admin/session/keepalive');
 }
 
 // ---- orders ----

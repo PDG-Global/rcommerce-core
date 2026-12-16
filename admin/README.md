@@ -4,13 +4,15 @@ An optional browser admin for rCommerce: view orders and customers, and take the
 
 It is off unless a store deploys it. When deployed, it lives on its own address (`admin.<store>`), separate from the shop, and talks to the same API over the same origin with a session cookie. Nothing is stored in `localStorage` or `sessionStorage`, and no tokens are read in JavaScript.
 
+Deploying it: serve the built `dist/` on the admin host and route `/api/` on that same host to the API, so every call is same-origin. Never serve the admin on the storefront's origin. On the API, set `admin.origin` to the admin host's exact origin (scheme, host and port). The API refuses admin cookie sessions from any other origin, and with it unset admin sign-in is off. A storefront may stay in `allowed_origins` for its own cross-origin calls.
+
 Two-step sign-in is optional. Accounts without it see a banner on every page and get shorter sessions. Refunds, cancel-with-refund and "Confirm without payment" ask again for a 6-digit code, or the password if there is no authenticator.
 
 Built with Astro (static output), TypeScript and plain CSS. No React, no Tailwind. Fonts are self-hosted through `@fontsource`.
 
 ## Run it with made-up data
 
-The admin session endpoints (sign-in, 2FA, re-confirm, sign-out) do not exist in the API yet. Until they do, a stub mode serves example data from `src/lib/stub.ts`.
+Sign-in, sign-out and session keep-alive use the API's `/api/v1/admin/session` endpoints (an HttpOnly cookie). Two-step sign-in and the re-confirm before money moves (refunds, paid cancels, confirm without payment) wait on the API's 2FA change; until then those actions fail with "two-step sign-in is not available yet". A stub mode serves example data from `src/lib/stub.ts`.
 
 ```sh
 cd admin
@@ -27,7 +29,7 @@ npm run build      # astro check && astro build, output in dist/
 npm run preview
 ```
 
-A normal build has stub mode off, so the session functions in `src/lib/api.ts` throw "admin session API not available yet". To build a demo, run `PUBLIC_ADMIN_STUB=1 npm run build`.
+A normal build has stub mode off and talks to the API. To build a demo, run `PUBLIC_ADMIN_STUB=1 npm run build`.
 
 ## Settings
 
