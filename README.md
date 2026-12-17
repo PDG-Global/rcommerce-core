@@ -405,9 +405,9 @@ Quick start:
 
 ## License
 
-R Commerce is dual-licensed. The source code in this public repository is available under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+R Commerce is dual-licensed. The source code in this public repository is available under the **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)**.
 
-- **[AGPL-3.0](LICENSE)** - Free for open source and non-commercial use
+- **[AGPL-3.0-or-later](LICENSE)** - For any use, including commercial, provided you meet its terms
 - **[Commercial License](https://rcommerce.app/licensing)** - For proprietary use, premium support, and white-label rights
 
 See [LICENSE.md](LICENSE.md) for details.
@@ -416,8 +416,8 @@ See [LICENSE.md](LICENSE.md) for details.
 
 | Use Case | License Required |
 |----------|-----------------|
-| Personal projects | AGPL-3.0 (free) |
-| Open source SaaS | AGPL-3.0 (free) |
+| Personal projects | AGPL-3.0-or-later (free) |
+| Open source SaaS | AGPL-3.0-or-later (free) |
 | Commercial SaaS with modifications kept private | Commercial License |
 | Enterprise with premium support | Commercial License |
 | White-label/OEM | Commercial License |
