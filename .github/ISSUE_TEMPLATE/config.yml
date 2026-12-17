@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/PDG-Global/rcommerce-core/security/advisories/new
+    about: Report a vulnerability privately — do not file a public issue. See SECURITY.md.
+  - name: Security policy
+    url: https://github.com/PDG-Global/rcommerce-core/blob/main/SECURITY.md
+    about: Our security policy and what the server can and cannot see.
