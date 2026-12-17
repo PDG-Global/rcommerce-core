@@ -20,14 +20,13 @@ Email: legal@rcommerce.app
 
 This software is dual-licensed:
 
-1. **GNU Affero General Public License v3.0 (AGPL-3.0)**
-   - For non-commercial and open source use
-   - See LICENSE-AGPL for full terms
+1. **GNU Affero General Public License, version 3 or (at your option) any later version (AGPL-3.0-or-later)**
+   - For any use, including commercial, provided you meet its terms
+   - See LICENSE for full terms
 
 2. **Commercial License**
    - For proprietary and commercial use
-   - See LICENSE-COMMERCIAL for full terms
-   - Contact licensing@rcommerce.app for pricing
+   - For licensing inquiries, contact licensing@rcommerce.app
 
 ### Third-Party Components
 
