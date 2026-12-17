@@ -207,6 +207,15 @@ document lists the third-party software included in or used by R Commerce.
 
 ---
 
+## Vendored Components
+
+### mmapio
+- **License**: MIT/Apache-2.0 dual license
+- **Copyright**: Dan Burkert (2015), per the vendored LICENSE-MIT
+- **Repository**: https://github.com/henrylee2cn/mmapio
+- **Note**: vendored at `vendor/mmapio/` (version 0.9.1) with local build fixes;
+  its LICENSE-MIT and LICENSE-APACHE files are included there
+
 ## Full License Texts
 
 Full texts of the licenses mentioned above can be found at:
