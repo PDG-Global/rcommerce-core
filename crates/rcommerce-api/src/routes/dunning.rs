@@ -87,7 +87,7 @@ async fn admin_process_dunning(
 async fn admin_list_pending_retries(
     State(state): State<AppState>,
     Query(query): Query<ListRetriesQuery>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, rcommerce_core::Error> {
     let dunning_service = DunningService::with_config(
         (*state.subscription_repository).clone(),
         state.subscription_service.config().clone(),
@@ -95,11 +95,11 @@ async fn admin_list_pending_retries(
 
     match dunning_service.get_pending_retries().await {
         Ok(invoices) => {
-            let page = query.page.unwrap_or(1);
-            let per_page = query.per_page.unwrap_or(20).min(100);
+            let (page, per_page, offset) =
+                crate::routes::checked_pagination(query.page, query.per_page, 20, 100)?;
 
             let total: i64 = invoices.len() as i64;
-            let start = ((page - 1) * per_page) as usize;
+            let start = offset as usize;
             let _end = (start + per_page as usize).min(invoices.len());
 
             let paginated: Vec<_> = invoices
@@ -120,7 +120,9 @@ async fn admin_list_pending_retries(
         }
         Err(e) => {
             tracing::error!("Failed to list pending retries: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(rcommerce_core::Error::internal(
+                "Failed to list pending retries",
+            ))
         }
     }
 }

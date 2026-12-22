@@ -111,9 +111,8 @@ pub async fn list_webhooks(
 ) -> Result<Json<Vec<WebhookResponse>>, Error> {
     let pool = state.db.pool();
 
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * per_page;
+    let (page, per_page, offset) =
+        crate::routes::checked_pagination(query.page, query.per_page, 20, 100)?;
 
     let rows = sqlx::query(
         "SELECT id, name, url, events, is_active, last_triggered_at, created_at FROM webhooks ORDER BY created_at DESC LIMIT $1 OFFSET $2"
@@ -635,9 +634,8 @@ pub async fn get_webhook_deliveries(
 ) -> Result<Json<Vec<WebhookDeliveryResponse>>, Error> {
     let pool = state.db.pool();
 
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * per_page;
+    let (page, per_page, offset) =
+        crate::routes::checked_pagination(query.page, query.per_page, 20, 100)?;
 
     let rows = sqlx::query(
         r#"

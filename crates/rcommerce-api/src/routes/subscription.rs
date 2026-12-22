@@ -41,6 +41,7 @@ use rcommerce_core::models::{
     UpdateSubscriptionRequest,
 };
 use rcommerce_core::repository::SubscriptionRepository;
+use rcommerce_core::Error;
 
 /// Query parameters for listing subscriptions
 #[derive(Debug, Deserialize)]
@@ -129,7 +130,7 @@ async fn list_my_subscriptions(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
     Query(query): Query<ListSubscriptionsQuery>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, Error> {
     // Get customer_id from authenticated user
     let customer_id = auth.customer_id;
 
@@ -139,8 +140,8 @@ async fn list_my_subscriptions(
         ..Default::default()
     };
 
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
+    let (page, per_page, _offset) =
+        crate::routes::checked_pagination(query.page, query.per_page, 20, 100)?;
 
     match state
         .subscription_service
@@ -158,7 +159,7 @@ async fn list_my_subscriptions(
         }))),
         Err(e) => {
             tracing::error!("Failed to list subscriptions: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(Error::internal("Failed to list subscriptions"))
         }
     }
 }
@@ -449,14 +450,14 @@ async fn get_subscription_invoices(
 async fn admin_list_subscriptions(
     State(state): State<AppState>,
     Query(query): Query<ListSubscriptionsQuery>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, Error> {
     let filter = SubscriptionFilter {
         status: query.status,
         ..Default::default()
     };
 
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
+    let (page, per_page, _offset) =
+        crate::routes::checked_pagination(query.page, query.per_page, 20, 100)?;
 
     match state
         .subscription_service
@@ -474,7 +475,7 @@ async fn admin_list_subscriptions(
         }))),
         Err(e) => {
             tracing::error!("Failed to list subscriptions: {}", e);
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(Error::internal("Failed to list subscriptions"))
         }
     }
 }
