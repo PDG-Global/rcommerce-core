@@ -39,6 +39,33 @@ pub mod subscription;
 pub mod webhook;
 pub mod woocommerce;
 
+/// Out-of-range pagination guard shared by the list endpoints (#181):
+/// `page` and `per_page` must be at least 1, `per_page` above
+/// `max_per_page` clamps (the long-standing tolerant behavior), and the
+/// resulting offset must not overflow. Errors are 400s that name the
+/// parameter — the same answer the order and customer lists give (#98/#165).
+pub(crate) fn checked_pagination(
+    page: Option<i64>,
+    per_page: Option<i64>,
+    default_per_page: i64,
+    max_per_page: i64,
+) -> Result<(i64, i64, i64), rcommerce_core::Error> {
+    let page = page.unwrap_or(1);
+    if page < 1 {
+        return Err(rcommerce_core::Error::validation("page must be at least 1"));
+    }
+    let per_page = per_page.unwrap_or(default_per_page).min(max_per_page);
+    if per_page < 1 {
+        return Err(rcommerce_core::Error::validation(
+            "per_page must be at least 1",
+        ));
+    }
+    let offset = (page - 1)
+        .checked_mul(per_page)
+        .ok_or_else(|| rcommerce_core::Error::validation("page is too large"))?;
+    Ok((page, per_page, offset))
+}
+
 /// Phone numbers are mandatory on all newly written addresses (account
 /// addresses and checkout shipping/billing addresses). The DB column stays
 /// nullable for legacy/imported rows; this is enforced at the API boundary.
@@ -116,6 +143,69 @@ pub fn woocommerce_error(status: u16, code: &str, message: &str) -> axum::respon
             serde_json::to_string(&body).unwrap_or_default(),
         ))
         .unwrap()
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    //! The out-of-range guard every list endpoint shares (#181): below-1
+    //! values and overflowing offsets are 400s that name the parameter,
+    //! like the order and customer lists (#98/#165); per_page above the
+    //! cap keeps the long-standing silent clamp.
+    use super::checked_pagination;
+
+    #[test]
+    fn defaults_when_absent() {
+        let (page, per_page, offset) = checked_pagination(None, None, 20, 100).unwrap();
+        assert_eq!((page, per_page, offset), (1, 20, 0));
+    }
+
+    #[test]
+    fn page_zero_is_rejected_and_names_page() {
+        let err = checked_pagination(Some(0), None, 20, 100).unwrap_err();
+        assert!(err.to_string().contains("page"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn negative_page_is_rejected() {
+        assert!(checked_pagination(Some(-3), None, 20, 100).is_err());
+    }
+
+    #[test]
+    fn zero_and_negative_per_page_are_rejected_and_name_per_page() {
+        for bad in [0, -1] {
+            let err = checked_pagination(None, Some(bad), 20, 100).unwrap_err();
+            assert!(err.to_string().contains("per_page"), "unexpected: {err}");
+        }
+    }
+
+    #[test]
+    fn per_page_above_the_cap_clamps() {
+        let (_p, per_page, _o) = checked_pagination(None, Some(500), 20, 100).unwrap();
+        assert_eq!(per_page, 100);
+    }
+
+    #[test]
+    fn overflowing_offset_is_rejected_as_page_too_large() {
+        // The reporter's cases: i64::MAX and 2^58+1 with per_page 64 both
+        // wrapped to a negative or zero offset in a release build.
+        for page in [i64::MAX, (1i64 << 58) + 1] {
+            let err = checked_pagination(Some(page), Some(64), 20, 100).unwrap_err();
+            assert!(
+                err.to_string().contains("page is too large"),
+                "unexpected: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn largest_valid_page_still_works() {
+        // (page - 1) * per_page must fit: page * 100 <= i64::MAX
+        let page = i64::MAX / 100;
+        let (p, per_page, offset) = checked_pagination(Some(page), Some(100), 20, 100).unwrap();
+        assert_eq!(p, page);
+        assert_eq!(per_page, 100);
+        assert_eq!(offset, (page - 1) * 100);
+    }
 }
 
 #[cfg(test)]

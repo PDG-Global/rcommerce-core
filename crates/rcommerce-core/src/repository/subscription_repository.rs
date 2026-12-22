@@ -280,7 +280,14 @@ impl SubscriptionRepository for PostgresSubscriptionRepository {
         page: i64,
         per_page: i64,
     ) -> Result<Vec<Subscription>> {
-        let offset = (page - 1) * per_page;
+        // Routes guard pagination before calling (#181), but a future caller
+        // must not be able to wrap this offset — fail instead of computing
+        // a wrapped or negative OFFSET.
+        let offset = page
+            .checked_sub(1)
+            .and_then(|p| p.checked_mul(per_page))
+            .filter(|o| *o >= 0)
+            .ok_or_else(|| Error::validation("page is out of range"))?;
 
         let mut query = QueryBuilder::new("SELECT * FROM subscriptions WHERE 1=1");
         push_filter(&mut query, filter);

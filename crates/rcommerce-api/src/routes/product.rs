@@ -35,6 +35,7 @@ use rcommerce_core::models::{
 use rcommerce_core::repository::{CategoryRepository, PostgresCategoryRepository};
 use rcommerce_core::services::product_service::ProductList;
 use rcommerce_core::services::{PaginationInfo, PaginationParams};
+use rcommerce_core::Error;
 
 /// List products from database
 pub async fn list_products(
@@ -44,26 +45,34 @@ pub async fn list_products(
     // this route without it. Admins keep exact counts in the listing, like
     // the detail view; everyone else gets the in-stock flag only.
     auth: Option<Extension<Option<JwtAuth>>>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, Error> {
     let is_admin = cost_price_visible(auth.and_then(|Extension(auth)| auth).as_ref());
     let category_filter = if let Some(category_slug) = params.category.as_deref() {
         let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
         match cat_repo.get_by_slug(category_slug).await {
             Ok(Some(cat)) => Some(cat.id),
-            Ok(None) => return Json(empty_product_list()),
+            Ok(None) => return Ok(Json(empty_product_list())),
             Err(e) => {
                 tracing::error!("Failed to lookup category {}: {}", category_slug, e);
-                return Json(empty_product_list());
+                return Ok(Json(empty_product_list()));
             }
         }
     } else {
         None
     };
 
-    let pagination = PaginationParams {
-        page: params.page.filter(|p| *p >= 1).unwrap_or(1),
-        per_page: params.per_page.unwrap_or(20).clamp(1, 100),
-    };
+    // Storefront compatibility: page < 1 keeps its long-standing tolerant
+    // page-1 fallback here, and per_page < 1 keeps its old clamp to 1
+    // (every other list 400s). The guard still applies to offset overflow.
+    // Making products consistent with the 400 answer is a storefront-facing
+    // change parked for Jeremy.
+    let (page, per_page, _offset) = crate::routes::checked_pagination(
+        params.page.filter(|p| *p >= 1),
+        params.per_page.map(|n| n.max(1)),
+        20,
+        100,
+    )?;
+    let pagination = PaginationParams { page, per_page };
     let filter = rcommerce_core::models::ProductFilter {
         status: Some(rcommerce_core::models::ProductStatus::Active),
         category_id: category_filter,
@@ -83,13 +92,13 @@ pub async fn list_products(
         Ok(list) => list,
         Err(e) => {
             tracing::error!("Failed to list products: {}", e);
-            return Json(empty_product_list());
+            return Ok(Json(empty_product_list()));
         }
     };
 
     let cards = ProductCards::load(&state, &product_list.products, is_admin).await;
     let products = cards.into_cards(product_list.products);
-    Json(product_list_json(products, &product_list.pagination))
+    Ok(Json(product_list_json(products, &product_list.pagination)))
 }
 
 /// Response of a product listing
