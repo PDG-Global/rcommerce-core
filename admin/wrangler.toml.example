@@ -1,0 +1,18 @@
+# Cloudflare Pages project for a deployed admin host. Copy to
+# `wrangler.toml` (gitignored), set the project name, and run the commands
+# from this directory (`admin/`), where `dist/` and `functions/` are
+# siblings:
+#
+#   npm run build
+#   npx wrangler pages secret put API_ORIGIN --project-name <name>
+#       # the store API's https origin, scheme and host only, e.g.
+#       # https://api.example.com — what functions/api/[[path]].js
+#       # forwards /api/ to
+#   npx wrangler pages deploy --branch main
+#
+# A deploy from this layout uploads the static build and a Functions bundle
+# carrying the /api/ proxy. The project's custom domain is then the admin
+# host whose exact origin the API's `admin.origin` setting takes.
+name = "your-admin-project"
+pages_build_output_dir = "dist"
+compatibility_date = "2025-06-01"
