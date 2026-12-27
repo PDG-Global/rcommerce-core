@@ -1830,8 +1830,6 @@ impl OrderService {
         })
     }
 
-    /// Refund (or void) the most recent paid/authorized payment recorded for an
-    /// order, using the gateway transaction id stored on the payment record.
     /// Cancel the order's in-flight payment intent at the gateway. Used when
     /// an order is cancelled while its money is still moving (e.g. the
     /// customer is mid-3-D Secure): the intent must not complete after the
@@ -1875,6 +1873,8 @@ impl OrderService {
         Ok(true)
     }
 
+    /// Refund (or void) the most recent paid/authorized payment recorded for an
+    /// order, using the gateway transaction id stored on the payment record.
     async fn process_refund(
         &self,
         order_id: Uuid,

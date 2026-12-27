@@ -672,32 +672,6 @@ impl InventoryService {
         Ok(changed)
     }
 
-    /// Helper: Get available stock for a product/variant at a location.
-    ///
-    /// Sums across matching rows (legacy databases may hold duplicate rows per
-    /// key) and filters by variant so a variant purchase is never validated
-    /// against another variant's stock.
-    async fn get_available_stock(
-        &self,
-        product_id: uuid::Uuid,
-        location_id: uuid::Uuid,
-        variant_id: Option<uuid::Uuid>,
-    ) -> Result<i32> {
-        let available: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(available_quantity), 0) FROM inventory_levels \
-             WHERE product_id = $1 AND location_id = $2 \
-             AND variant_id IS NOT DISTINCT FROM $3 \
-             FOR UPDATE",
-        )
-        .bind(product_id)
-        .bind(location_id)
-        .bind(variant_id)
-        .fetch_one(self.db.pool())
-        .await?;
-
-        Ok(i32::try_from(available).unwrap_or(i32::MAX))
-    }
-
     /// Get available stock for a product (optionally a specific variant) across all locations.
     pub async fn get_available_stock_for_product(
         &self,
