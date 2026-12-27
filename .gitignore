@@ -63,6 +63,11 @@ storefront/dist/
 storefront/.env.cloudflare
 storefront/wrangler.toml
 
+# Admin deploy config (real project names live only on the deploying side;
+# wrangler.toml.example is the tracked template)
+admin/wrangler.toml
+admin/.wrangler/
+
 # Wrangler local state
 .wrangler/
 storefront/.wrangler/
