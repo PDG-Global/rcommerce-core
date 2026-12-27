@@ -411,74 +411,23 @@ impl AgnosticPaymentGateway for WeChatPayAgnosticGateway {
 
     async fn handle_webhook(
         &self,
-        payload: &[u8],
-        headers: &[(String, String)],
+        _payload: &[u8],
+        _headers: &[(String, String)],
     ) -> Result<WebhookEvent> {
-        // Extract signature from headers
-        let signature = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Wechatpay-Signature"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-
-        let timestamp = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Wechatpay-Timestamp"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-
-        let nonce = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Wechatpay-Nonce"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-
-        let serial = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("Wechatpay-Serial"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-
-        // Verify webhook signature using RSA
-        // The signature is: BASE64(RSA-SHA256(timestamp + nonce + body))
-        let _message = format!(
-            "{}\n{}\n{}",
-            timestamp,
-            nonce,
-            String::from_utf8_lossy(payload)
-        );
-
-        // For now, we accept the webhook (proper verification requires fetching the WeChat Pay public key)
-        // TODO: Implement full RSA signature verification with WeChat Pay public key
-        let _ = (signature, serial); // Acknowledge these are used for verification
-
-        let notification: WeChatPayNotification = serde_json::from_slice(payload).map_err(|e| {
-            crate::Error::validation(format!("Invalid WeChat Pay webhook payload: {}", e))
-        })?;
-
-        let event_type = match notification.event_type.as_str() {
-            "TRANSACTION.SUCCESS" => WebhookEventType::PaymentSucceeded,
-            "TRANSACTION.FAIL" => WebhookEventType::PaymentFailed,
-            "REFUND.SUCCESS" => WebhookEventType::PaymentRefunded,
-            "REFUND.ABNORMAL" => WebhookEventType::PaymentFailed,
-            "REFUND.CLOSED" => WebhookEventType::PaymentFailed,
-            _ => {
-                return Err(crate::Error::validation(
-                    "Unsupported WeChat Pay webhook event type",
-                ))
-            }
-        };
-
-        let payment_id = notification.out_trade_no.clone();
-        let transaction_id = notification.transaction_id.clone();
-
-        Ok(WebhookEvent {
-            event_type,
-            payment_id,
-            transaction_id,
-            data: serde_json::json!(notification),
-            timestamp: chrono::Utc::now(),
-        })
+        // Every message is refused until real verification exists. WeChat
+        // Pay v3 webhooks are verified with the platform certificate (or the
+        // public key downloaded from `/v3/certificates`): the
+        // `Wechatpay-Signature` header is BASE64(RSA-SHA256(timestamp +
+        // "\n" + nonce + "\n" + body)) verified against that key, with the
+        // certificate serial in `Wechatpay-Serial`. That check is not
+        // implemented here (an earlier revision parsed the headers and let
+        // everything through), and an unverified "TRANSACTION.SUCCESS" or
+        // "REFUND.SUCCESS" would mark payments paid or refunded on anyone's
+        // word. Refusing is the safe state; the day WeChat payments are
+        // actually created, verification lands with the handler.
+        Err(crate::Error::validation(
+            "WeChat Pay webhooks are refused: signature verification is not implemented",
+        ))
     }
 
     async fn tokenize_payment_method(
@@ -554,21 +503,61 @@ struct WeChatPayRefundResponse {
     create_time: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct WeChatPayNotification {
-    id: String,
-    create_time: String,
-    event_type: String,
-    out_trade_no: String,
-    transaction_id: Option<String>,
-    trade_state: Option<String>,
-    #[serde(flatten)]
-    _extra: std::collections::HashMap<String, serde_json::Value>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every webhook is refused while verification is unimplemented: an
+    /// unsigned "paid" event must never reach the payment state machine.
+    #[tokio::test]
+    async fn test_wechatpay_webhook_refused_without_verification() {
+        let gateway = WeChatPayAgnosticGateway::new(
+            "1234567890".to_string(),
+            "api_key".to_string(),
+            "wx1234567890".to_string(),
+            "serial_no".to_string(),
+            "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----".to_string(),
+            true,
+        );
+        let payload = serde_json::json!({
+            "id": "evt-1",
+            "create_time": "2026-01-01T00:00:00+08:00",
+            "event_type": "TRANSACTION.SUCCESS",
+            "out_trade_no": "pay-1",
+            "transaction_id": "wx-1",
+            "trade_state": "SUCCESS",
+        });
+        let headers = vec![
+            ("Wechatpay-Signature".to_string(), "Zm9yZ2Vk".to_string()),
+            ("Wechatpay-Timestamp".to_string(), "1767225600".to_string()),
+            ("Wechatpay-Nonce".to_string(), "nonce".to_string()),
+            (
+                "Wechatpay-Serial".to_string(),
+                "5157F09EFDC07F1781C849EC0985B14B4EC4D7F0".to_string(),
+            ),
+        ];
+        let err = gateway
+            .handle_webhook(payload.to_string().as_bytes(), &headers)
+            .await
+            .expect_err("an unsigned paid event must be refused");
+        assert!(
+            err.to_string().contains("refused"),
+            "the refusal should say so: {err}"
+        );
+        // A refund forgery is refused the same way.
+        let refund = serde_json::json!({
+            "id": "evt-2",
+            "create_time": "2026-01-01T00:00:00+08:00",
+            "event_type": "REFUND.SUCCESS",
+            "out_trade_no": "pay-1",
+        });
+        assert!(gateway
+            .handle_webhook(refund.to_string().as_bytes(), &headers)
+            .await
+            .is_err());
+        // And so is a well-formed event with no signature headers at all.
+        assert!(gateway.handle_webhook(b"{}", &[]).await.is_err());
+    }
 
     #[test]
     fn test_wechatpay_agnostic_gateway_creation() {
