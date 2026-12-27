@@ -457,14 +457,6 @@ impl InventoryService {
         // fresh hold was already promised. Holding the lock first makes
         // the update a later statement, which sees every hold that
         // committed while this transaction waited.
-
-        // Lock the level row before the update below. The update's free
-        // check runs under its own statement snapshot: without this lock a
-        // hold that lands (under the level lock) while the update waits
-        // stays invisible to it, and an expired claim could steal a unit a
-        // fresh hold was already promised. Holding the lock first makes
-        // the update a later statement, which sees every hold that
-        // committed while this transaction waited.
         let _locked_level = sqlx::query_scalar::<_, i32>(
             "SELECT available_quantity FROM inventory_levels \
              WHERE product_id = $1 AND location_id = $2 \
