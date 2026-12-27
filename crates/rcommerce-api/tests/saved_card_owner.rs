@@ -438,10 +438,7 @@ async fn creating_a_consent_records_its_owner_hashed() -> anyhow::Result<()> {
     assert_eq!(row.2, "consent");
     assert_ne!(row.1, consent_id, "the raw consent id is never stored");
     assert!(
-        gateway
-            .created()
-            .iter()
-            .any(|(_, id)| *id == consent_id),
+        gateway.created().iter().any(|(_, id)| *id == consent_id),
         "the gateway was asked to create exactly this consent"
     );
     Ok(())
