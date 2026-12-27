@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Admin app: the build keeps a deployed admin host out of search indexes —
+  `robots.txt` disallowing all crawlers, `X-Robots-Tag: noindex, nofollow,
+  noarchive` on every response, and the existing meta robots tag on every
+  page. `admin/functions/api/[[path]].js` is a Cloudflare Pages function that
+  forwards `/api/` on the admin host to the store's API (`API_ORIGIN`, https
+  only, redirects refused), so the session cookie and every call stay
+  same-origin. A plain-node smoke test for the function lives in
+  `admin/tests/proxy.smoke.mjs`.
+
 ## 0.2.5 — 2026-12-17
 
 - Fix the x86_64 FreeBSD build, broken in 0.2.4: the `text_layout` feature
