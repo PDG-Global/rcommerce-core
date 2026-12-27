@@ -205,7 +205,8 @@ pub struct CreateSubscriptionRequest {
     pub notes: Option<String>,
 }
 
-/// Update subscription request
+/// Update subscription request (admin only: status, money fields and the
+/// payment method change what the billing loop does)
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Validate)]
 pub struct UpdateSubscriptionRequest {
     pub status: Option<SubscriptionStatus>,
@@ -215,6 +216,17 @@ pub struct UpdateSubscriptionRequest {
     pub next_billing_at: Option<DateTime<Utc>>,
     pub max_cycles: Option<i32>,
     pub payment_method_id: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Customer subscription update: `notes` and nothing else. Every other
+/// field of [`UpdateSubscriptionRequest`] is admin-only — a customer must
+/// not rewrite what the billing loop charges — and unknown fields are
+/// refused rather than dropped, so a mis-typed or smuggled key is an
+/// error, not a silent no-op.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomerSubscriptionUpdate {
     pub notes: Option<String>,
 }
 

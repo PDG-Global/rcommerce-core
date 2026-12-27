@@ -37,8 +37,8 @@ use crate::middleware::JwtAuth;
 use crate::state::AppState;
 use rcommerce_core::db::{job_names, run_exclusive};
 use rcommerce_core::models::{
-    CancelSubscriptionRequest, CreateSubscriptionRequest, SubscriptionFilter, SubscriptionStatus,
-    UpdateSubscriptionRequest,
+    CancelSubscriptionRequest, CreateSubscriptionRequest, CustomerSubscriptionUpdate,
+    SubscriptionFilter, SubscriptionStatus, UpdateSubscriptionRequest,
 };
 use rcommerce_core::repository::SubscriptionRepository;
 use rcommerce_core::Error;
@@ -339,14 +339,24 @@ async fn get_subscription(
     })))
 }
 
-/// Update subscription (owner or admin only)
+/// Update subscription (owner or admin only, field-split by role)
+///
+/// The full update DTO is admin-only: status, amount, next_billing_at and
+/// payment_method_id all change what the billing loop does, so a customer
+/// must not rewrite them. The owner's path carries `notes` and nothing
+/// else; any other key is refused 403.
 async fn update_subscription(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
     Path(id): Path<Uuid>,
-    Json(request): Json<UpdateSubscriptionRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     owned_subscription(&state, &auth, id).await?;
+    let request = if auth.is_admin() {
+        serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        customer_update(&body)?
+    };
     match state
         .subscription_service
         .update_subscription(id, request)
@@ -361,6 +371,23 @@ async fn update_subscription(
             Err(StatusCode::BAD_REQUEST)
         }
     }
+}
+
+/// The owner's share of the update: `notes`, refused 403 for any other
+/// key (it would be an admin-only field), 400 for a malformed body.
+fn customer_update(body: &serde_json::Value) -> Result<UpdateSubscriptionRequest, StatusCode> {
+    let obj = body.as_object().ok_or(StatusCode::BAD_REQUEST)?;
+    if obj.keys().any(|k| k != "notes") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // deny_unknown_fields: the key check above and the parser agree the
+    // customer body is exactly {notes}.
+    let update: CustomerSubscriptionUpdate =
+        serde_json::from_value(body.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(UpdateSubscriptionRequest {
+        notes: update.notes,
+        ..Default::default()
+    })
 }
 
 /// Cancel subscription (owner or admin only)

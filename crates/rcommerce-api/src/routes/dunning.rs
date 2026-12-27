@@ -389,23 +389,27 @@ async fn admin_process_recovery(
     }
 }
 
-/// Reset dunning state for a subscription (owner or admin only; after a
-/// payment method update)
+/// Reset dunning state for a subscription (admin only)
 ///
 /// POST /api/v1/subscriptions/:id/reset-dunning
+///
+/// Admin-only: it moves PastDue straight to Active, so a customer must not
+/// clear their own delinquency without paying. A staff member runs it
+/// after a payment method has actually been fixed.
 async fn reset_dunning_state(
     State(state): State<AppState>,
     Extension(auth): Extension<crate::middleware::JwtAuth>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let subscription = state
+    if !auth.is_admin() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Exists? (the reset itself re-reads the row; this is the 404)
+    state
         .subscription_service
         .get_subscription(id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    if !auth.is_admin() && subscription.customer_id != auth.customer_id {
-        return Err(StatusCode::NOT_FOUND);
-    }
 
     let dunning_service = DunningService::with_config(
         (*state.subscription_repository).clone(),
