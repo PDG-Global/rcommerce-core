@@ -87,6 +87,10 @@ export async function initShell(): Promise<void> {
     // Nothing else is open until set-up is done, so don't offer links to it.
     document.querySelectorAll<HTMLElement>('.side a, .mnav, .who a').forEach((el) => (el.hidden = true));
   }
+  // Signed in and staying on this page: reveal the shell now (admin.css keeps
+  // every page hidden until this attribute is set, so a visit that is about to
+  // be sent to sign-in never paints admin chrome).
+  document.documentElement.dataset.ready = '1';
   document.querySelectorAll('[data-who]').forEach((el) => (el.textContent = s.email));
   document.querySelectorAll('[data-store]').forEach((el) => (el.textContent = s.store));
 
@@ -104,5 +108,4 @@ export async function initShell(): Promise<void> {
   );
   // A set-up-only session can't use keepalive; the server ends it on its own limits.
   if (!setupOnly) setupIdle(s);
-  document.documentElement.dataset.ready = '1';
 }

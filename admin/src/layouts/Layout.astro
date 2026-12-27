@@ -24,7 +24,7 @@ const { title, active, mode = 'app', noNag = false } = Astro.props;
 const storeName = import.meta.env.PUBLIC_STORE_NAME || 'Your store';
 ---
 <!doctype html>
-<html lang="en-GB">
+<html lang="en-GB" data-gate={mode !== 'public' ? '1' : undefined}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -33,6 +33,8 @@ const storeName = import.meta.env.PUBLIC_STORE_NAME || 'Your store';
     <title>{title} · rCommerce Admin</title>
   </head>
   <body>
+    <noscript><style is:inline>.boot{display:none}</style><p class="noscript-note">This admin needs JavaScript to check who is signed in.</p></noscript>
+    <div class="boot">Loading…</div>
     {mode === 'app' && (
       <div class="app">
         <nav class="side" aria-label="Admin">
