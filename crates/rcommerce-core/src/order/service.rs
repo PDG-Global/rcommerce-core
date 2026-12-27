@@ -104,8 +104,36 @@ impl OrderService {
 
     /// Create a new order with tax calculation
     pub async fn create_order(&self, request: CreateOrderRequest) -> Result<Order> {
-        info!("Creating order for customer {:?}", request.customer_id);
+        // Holds this call created but has not yet attached to an order.
+        // They are released again if creation fails before the attach: a
+        // reservation with no order is unreachable by every cancel path
+        // and would otherwise hold its units until it expires (and an
+        // expired hold that nothing sweeps still counts as held).
+        let mut holds: Vec<(uuid::Uuid, i32)> = Vec::new();
+        let result = self.create_order_inner(request, &mut holds).await;
+        if result.is_err() {
+            for (reservation_id, units) in &holds {
+                if let Err(e) = self
+                    .inventory_service
+                    .release_reservation(*reservation_id, *units)
+                    .await
+                {
+                    warn!(
+                        "Failed to release orphaned hold {} after order creation failed: {}",
+                        reservation_id, e
+                    );
+                }
+            }
+        }
+        result
+    }
 
+    async fn create_order_inner(
+        &self,
+        request: CreateOrderRequest,
+        holds: &mut Vec<(uuid::Uuid, i32)>,
+    ) -> Result<Order> {
+        info!("Creating order for customer {:?}", request.customer_id);
         // Validate customer if provided
         if let Some(customer_id) = request.customer_id {
             self.validate_customer(customer_id).await?;
@@ -185,6 +213,7 @@ impl OrderService {
                         chrono::Utc::now() + chrono::Duration::minutes(30),
                     ))
                     .await?;
+                holds.push((reservation.id, units));
                 Some(reservation.id)
             };
 
@@ -363,6 +392,9 @@ impl OrderService {
                     .bind(reservation_id)
                     .execute(self.db.pool())
                     .await?;
+                // The order can now release it through the normal cancel
+                // path; it must not be released by the failure cleanup.
+                holds.retain(|(id, _)| *id != reservation_id);
             }
         }
 
@@ -959,6 +991,23 @@ impl OrderService {
                 }
                 Err(e) => warn!(
                     "Failed to void authorized payment for order {}: {}",
+                    order_id, e
+                ),
+            }
+        } else if order.order.payment_status == PaymentStatus::Pending {
+            // Money is still in flight (the customer may be mid-3-D Secure):
+            // cancel the live intent at the gateway so it cannot complete
+            // after the order is gone. A failure here must not block
+            // cancellation — the late-completion path refunds any payment
+            // that lands on a cancelled order.
+            match self.cancel_inflight_payment(order_id).await {
+                Ok(true) => info!(
+                    "Cancelled in-flight payment intent for canceled order {}",
+                    order_id
+                ),
+                Ok(false) => {}
+                Err(e) => warn!(
+                    "Failed to cancel in-flight payment for order {}: {}",
                     order_id, e
                 ),
             }
@@ -1811,6 +1860,49 @@ impl OrderService {
             refund,
             fully_refunded,
         })
+    }
+
+    /// Cancel the order's in-flight payment intent at the gateway. Used when
+    /// an order is cancelled while its money is still moving (e.g. the
+    /// customer is mid-3-D Secure): the intent must not complete after the
+    /// order is gone. Returns whether an intent was found and cancelled.
+    async fn cancel_inflight_payment(&self, order_id: Uuid) -> Result<bool> {
+        let payment = sqlx::query_as::<_, RefundablePaymentRow>(
+            r#"
+            SELECT id, gateway, gateway_payment_id, currency::text AS currency_text
+            FROM payments
+            WHERE order_id = $1
+              AND gateway_payment_id IS NOT NULL
+              AND status IN ('pending', 'authorized')
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(order_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(payment) = payment else {
+            return Ok(false);
+        };
+        if let Some(resolve) = &self.payment_gateway_resolver {
+            let gateway = resolve(&payment.gateway).ok_or_else(|| {
+                Error::payment_error(format!(
+                    "Stored payment gateway '{}' is not configured",
+                    payment.gateway
+                ))
+            })?;
+            gateway.cancel_payment(&payment.gateway_payment_id).await?;
+        } else {
+            self.payment_gateway
+                .cancel_payment(&payment.gateway_payment_id)
+                .await?;
+        }
+        // The intent is gone: the row must not read as a live charge.
+        sqlx::query("UPDATE payments SET status = 'cancelled', updated_at = NOW() WHERE id = $1")
+            .bind(payment.id)
+            .execute(self.db.pool())
+            .await?;
+        Ok(true)
     }
 
     /// Refund (or void) the most recent paid/authorized payment recorded for an

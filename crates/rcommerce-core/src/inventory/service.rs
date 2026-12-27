@@ -118,17 +118,65 @@ impl InventoryService {
     }
 
     /// Reserve stock for an order
+    ///
+    /// The check and the reservation row land in ONE transaction, under the
+    /// level row's `FOR UPDATE` lock, and the check subtracts the stock that
+    /// ACTIVE reservations already hold (levels move only at commit). Without
+    /// both, two concurrent checkouts could each reserve the last unit and
+    /// both commit, driving the level negative. The product row is locked
+    /// first (`FOR NO KEY UPDATE`) in the same order every stock writer
+    /// takes — product → level — so the reservation INSERT's KEY SHARE on
+    /// the product row can never cycle with an importer's product lock.
     pub async fn reserve_stock(&self, reservation: StockReservation) -> Result<StockReservation> {
-        // Check if enough stock is available
-        let available = self
-            .get_available_stock(
-                reservation.product_id,
-                reservation.location_id,
-                reservation.variant_id,
-            )
-            .await?;
+        let mut tx = self.db.pool().begin().await?;
 
-        if available < reservation.quantity {
+        let found: Option<(uuid::Uuid,)> =
+            sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(reservation.product_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Err(Error::not_found("Product not found"));
+        }
+
+        // Lock the level row: every other reservation for this product,
+        // location and variant serialises here.
+        let level: Option<(i32,)> = sqlx::query_as(
+            "SELECT available_quantity FROM inventory_levels \
+             WHERE product_id = $1 AND location_id = $2 \
+             AND variant_id IS NOT DISTINCT FROM $3 \
+             FOR UPDATE",
+        )
+        .bind(reservation.product_id)
+        .bind(reservation.location_id)
+        .bind(reservation.variant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        // Stock held by LIVE claims only: active reservations whose hold
+        // has not expired. Levels move only at commit, so the level row
+        // alone overstates what is free — but an expired claim no longer
+        // holds anything (its checkout abandoned the attempt), and nothing
+        // sweeps those rows in production, so counting them would pin the
+        // units forever. A row with a null expiry never expires and always
+        // counts.
+        let held: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(quantity), 0)::int4 FROM stock_reservations \
+             WHERE product_id = $1 AND location_id = $2 \
+             AND variant_id IS NOT DISTINCT FROM $3 \
+             AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > NOW())",
+        )
+        .bind(reservation.product_id)
+        .bind(reservation.location_id)
+        .bind(reservation.variant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        // A missing level row is zero available: refuse rather than reserve
+        // stock that does not exist.
+        let free = level.map(|(q,)| q).unwrap_or(0) - held;
+        if free < reservation.quantity {
             // Exact counts are internal: the customer-facing error must not
             // reveal how many units are on hand (competition probes).
             return Err(Error::validation(
@@ -156,9 +204,10 @@ impl InventoryService {
         .bind(reservation.order_id)
         .bind(reservation.quantity)
         .bind(expires_at)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(reservation)
     }
 
@@ -401,7 +450,33 @@ impl InventoryService {
             return Ok(false);
         };
 
-        // Update inventory levels
+        // Lock the level row before the update below. The update's free
+        // check runs under its own statement snapshot: without this lock a
+        // hold that lands (under the level lock) while the update waits
+        // stays invisible to it, and an expired claim could steal a unit a
+        // fresh hold was already promised. Holding the lock first makes
+        // the update a later statement, which sees every hold that
+        // committed while this transaction waited.
+        let _locked_level = sqlx::query_scalar::<_, i32>(
+            "SELECT available_quantity FROM inventory_levels \
+             WHERE product_id = $1 AND location_id = $2 \
+             AND variant_id IS NOT DISTINCT FROM $3 \
+             FOR UPDATE",
+        )
+        .bind(reservation.product_id)
+        .bind(reservation.location_id)
+        .bind(reservation.variant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        // Update inventory levels. The commit is honoured only when the
+        // units are free of every OTHER live claim (same rule the reserve
+        // check applies): an expired hold that pays late must not steal a
+        // unit a fresher claim already holds, while a genuinely free unit
+        // is still taken by whoever pays for it. The floor keeps the level
+        // non-negative even if a reservation outlived its stock (a level
+        // corrected down between reserve and commit): a commit that cannot
+        // be honoured fails rather than driving available below zero.
         let result = sqlx::query(
             r#"
             UPDATE inventory_levels
@@ -409,19 +484,28 @@ impl InventoryService {
                 reserved_quantity = reserved_quantity + $1
             WHERE product_id = $2 AND location_id = $3
                 AND variant_id IS NOT DISTINCT FROM $4
-            "#,
+                AND available_quantity - COALESCE((
+                    SELECT SUM(quantity) FROM stock_reservations
+                    WHERE product_id = $2 AND location_id = $3
+                      AND variant_id IS NOT DISTINCT FROM $4
+                      AND status = 'active' AND id <> $5
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                ), 0) >= $1
+                "#,
         )
         .bind(reservation.quantity)
         .bind(reservation.product_id)
         .bind(reservation.location_id)
         .bind(reservation.variant_id)
+        .bind(reservation_id)
         .execute(&mut *tx)
         .await?;
 
-        // If no level row matched, leave the reservation ACTIVE rather than
-        // committing it: release and fulfil refuse to flip a claim whose level
-        // row is missing, so a committed claim here could never clear and would
-        // be flagged by the drift report forever.
+        // If no level row matched (or the floor refused the decrement),
+        // leave the reservation ACTIVE rather than committing it: release
+        // and fulfil refuse to flip a claim whose level row is missing, so a
+        // committed claim here could never clear and would be flagged by the
+        // drift report forever.
         if result.rows_affected() == 0 {
             tracing::warn!(
                 reservation_id = %reservation_id,
@@ -429,7 +513,8 @@ impl InventoryService {
                 variant_id = ?reservation.variant_id,
                 location_id = %reservation.location_id,
                 quantity = reservation.quantity,
-                "commit_reservation matched no inventory_levels row; \
+                "commit_reservation matched no inventory_levels row \
+                 (or available went below the requested quantity); \
                  reservation left active so it cannot become a stuck committed claim"
             );
             return Ok(false);
@@ -621,31 +706,6 @@ impl InventoryService {
         };
         tx.commit().await?;
         Ok(changed)
-    }
-
-    /// Helper: Get available stock for a product/variant at a location.
-    ///
-    /// Sums across matching rows (legacy databases may hold duplicate rows per
-    /// key) and filters by variant so a variant purchase is never validated
-    /// against another variant's stock.
-    async fn get_available_stock(
-        &self,
-        product_id: uuid::Uuid,
-        location_id: uuid::Uuid,
-        variant_id: Option<uuid::Uuid>,
-    ) -> Result<i32> {
-        let available: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(available_quantity), 0) FROM inventory_levels \
-             WHERE product_id = $1 AND location_id = $2 \
-             AND variant_id IS NOT DISTINCT FROM $3",
-        )
-        .bind(product_id)
-        .bind(location_id)
-        .bind(variant_id)
-        .fetch_one(self.db.pool())
-        .await?;
-
-        Ok(i32::try_from(available).unwrap_or(i32::MAX))
     }
 
     /// Get available stock for a product (optionally a specific variant) across all locations.

@@ -473,6 +473,40 @@ impl PaymentGateway for AirwallexGateway {
         })
     }
 
+    async fn cancel_payment(&self, payment_id: &str) -> Result<()> {
+        let token = self.get_access_token().await?;
+        // The cancel endpoint's body is request_id (required, idempotency)
+        // plus an optional free-text cancellation_reason (Airwallex's own
+        // example uses "Order cancelled"; it is echoed on the intent).
+        let payload = serde_json::json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "cancellation_reason": "Order cancelled",
+        });
+        let response = self
+            .client
+            .post(format!(
+                "{}/pa/payment_intents/{}/cancel",
+                self.base_url, payment_id
+            ))
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| Error::network(format!("Airwallex API error: {}", e)))?;
+        if !response.status().is_success() {
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(Error::payment_error(format!(
+                "Airwallex error: {}",
+                error_text
+            )));
+        }
+        Ok(())
+    }
+
     async fn get_payment(&self, payment_id: &str) -> Result<Payment> {
         let token = self.get_access_token().await?;
 
