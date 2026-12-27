@@ -153,13 +153,19 @@ impl InventoryService {
         .fetch_optional(&mut *tx)
         .await?;
 
-        // Stock held by ACTIVE reservations (they move levels only at
-        // commit, so the level row alone overstates what is free).
+        // Stock held by LIVE claims only: active reservations whose hold
+        // has not expired. Levels move only at commit, so the level row
+        // alone overstates what is free — but an expired claim no longer
+        // holds anything (its checkout abandoned the attempt), and nothing
+        // sweeps those rows in production, so counting them would pin the
+        // units forever. A row with a null expiry never expires and always
+        // counts.
         let held: i32 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(quantity), 0)::int4 FROM stock_reservations \
              WHERE product_id = $1 AND location_id = $2 \
              AND variant_id IS NOT DISTINCT FROM $3 \
-             AND status = 'active'",
+             AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > NOW())",
         )
         .bind(reservation.product_id)
         .bind(reservation.location_id)
@@ -444,10 +450,14 @@ impl InventoryService {
             return Ok(false);
         };
 
-        // Update inventory levels. The floor keeps the level non-negative
-        // even if a reservation outlived its stock (a level corrected down
-        // between reserve and commit): a commit that cannot be honoured
-        // fails rather than driving available below zero.
+        // Update inventory levels. The commit is honoured only when the
+        // units are free of every OTHER live claim (same rule the reserve
+        // check applies): an expired hold that pays late must not steal a
+        // unit a fresher claim already holds, while a genuinely free unit
+        // is still taken by whoever pays for it. The floor keeps the level
+        // non-negative even if a reservation outlived its stock (a level
+        // corrected down between reserve and commit): a commit that cannot
+        // be honoured fails rather than driving available below zero.
         let result = sqlx::query(
             r#"
             UPDATE inventory_levels
@@ -455,13 +465,20 @@ impl InventoryService {
                 reserved_quantity = reserved_quantity + $1
             WHERE product_id = $2 AND location_id = $3
                 AND variant_id IS NOT DISTINCT FROM $4
-                AND available_quantity >= $1
+                AND available_quantity - COALESCE((
+                    SELECT SUM(quantity) FROM stock_reservations
+                    WHERE product_id = $2 AND location_id = $3
+                      AND variant_id IS NOT DISTINCT FROM $4
+                      AND status = 'active' AND id <> $5
+                      AND (expires_at IS NULL OR expires_at > NOW())
+                ), 0) >= $1
                 "#,
         )
         .bind(reservation.quantity)
         .bind(reservation.product_id)
         .bind(reservation.location_id)
         .bind(reservation.variant_id)
+        .bind(reservation_id)
         .execute(&mut *tx)
         .await?;
 

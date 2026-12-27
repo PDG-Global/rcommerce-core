@@ -104,8 +104,36 @@ impl OrderService {
 
     /// Create a new order with tax calculation
     pub async fn create_order(&self, request: CreateOrderRequest) -> Result<Order> {
-        info!("Creating order for customer {:?}", request.customer_id);
+        // Holds this call created but has not yet attached to an order.
+        // They are released again if creation fails before the attach: a
+        // reservation with no order is unreachable by every cancel path
+        // and would otherwise hold its units until it expires (and an
+        // expired hold that nothing sweeps still counts as held).
+        let mut holds: Vec<(uuid::Uuid, i32)> = Vec::new();
+        let result = self.create_order_inner(request, &mut holds).await;
+        if result.is_err() {
+            for (reservation_id, units) in &holds {
+                if let Err(e) = self
+                    .inventory_service
+                    .release_reservation(*reservation_id, *units)
+                    .await
+                {
+                    warn!(
+                        "Failed to release orphaned hold {} after order creation failed: {}",
+                        reservation_id, e
+                    );
+                }
+            }
+        }
+        result
+    }
 
+    async fn create_order_inner(
+        &self,
+        request: CreateOrderRequest,
+        holds: &mut Vec<(uuid::Uuid, i32)>,
+    ) -> Result<Order> {
+        info!("Creating order for customer {:?}", request.customer_id);
         // Validate customer if provided
         if let Some(customer_id) = request.customer_id {
             self.validate_customer(customer_id).await?;
@@ -185,6 +213,7 @@ impl OrderService {
                         chrono::Utc::now() + chrono::Duration::minutes(30),
                     ))
                     .await?;
+                holds.push((reservation.id, units));
                 Some(reservation.id)
             };
 
@@ -363,6 +392,9 @@ impl OrderService {
                     .bind(reservation_id)
                     .execute(self.db.pool())
                     .await?;
+                // The order can now release it through the normal cancel
+                // path; it must not be released by the failure cleanup.
+                holds.retain(|(id, _)| *id != reservation_id);
             }
         }
 

@@ -30,12 +30,25 @@
 //!   unit is refused while the first claim is live
 //! - the commit floor: a commit whose reservation outlived its stock
 //!   fails instead of driving available below zero
+//! - a missing stock row is zero stock: a claim is refused, not unlimited
+//! - an expired claim holds nothing: the unit is claimable again, and the
+//!   expired claim's late commit cannot steal a unit a live claim holds
+//!   (it still takes a genuinely free unit)
+//! - a failed multi-line order releases the holds its earlier lines took:
+//!   they have no order to cancel and would pin their units forever
 //!
 //! Requires PostgreSQL via TEST_DATABASE_URL; skips gracefully without it.
 
 use chrono::Utc;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService, StockReservation};
+use rcommerce_core::order::lifecycle::OrderEventDispatcher;
+use rcommerce_core::order::{CreateOrderItem, CreateOrderRequest, OrderService};
+use rcommerce_core::payment::{
+    CreatePaymentRequest, Payment, PaymentGateway, PaymentSession, Refund, WebhookEvent,
+};
 use rcommerce_core::repository::Database;
+use rcommerce_core::Result;
+use rust_decimal::Decimal;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -312,4 +325,301 @@ async fn reserve_waits_on_the_level_row_lock() {
 
     holder.rollback().await.unwrap();
     assert!(reserve.await.unwrap().is_ok(), "reserve proceeds once free");
+}
+
+/// Force a claim past its hold deadline.
+async fn expire(pool: &PgPool, reservation_id: Uuid) {
+    sqlx::query(
+        "UPDATE stock_reservations SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1",
+    )
+    .bind(reservation_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The location `create_order` reserves at: its `get_default_location_id`
+/// picks the first active row and creates a default warehouse when the
+/// table is empty, so mirror both halves and the ordering.
+async fn first_active_location(pool: &PgPool) -> Uuid {
+    if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM inventory_locations WHERE is_active = true ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    {
+        return id;
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'Default Warehouse', $2)",
+    )
+    .bind(id)
+    .bind(format!("MAIN-{}", &id.to_string()[..8]))
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// Product + level row at a given location.
+async fn seed_stock_at(pool: &PgPool, location_id: Uuid, available: i32) -> Uuid {
+    let product_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, 'Oversell', $2, 50, $3)")
+        .bind(product_id)
+        .bind(format!("oversell-{product_id}"))
+        .bind(available)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, reserved_quantity) \
+         VALUES ($1, $2, NULL, $3, $4, 0)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(product_id)
+    .bind(location_id)
+    .bind(available)
+    .execute(pool)
+    .await
+    .unwrap();
+    product_id
+}
+
+/// A missing inventory_levels row is zero stock: the claim is refused
+/// rather than served from an imaginary unlimited pile.
+#[tokio::test]
+async fn a_missing_stock_row_is_zero_stock() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let db = Database::new(pool.clone());
+    let service = InventoryService::new(db, InventoryConfig::default());
+
+    // Product and location exist; the level row does not.
+    let product_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO products (id, title, slug, price, inventory_quantity) VALUES ($1, 'No Level', $2, 50, 0)")
+        .bind(product_id)
+        .bind(format!("nolevel-{product_id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let location_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO inventory_locations (id, name, code) VALUES ($1, 'No Level WH', $2)")
+        .bind(location_id)
+        .bind(format!("NL-{}", &location_id.to_string()[..8]))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let outcome = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await;
+    let err = outcome.expect_err("no level row must mean no stock");
+    assert!(err.to_string().contains("Not enough stock"), "{err}");
+}
+
+/// An expired claim holds nothing: the unit is claimable again, and the
+/// level row is still untouched (levels move only at commit).
+#[tokio::test]
+async fn an_expired_hold_stops_holding_its_unit() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let db = Database::new(pool.clone());
+    let service = InventoryService::new(db, InventoryConfig::default());
+    let (product_id, location_id) = seed_stock(&pool, 1).await;
+
+    let stale = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await
+        .unwrap();
+    expire(&pool, stale.id).await;
+
+    let fresh = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await;
+    assert!(
+        fresh.is_ok(),
+        "an expired hold must not pin the unit: {fresh:?}"
+    );
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (1, 0),
+        "levels move only at commit"
+    );
+}
+
+/// The late commit of an expired hold cannot steal a unit a fresher live
+/// claim holds; the live claim commits instead.
+#[tokio::test]
+async fn a_late_commit_of_an_expired_hold_loses_to_a_live_claim() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let db = Database::new(pool.clone());
+    let service = InventoryService::new(db, InventoryConfig::default());
+    let (product_id, location_id) = seed_stock(&pool, 1).await;
+
+    let stale = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await
+        .unwrap();
+    expire(&pool, stale.id).await;
+    let fresh = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await
+        .unwrap();
+
+    assert!(
+        !service.commit_reservation(stale.id).await.unwrap(),
+        "the expired claim must not take the unit the live claim holds"
+    );
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (1, 0),
+        "a refused commit moves nothing"
+    );
+    assert!(service.commit_reservation(fresh.id).await.unwrap());
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (0, 1),
+        "the live claim commits"
+    );
+}
+
+/// The same late commit does take a genuinely free unit: the customer
+/// paid for it and nobody else holds it.
+#[tokio::test]
+async fn a_late_commit_of_an_expired_hold_takes_a_free_unit() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let db = Database::new(pool.clone());
+    let service = InventoryService::new(db, InventoryConfig::default());
+    let (product_id, location_id) = seed_stock(&pool, 1).await;
+
+    let stale = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await
+        .unwrap();
+    expire(&pool, stale.id).await;
+
+    assert!(service.commit_reservation(stale.id).await.unwrap());
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (0, 1),
+        "a free unit is still handed to the payer"
+    );
+}
+
+/// OrderService needs a payment gateway handle; create_order never calls it.
+#[derive(Clone)]
+struct NoGateway;
+
+#[async_trait::async_trait]
+impl PaymentGateway for NoGateway {
+    fn id(&self) -> &'static str {
+        "none"
+    }
+    fn name(&self) -> &'static str {
+        "No Gateway"
+    }
+    async fn create_payment(&self, _request: CreatePaymentRequest) -> Result<PaymentSession> {
+        Err(rcommerce_core::Error::payment_error("unused"))
+    }
+    async fn confirm_payment(&self, _payment_id: &str) -> Result<Payment> {
+        Err(rcommerce_core::Error::payment_error("unused"))
+    }
+    async fn capture_payment(
+        &self,
+        _payment_id: &str,
+        _amount: Option<Decimal>,
+    ) -> Result<Payment> {
+        Err(rcommerce_core::Error::payment_error("unused"))
+    }
+    async fn refund_payment(
+        &self,
+        _payment_id: &str,
+        _amount: Option<Decimal>,
+        _reason: &str,
+    ) -> Result<Refund> {
+        Err(rcommerce_core::Error::payment_error("unused"))
+    }
+    async fn get_payment(&self, _payment_id: &str) -> Result<Payment> {
+        Err(rcommerce_core::Error::payment_error("unused"))
+    }
+    async fn handle_webhook(&self, _payload: &[u8], _signature: &str) -> Result<WebhookEvent> {
+        Err(rcommerce_core::Error::payment_error("unused"))
+    }
+}
+
+/// When a later line of a multi-line order fails, the holds the earlier
+/// lines took must be released again: they have no order to cancel and
+/// would pin their units forever.
+#[tokio::test]
+async fn a_failed_second_line_releases_the_first_lines_hold() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let db = Database::new(pool.clone());
+    let service = InventoryService::new(db.clone(), InventoryConfig::default());
+    let orders = OrderService::new(
+        db,
+        Box::new(NoGateway),
+        service.clone(),
+        OrderEventDispatcher::new(),
+    );
+    // create_order reserves at the first active location; seed there so
+    // line 1 really takes the unit before line 2 fails.
+    let location_id = first_active_location(&pool).await;
+    let product_id = seed_stock_at(&pool, location_id, 1).await;
+
+    let request = CreateOrderRequest {
+        customer_id: None,
+        customer_email: "multi@example.com".to_string(),
+        billing_address_id: None,
+        shipping_address_id: None,
+        billing_address: None,
+        shipping_address: None,
+        items: vec![
+            CreateOrderItem::new(product_id, None, 1, Decimal::new(10, 0), Decimal::ZERO),
+            // Line 2 names a product that does not exist: the order fails
+            // after line 1 has already reserved its unit.
+            CreateOrderItem::new(Uuid::new_v4(), None, 1, Decimal::new(10, 0), Decimal::ZERO),
+        ],
+        currency: "USD".to_string(),
+        subtotal: Decimal::new(20, 0),
+        tax_total: Decimal::ZERO,
+        shipping_total: Decimal::ZERO,
+        discount_total: Decimal::ZERO,
+        total: Decimal::new(20, 0),
+        notes: None,
+        tags: None,
+        metadata: serde_json::json!({}),
+        coupon_code: None,
+        coupon_id: None,
+        test: false,
+    };
+    assert!(
+        orders.create_order(request).await.is_err(),
+        "the missing second product must fail the order"
+    );
+
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_reservations WHERE product_id = $1 AND status = 'active'",
+    )
+    .bind(product_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(active, 0, "no order-less hold may survive a failed order");
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (1, 0),
+        "the first line's unit is free again"
+    );
+    assert!(
+        service
+            .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+            .await
+            .is_ok(),
+        "the unit is claimable again at once"
+    );
 }
