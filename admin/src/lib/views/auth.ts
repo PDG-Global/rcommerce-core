@@ -52,8 +52,13 @@ export function signInView(root: HTMLElement): void {
       const r = await signIn(email, pw);
       location.assign(r.needsCode ? '/login/code/' : r.enrolRequired ? '/account/security/?required=1' : r.offerEnrol ? '/account/security/?first=1' : '/orders/');
     } catch (e) {
-      // Never say which part was wrong. A missing API is the one thing worth naming.
-      fail(form, e instanceof ApiError ? (e.status === 429 ? 'Too many attempts. Try again later.' : WRONG) : WRONG);
+      // Never say which part was wrong. A missing API and a store that has not
+      // switched sign-in on are the two things worth naming.
+      fail(form, e instanceof ApiError
+        ? e.code === 'admin_sessions_disabled' ? 'This store has not turned on admin sign-in yet. Ask the store owner.'
+        : e.status === 429 ? 'Too many attempts. Try again later.'
+        : WRONG
+        : WRONG);
       $<HTMLInputElement>('#p1', form).value = '';
       submitBtn(form).disabled = false;
     }

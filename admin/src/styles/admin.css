@@ -13,6 +13,13 @@
 *{box-sizing:border-box}
 html{background:var(--cream)}
 body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:var(--cream);color:var(--text);font:15px/1.5 var(--f-body);padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px)}
+/* Nothing of the app paints before the session check has answered (lib/shell.ts
+   sets data-ready on <html>): a signed-out visit is sent to the sign-in page
+   with no admin chrome shown in between. The noscript note stays visible. */
+html[data-gate]:not([data-ready]) body > *:not(noscript):not(script):not(.boot){visibility:hidden}
+.boot{display:none}
+html[data-gate]:not([data-ready]) .boot{display:block;margin:auto;color:var(--muted);font-size:14px}
+.noscript-note{margin:24px auto;max-width:32em;text-align:center;color:var(--muted);font-size:14px}
 h1,h2,h3{font-family:var(--f-display);color:var(--ink);text-wrap:balance;margin:0}
 .eyebrow{font:500 11px/1 var(--f-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--label)}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--rust);outline-offset:2px}
