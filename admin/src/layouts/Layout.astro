@@ -33,7 +33,7 @@ const storeName = import.meta.env.PUBLIC_STORE_NAME || 'Your store';
     <title>{title} · rCommerce Admin</title>
   </head>
   <body>
-    <noscript><style is:inline>.boot{display:none}</style><p class="noscript-note">This admin needs JavaScript to check who is signed in.</p></noscript>
+    <noscript><style is:inline>html[data-gate]:not([data-ready]) body > .boot{display:none}</style><p class="noscript-note">This admin needs JavaScript to check who is signed in.</p></noscript>
     <div class="boot">Loading…</div>
     {mode === 'app' && (
       <div class="app">
