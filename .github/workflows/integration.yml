@@ -147,6 +147,7 @@ jobs:
           --test order_filter_count
           --test inventory_levels_nullsafe
           --test inventory_levels_serialization
+          --test inventory_oversell
           --no-fail-fast
           -- --test-threads=1
 
