@@ -6,6 +6,11 @@ It is off unless a store deploys it. When deployed, it lives on its own address 
 
 Deploying it: serve the built `dist/` on the admin host and route `/api/` on that same host to the API, so every call is same-origin. Never serve the admin on the storefront's origin. On the API, set `admin.origin` to the admin host's exact origin (scheme, host and port). The API refuses admin cookie sessions from any other origin, and with it unset admin sign-in is off. A storefront may stay in `allowed_origins` for its own cross-origin calls.
 
+Where the pieces go:
+
+- The build keeps a deployed admin out of search indexes three ways: `public/robots.txt` (disallow all), the `X-Robots-Tag: noindex, nofollow, noarchive` header in `public/_headers`, and a `noindex` meta robots tag in every page. Keep all three if the build is served on something other than Cloudflare Pages.
+- `/api/` on the admin host must reach the store's API. `functions/api/[[path]].js` is a Cloudflare Pages function that forwards it (same-origin cookie and request headers pass through, responses are never cached, upstream https only, redirects refused); set `API_ORIGIN` to the store API's origin — scheme and host only — in the Pages project settings for each deployment. On any other host the same job is a proxy rule; the only requirement is that `/api/` answers from the admin origin. `tests/proxy.smoke.mjs` is a plain-node smoke test for the function: `node tests/proxy.smoke.mjs` from this directory.
+
 Two-step sign-in is optional. Accounts without it see a banner on every page and get shorter sessions. Refunds, cancel-with-refund and "Confirm without payment" ask again for a 6-digit code, or the password if there is no authenticator.
 
 Built with Astro (static output), TypeScript and plain CSS. No React, no Tailwind. Fonts are self-hosted through `@fontsource`.
