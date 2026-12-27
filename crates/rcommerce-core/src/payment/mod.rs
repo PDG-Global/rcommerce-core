@@ -236,6 +236,16 @@ pub enum WebhookEventType {
     PaymentConsentVerified,
 }
 
+/// SHA-256 (hex) of a provider token or consent id: the only form of a
+/// stored-card identifier kept locally (see the saved-payment-method
+/// ownership table). Raw provider tokens are never stored.
+pub fn payment_token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// What is left to refund on an order's latest refundable payment: the
 /// payment amount minus every refund already `refunded` or `pending`
 /// against it. `None` means there is no refundable payment row (no

@@ -575,6 +575,40 @@ pub async fn complete_checkout(
         ));
     }
 
+    // A submitted saved-card consent must be the customer's own: the
+    // consent is recorded (hashed) at creation, and a consent that cannot
+    // be matched to this customer never reaches the gateway. Anything else
+    // would let one customer bill another's stored card.
+    if let Some(consent_id) = request
+        .payment_consent_id
+        .as_ref()
+        .filter(|c| !c.is_empty())
+    {
+        let owner: Option<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT customer_id FROM saved_payment_methods WHERE token_hash = $1 AND method_type = 'consent'",
+        )
+        .bind(rcommerce_core::payment::payment_token_hash(consent_id))
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+        match (owner, auth.as_ref()) {
+            (Some(owner_id), Some(a)) if owner_id == a.customer_id => {}
+            _ => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "payment_consent_id does not belong to this customer"
+                    })),
+                ));
+            }
+        }
+    }
+
     // Subscriptions require an account (renewals bill a stored-card consent,
     // which needs a real customer) and a verified payment consent.
     if request.subscription.is_some() && auth.is_none() {

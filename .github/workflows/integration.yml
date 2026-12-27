@@ -177,6 +177,7 @@ jobs:
           --test subscription_role_fields
           --test refund_over_amount
           --test paid_after_cancel
+          --test saved_card_owner
           --no-fail-fast
           -- --test-threads=1
 

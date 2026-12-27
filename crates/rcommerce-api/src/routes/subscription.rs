@@ -318,6 +318,23 @@ async fn create_consent(
         .await
         .map_err(super::error_json)?;
 
+    // Record who owns the consent (hashed, never the raw id) so checkout
+    // can refuse a consent that is not the customer's own — a submitted
+    // consent id must never reach the gateway without this.
+    sqlx::query(
+        "INSERT INTO saved_payment_methods (customer_id, gateway, token_hash, method_type) \
+         VALUES ($1, $2, $3, 'consent') \
+         ON CONFLICT (token_hash) DO NOTHING",
+    )
+    .bind(auth.customer_id)
+    .bind(gateway.id())
+    .bind(rcommerce_core::payment::payment_token_hash(
+        &consent.consent_id,
+    ))
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| super::error_json(e.into()))?;
+
     Ok(Json(serde_json::json!({
         "success": true,
         "consent": {
