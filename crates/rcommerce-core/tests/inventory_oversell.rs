@@ -623,3 +623,81 @@ async fn a_failed_second_line_releases_the_first_lines_hold() {
         "the unit is claimable again at once"
     );
 }
+
+/// A late commit must not slip past a hold that is being taken at the
+/// same time. The reserve path locks the level row FOR UPDATE before it
+/// inserts its hold; a commit whose level update wakes up under that lock
+/// must still SEE the fresh hold. Without the commit taking the level
+/// lock itself, its free check keeps the snapshot the update started
+/// with, the fresh hold is invisible, and the expired claim steals the
+/// unit the fresh hold was promised.
+#[tokio::test]
+async fn a_late_commit_cannot_slip_past_a_hold_being_taken() {
+    let _guard = FILE_LOCK.lock().await;
+    let Some(pool) = pool().await else { return };
+    let db = Database::new(pool.clone());
+    let service = InventoryService::new(db, InventoryConfig::default());
+    let (product_id, location_id) = seed_stock(&pool, 1).await;
+
+    let stale = service
+        .reserve_stock(claim(&pool, product_id, location_id, 1).await)
+        .await
+        .unwrap();
+    expire(&pool, stale.id).await;
+
+    // What reserve does, kept open across the commit attempt: lock the
+    // level row and insert a live hold in one transaction.
+    let mut rival = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT available_quantity FROM inventory_levels \
+         WHERE product_id = $1 AND location_id = $2 AND variant_id IS NULL \
+         FOR UPDATE",
+    )
+    .bind(product_id)
+    .bind(location_id)
+    .fetch_optional(&mut *rival)
+    .await
+    .unwrap();
+    let fresh_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO stock_reservations \
+         (id, product_id, variant_id, location_id, order_id, quantity, expires_at, status) \
+         VALUES ($1, $2, NULL, $3, NULL, 1, NOW() + INTERVAL '30 minutes', 'active')",
+    )
+    .bind(fresh_id)
+    .bind(product_id)
+    .bind(location_id)
+    .execute(&mut *rival)
+    .await
+    .unwrap();
+
+    // The late commit now waits on the level row the rival holds.
+    let stale_id = stale.id;
+    let commit = tokio::spawn({
+        let service = service.clone();
+        async move { service.commit_reservation(stale_id).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!commit.is_finished(), "the commit waits for the level row");
+
+    // The fresh hold lands first; the late commit must then refuse.
+    rival.commit().await.unwrap();
+    assert!(
+        !commit.await.unwrap().unwrap(),
+        "the expired claim must not take the unit the fresh hold holds"
+    );
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (1, 0),
+        "the refused commit moves nothing"
+    );
+    assert!(
+        service.commit_reservation(fresh_id).await.unwrap(),
+        "the fresh hold commits"
+    );
+    assert_eq!(
+        level(&pool, product_id, location_id).await,
+        (0, 1),
+        "the unit goes to the fresh hold"
+    );
+}
