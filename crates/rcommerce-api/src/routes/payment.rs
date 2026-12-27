@@ -953,10 +953,57 @@ async fn handle_payment_succeeded(
                 });
             }
         }
-        Some(other) => info!(
-            "Order {} is in status '{}'; not re-confirming after payment {}",
-            payment.order_id, other, event.payment_id
-        ),
+        Some(other) => {
+            // A payment that completes after its order was cancelled is
+            // money taken for goods the shop no longer owes: refund it
+            // through the same locked path the refund routes use (the
+            // remainder check runs under the payment's FOR UPDATE lock, so
+            // this cannot race a manual refund into asking the gateway
+            // twice). Without this the payment simply stayed paid and
+            // nobody was told. The rows above keep their meaning: only the
+            // cancelled case owes money back.
+            if other == "cancelled" {
+                // The order was cancelled while this payment was still in
+                // flight, so its payment_status never reached paid — but
+                // this webhook is the gateway's word that the money is
+                // captured. Record that before refunding: the refund path
+                // (rightly) refuses orders that were never paid.
+                sqlx::query(
+                    "UPDATE orders SET payment_status = 'paid', updated_at = NOW() \
+                     WHERE id = $1 AND payment_status = 'pending'",
+                )
+                .bind(payment.order_id)
+                .execute(state.db.pool())
+                .await?;
+                match state
+                    .order_service
+                    .refund_order_with_outcome(
+                        payment.order_id,
+                        None,
+                        "order was cancelled before the payment completed".to_string(),
+                    )
+                    .await
+                {
+                    Ok(_) => info!(
+                        "Order {} was cancelled; refunded payment {} that completed after cancellation",
+                        payment.order_id, event.payment_id
+                    ),
+                    Err(e) => {
+                        // The gateway has the money and the refund could not
+                        // be issued: surface it loudly rather than swallow it.
+                        tracing::error!(
+                            "Order {} is cancelled but refunding late payment {} failed: {}",
+                            payment.order_id, event.payment_id, e
+                        );
+                    }
+                }
+            } else {
+                info!(
+                    "Order {} is in status '{}'; not re-confirming after payment {}",
+                    payment.order_id, other, event.payment_id
+                );
+            }
+        }
         None => warn!(
             "Payment {} references missing order {}",
             event.payment_id, payment.order_id

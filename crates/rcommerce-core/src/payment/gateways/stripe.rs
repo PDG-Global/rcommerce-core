@@ -268,6 +268,33 @@ impl PaymentGateway for StripeGateway {
         })
     }
 
+    async fn cancel_payment(&self, payment_id: &str) -> Result<()> {
+        let response = self
+            .client
+            .post(format!(
+                "https://api.stripe.com/v1/payment_intents/{}/cancel",
+                payment_id
+            ))
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .send()
+            .await
+            .map_err(|e| Error::network(format!("Stripe API error: {}", e)))?;
+        if !response.status().is_success() {
+            // A payment that already completed cannot be cancelled; that is
+            // not an error the caller can act on here (the late-completion
+            // refund covers it).
+            let error_text = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(Error::payment_error(format!(
+                "Stripe error: {}",
+                error_text
+            )));
+        }
+        Ok(())
+    }
+
     async fn get_payment(&self, payment_id: &str) -> Result<Payment> {
         let response = self
             .client

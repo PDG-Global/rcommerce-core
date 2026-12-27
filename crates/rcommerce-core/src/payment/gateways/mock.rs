@@ -132,6 +132,10 @@ impl PaymentGateway for MockPaymentGateway {
         self.confirm_payment(payment_id).await
     }
 
+    async fn cancel_payment(&self, _payment_id: &str) -> Result<()> {
+        Ok(())
+    }
+
     async fn handle_webhook(&self, _payload: &[u8], _signature: &str) -> Result<WebhookEvent> {
         Ok(WebhookEvent {
             event_type: WebhookEventType::PaymentSucceeded,

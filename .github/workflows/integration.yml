@@ -176,6 +176,7 @@ jobs:
           --test admin_2fa
           --test subscription_role_fields
           --test refund_over_amount
+          --test paid_after_cancel
           --no-fail-fast
           -- --test-threads=1
 

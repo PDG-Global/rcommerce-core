@@ -60,6 +60,16 @@ pub trait PaymentGateway: Send + Sync {
         reason: &str,
     ) -> Result<Refund>;
 
+    /// Cancel a payment that has not completed (an in-flight intent). Used
+    /// when an order is cancelled while its money is still moving: without
+    /// it the intent can still complete afterwards and leave a charge for
+    /// goods the shop no longer owes. Gateways without a cancel say so.
+    async fn cancel_payment(&self, _payment_id: &str) -> Result<()> {
+        Err(Error::payment_error(
+            "cancel_payment not supported by this gateway",
+        ))
+    }
+
     /// Get payment details
     async fn get_payment(&self, payment_id: &str) -> Result<Payment>;
 
